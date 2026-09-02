@@ -260,7 +260,15 @@ class ManipulationDataset(Dataset):
 
     def load_native_mask(self, idx: int, shape: tuple[int, int]) -> np.ndarray:
         """GT в исходном размере для validation, идентичного test postprocessing."""
-        return self._load_mask(idx, shape).astype(bool)
+        mask = self._load_mask(idx, shape)
+        # В исходном stage1 встречаются пары, где размеры файла GT и изображения
+        # различаются. В __getitem__ такие маски уже приводятся к размеру кадра,
+        # а нативный validation-путь раньше пропускал это выравнивание и падал
+        # при boolean indexing. Повторяем здесь ту же nearest-интерполяцию.
+        if mask.shape != shape:
+            h, w = shape
+            mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST)
+        return mask.astype(bool)
 
 
 class TestDataset(Dataset):

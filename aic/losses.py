@@ -35,7 +35,7 @@ class SoftDiceLoss(nn.Module):
 class FocalLoss(nn.Module):
     """Focal BCE — смещает внимание на трудные пиксели, обычно на границе правки."""
 
-    def __init__(self, alpha: float = 0.25, gamma: float = 2.0):
+    def __init__(self, alpha: float = 0.75, gamma: float = 2.0):
         super().__init__()
         self.alpha = alpha
         self.gamma = gamma
@@ -57,6 +57,8 @@ class SegmentationLoss(nn.Module):
         dice_weight: float = 1.0,
         cls_weight: float = 0.5,
         use_focal: bool = False,
+        aux_weight: float = 0.25,
+        edge_weight: float = 0.2,
     ):
         super().__init__()
         self.pixel = FocalLoss() if use_focal else nn.BCEWithLogitsLoss()
@@ -65,6 +67,8 @@ class SegmentationLoss(nn.Module):
         self.bce_weight = bce_weight
         self.dice_weight = dice_weight
         self.cls_weight = cls_weight
+        self.aux_weight = aux_weight
+        self.edge_weight = edge_weight
 
     def forward(
         self,
@@ -72,6 +76,8 @@ class SegmentationLoss(nn.Module):
         cls_logits: torch.Tensor | None,
         mask_target: torch.Tensor,
         label_target: torch.Tensor,
+        aux_logits: list[torch.Tensor] | None = None,
+        edge_logits: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         l_pixel = self.pixel(mask_logits, mask_target)
         l_dice = self.dice(mask_logits, mask_target)
@@ -83,6 +89,30 @@ class SegmentationLoss(nn.Module):
             l_cls = self.cls(cls_logits.flatten(), label_target.flatten())
             total = total + self.cls_weight * l_cls
             parts["cls"] = l_cls.detach().item()
+
+        if aux_logits and self.aux_weight > 0:
+            # Больший вес у более глубоких/детальных decoder stages.
+            stage_weights = (0.15, 0.35, 0.55, 1.0)[-len(aux_logits):]
+            weighted = mask_logits.new_zeros(())
+            weight_sum = 0.0
+            for logits, weight in zip(aux_logits, stage_weights):
+                target = F.interpolate(mask_target, size=logits.shape[-2:], mode="nearest")
+                weighted = weighted + weight * (
+                    self.pixel(logits, target) + self.dice(logits, target)
+                )
+                weight_sum += weight
+            l_aux = weighted / max(weight_sum, 1e-8)
+            total = total + self.aux_weight * l_aux
+            parts["aux"] = l_aux.detach().item()
+
+        if edge_logits is not None and self.edge_weight > 0:
+            target = mask_target
+            dilated = F.max_pool2d(target, kernel_size=3, stride=1, padding=1)
+            eroded = -F.max_pool2d(-target, kernel_size=3, stride=1, padding=1)
+            edge_target = (dilated - eroded).clamp_(0, 1)
+            l_edge = FocalLoss(alpha=0.9, gamma=2.0)(edge_logits, edge_target)
+            total = total + self.edge_weight * l_edge
+            parts["edge"] = l_edge.detach().item()
 
         parts["total"] = total.detach().item()
         return total, parts

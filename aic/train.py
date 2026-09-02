@@ -16,7 +16,12 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader
 
-from .data import DatasetConfig, ManipulationDataset, make_balanced_sampler
+from .data import (
+    DatasetConfig,
+    ManipulationDataset,
+    encoder_preprocessing,
+    make_balanced_sampler,
+)
 from .engine import (
     collect_val_stats,
     memory_report,
@@ -45,7 +50,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--encoder-weights", default="imagenet",
                    help="веса энкодера; 'none' отключает скачивание (для smoke)")
     p.add_argument("--decoder", default="unet")
-    p.add_argument("--no-forensic-stem", action="store_true")
+    p.add_argument("--no-forensic-stem", "--no-forensic-branch",
+                   dest="no_forensic_stem", action="store_true")
+    p.add_argument("--no-decoder-attention", action="store_true")
+    p.add_argument("--no-deep-supervision", action="store_true")
     p.add_argument("--size", type=int, default=512)
 
     p.add_argument("--epochs", type=int, default=12)
@@ -59,8 +67,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--neg-fraction", type=float, default=0.3,
                    help="доля негативов в батче (в исходных данных всего 3%%)")
     p.add_argument("--no-src-negatives", action="store_true")
-    p.add_argument("--preprocessed", action="store_true",
-                   help="данные уже пересохранены единообразно: не пережимать src-негативы")
     p.add_argument("--src-negative-limit", type=int, default=None)
     p.add_argument("--val-ratio", type=float, default=0.06)
 
@@ -68,6 +74,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--dice-weight", type=float, default=1.0)
     p.add_argument("--bce-weight", type=float, default=1.0)
     p.add_argument("--focal", action="store_true")
+    p.add_argument("--aux-weight", type=float, default=0.25)
+    p.add_argument("--edge-weight", type=float, default=0.2)
     p.add_argument("--ema-decay", type=float, default=0.999)
 
     p.add_argument("--aug-preset", default="base",
@@ -119,12 +127,6 @@ def main() -> None:
         src_negative_limit=args.src_negative_limit,
         seed=args.seed,
     )
-    if args.preprocessed:
-        # Препроцессинг уже прогнал все кадры через одинаковый ресайз и кодек,
-        # так что профиль сжатия выровнен. Дополнительное пережатие только
-        # вернуло бы асимметрию: src-негативы получили бы лишний проход JPEG.
-        index["recompress"] = 0
-
     train_idx, val_idx = split_index(index, args.val_ratio, args.seed)
     if args.limit_train:
         train_idx = train_idx.sample(min(args.limit_train, len(train_idx)),
@@ -143,14 +145,19 @@ def main() -> None:
     img_source = make_source(args.data)
     mask_source = make_source(args.mask_data) if args.mask_data else img_source
 
+    preprocessing = encoder_preprocessing(args.encoder)
+    print(f"preprocessing {args.encoder}: mean={preprocessing['mean']} "
+          f"std={preprocessing['std']} interpolation={preprocessing['interpolation']}",
+          flush=True)
     train_ds = ManipulationDataset(
         train_idx, img_source, mask_source,
         DatasetConfig(size=args.size, train=True, aug_preset=args.aug_preset,
-                      seed=args.seed),
+                      seed=args.seed, interpolation=preprocessing["interpolation"]),
     )
     val_ds = ManipulationDataset(
         val_idx, img_source, mask_source,
-        DatasetConfig(size=args.size, train=False, seed=args.seed),
+        DatasetConfig(size=args.size, train=False, seed=args.seed,
+                      interpolation=preprocessing["interpolation"]),
     )
 
     sampler = make_balanced_sampler(train_idx, args.neg_fraction, args.seed,
@@ -172,6 +179,8 @@ def main() -> None:
         encoder_weights=(None if args.encoder_weights.lower() == "none"
                          else args.encoder_weights),
         use_forensic_stem=not args.no_forensic_stem,
+        decoder_attention=None if args.no_decoder_attention else "scse",
+        deep_supervision=not args.no_deep_supervision,
     ).to(device)
     if args.channels_last:
         # NHWC заметно ускоряет свёрточные энкодеры в fp16 на тензорных ядрах
@@ -182,6 +191,7 @@ def main() -> None:
     criterion = SegmentationLoss(
         bce_weight=args.bce_weight, dice_weight=args.dice_weight,
         cls_weight=args.cls_weight, use_focal=args.focal,
+        aux_weight=args.aux_weight, edge_weight=args.edge_weight,
     )
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr,
                                   weight_decay=args.weight_decay)
@@ -193,7 +203,7 @@ def main() -> None:
         device, enabled=device == "cuda" and amp_dtype == torch.float16
     )
 
-    thresholds = np.round(np.arange(0.05, 0.96, 0.05), 3)
+    thresholds = np.round(np.arange(0.05, 0.951, 0.01), 3)
     history = []
     best_aic = -1.0
     start_epoch = 1
@@ -204,6 +214,11 @@ def main() -> None:
     ckpt_path = args.resume or args.init_from
     if ckpt_path:
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if ckpt.get("architecture_version") != 2:
+            raise ValueError(
+                f"{ckpt_path} относится к старой архитектуре; новый рецепт "
+                "нужно обучать с нуля"
+            )
         model.load_state_dict(ckpt["model"])
         if ema is not None and ckpt.get("ema"):
             ema.module.load_state_dict(ckpt["ema"])
@@ -260,6 +275,7 @@ def main() -> None:
         # Состояние оптимизатора и расписания нужно, чтобы прогон можно было
         # продолжить с той же точки, а не начинать разогрев и косинус заново
         state = {
+            "architecture_version": 2,
             "epoch": epoch,
             "model": model.state_dict(),
             "ema": ema.module.state_dict() if ema is not None else None,

@@ -1,9 +1,10 @@
 # Digital Detective AIC 2026
 
-Решение задачи сегментации изменённых областей изображения. Лучший сохранённый
-эксперимент — MaxViT-T + UNet при 512×512: validation AIC **0.9045**, Dice
-**0.8390**, FPR **0.0189**. Это локальная валидация, а не score тестового
-лидерборда.
+Решение задачи сегментации изменённых областей изображения. Исторический
+эксперимент MaxViT-T + UNet при 512×512 дал validation AIC **0.9045**, Dice
+**0.8390**, FPR **0.0189**. Текущий рецепт исправляет обнаруженные расхождения
+train/test и потому требует нового полного обучения; старое число приведено как
+контроль, а не как уже измеренный результат новой конфигурации.
 
 ## Что делает решение
 
@@ -22,7 +23,7 @@
 - Python 3.10 или 3.11;
 - Linux/macOS для подготовки данных;
 - для полного обучения рекомендуется одна NVIDIA GPU с 32 ГБ памяти;
-- около 70 ГБ для распакованных train/test и подготовленных данных.
+- около 45 ГБ для распакованных train/test; копия изображений не создаётся.
 
 Обычное окружение:
 
@@ -60,14 +61,14 @@ bash scripts/download_data.sh all
 DATA_DIR=/path/to/aic-data bash scripts/download_data.sh all
 ```
 
-Подготовьте train в точности для лучшего рецепта: квадрат 576×576, JPEG quality
-100 без chroma subsampling, бинарные маски и расширенный `stage1/train.csv`.
+Постройте расширенный индекс. Изображения и маски не копируются и не
+перекодируются: train и test проходят ровно один model-specific resize перед
+моделью.
 
 ```bash
 python -m aic.prepare \
   --raw-data data_raw/extracted \
-  --out data_576 \
-  --size 576 \
+  --out data_index \
   --workers 8
 ```
 
@@ -79,10 +80,11 @@ bash scripts/train_best.sh
 
 Скрипт выполняет:
 
-1. MaxViT-T + UNet, 12 эпох, LR `2e-4`;
+1. MaxViT-T + SCSE-UNet, forensic fusion в decoder, 12 эпох, LR `2e-4`;
 2. новый cosine schedule от лучшего checkpoint, 19 эпох, LR `1e-4`;
-3. инференс EMA-модели с порогами из лучшего checkpoint;
-4. сборку `artifacts/submissions/final.zip`.
+3. Focal+Dice, auxiliary multi-scale/edge supervision и EMA;
+4. инференс с порогами, подобранными после resize в исходный размер;
+5. сборку `artifacts/submissions/final.zip`.
 
 Запуск возобновляемый: при наличии `last.pth` соответствующая стадия продолжится
 с сохранёнными optimizer, scheduler и scaler.
@@ -90,7 +92,8 @@ bash scripts/train_best.sh
 Пути и размеры батчей меняются переменными окружения:
 
 ```bash
-TRAIN_DATA=/data/train-576 \
+TRAIN_DATA=/data/raw-extracted \
+TRAIN_CSV=/data/index/stage1/train.csv \
 TEST_DATA=/data/test_stage1 \
 ARTIFACTS=/data/aic-output \
 BATCH_SIZE=12 PREDICT_BATCH_SIZE=16 WORKERS=4 \
@@ -123,7 +126,7 @@ python scripts/smoke_test.py --work-dir artifacts/smoke
 python -m aic.predict \
   --data data_raw/extracted/test_stage1 \
   --test-csv data_raw/extracted/test_stage1/test.csv \
-  --checkpoint artifacts/runs/maxvit_final/best.pth \
+  --checkpoint artifacts/runs/maxvit_v2_final/best.pth \
   --out artifacts/submissions/final --path-prefix "" --zip
 ```
 
@@ -133,9 +136,26 @@ python -m aic.predict \
 python -m aic.flops_check --sizes 512 --stem
 ```
 
-По проведённому измерению итоговая MaxViT-T + UNet занимает 91.2 строгих
-GFLOPs и проходит лимит 100 GFLOPs. Latency на целевой H100 необходимо замерять
-в окружении проверки командой с `--latency`.
+Текущая конфигурация занимает **91.439 строгих GFLOPs**. Auxiliary heads
+работают только во время обучения и не входят в inference FLOPs. Latency на
+целевой H100 необходимо замерять в окружении проверки командой с `--latency`.
+
+Несколько совместимых checkpoint можно объединить без ансамбля на инференсе:
+
+```bash
+python -m aic.soup \
+  --checkpoints artifacts/runs/seed42/best.pth artifacts/runs/seed43/best.pth \
+  --data data_raw/extracted --index data_index/stage1/train.csv \
+  --out artifacts/runs/maxvit_soup.pth
+```
+
+По умолчанию checkpoint добавляются greedily только при улучшении exact
+validation AIC. `--uniform` усредняет все переданные модели.
+
+Checkpoint старого рецепта архитектурно несовместимы с `v2`: изменились место
+forensic fusion и входная нормализация. Поэтому новые запуски сохраняются в
+`maxvit_v2_*`, а попытка случайно продолжить старый checkpoint завершится
+понятной ошибкой до начала обучения.
 
 ## Структура
 
@@ -144,6 +164,7 @@ GFLOPs и проходит лимит 100 GFLOPs. Latency на целевой H1
 - `aic/model.py`, `aic/losses.py` — модель и функция потерь;
 - `aic/train.py`, `aic/engine.py` — обучение, validation и подбор порогов;
 - `aic/predict.py` — PNG-маски, submission.csv и ZIP;
+- `aic/soup.py` — greedy/uniform усреднение совместимых checkpoint;
 - `scripts/` — только переносимые пользовательские точки входа;
 - `environments/` — аппаратно-зависимые наборы зависимостей;
 - `solution.ipynb` — тот же полный пайплайн в формате конкурсного ноутбука.

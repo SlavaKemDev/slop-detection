@@ -19,7 +19,7 @@ from PIL import Image
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm as _tqdm
 
-from .data import TestDataset
+from .data import TestDataset, encoder_preprocessing
 from .model import build_model
 from .sources import make_source
 
@@ -57,6 +57,11 @@ def main() -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+    if ckpt.get("architecture_version") != 2:
+        raise ValueError(
+            "checkpoint относится к старой архитектуре; для текущего pipeline "
+            "нужен checkpoint с architecture_version=2"
+        )
     saved = ckpt["args"]
     best = ckpt.get("best", {})
 
@@ -70,6 +75,8 @@ def main() -> None:
     model = build_model(
         encoder=saved["encoder"], decoder=saved["decoder"],
         encoder_weights=None, use_forensic_stem=not saved["no_forensic_stem"],
+        decoder_attention=(None if saved.get("no_decoder_attention", False) else "scse"),
+        deep_supervision=not saved.get("no_deep_supervision", False),
     )
     state = ckpt["ema"] if (args.use_ema and ckpt.get("ema")) else ckpt["model"]
     model.load_state_dict(state)
@@ -80,7 +87,11 @@ def main() -> None:
     print(f"тестовых изображений: {len(rows)}", flush=True)
 
     source = make_source(args.data)
-    ds = TestDataset([args.path_prefix + r for r in rows], source, size=saved["size"])
+    preprocessing = encoder_preprocessing(saved["encoder"])
+    ds = TestDataset(
+        [args.path_prefix + r for r in rows], source, size=saved["size"],
+        interpolation=preprocessing["interpolation"],
+    )
     loader = DataLoader(ds, batch_size=args.batch_size, shuffle=False,
                         num_workers=args.num_workers, pin_memory=True)
 

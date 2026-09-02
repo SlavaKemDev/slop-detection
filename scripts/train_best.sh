@@ -6,8 +6,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="${PYTHON:-python3}"
-TRAIN_DATA="${TRAIN_DATA:-$REPO_ROOT/data_576}"
-TRAIN_CSV="${TRAIN_CSV:-$TRAIN_DATA/stage1/train.csv}"
+TRAIN_DATA="${TRAIN_DATA:-$REPO_ROOT/data_raw/extracted}"
+TRAIN_CSV="${TRAIN_CSV:-$REPO_ROOT/data_index/stage1/train.csv}"
 TEST_DATA="${TEST_DATA:-$REPO_ROOT/data_raw/extracted/test_stage1}"
 TEST_CSV="${TEST_CSV:-$TEST_DATA/test.csv}"
 ARTIFACTS="${ARTIFACTS:-$REPO_ROOT/artifacts}"
@@ -27,7 +27,7 @@ if [[ "${USE_SRUN:-0}" == "1" ]]; then
   runner=(srun --ntasks=1 --cpus-per-task="${SLURM_CPUS_PER_TASK:-$WORKERS}")
 fi
 
-base="$ARTIFACTS/runs/maxvit_base"
+base="$ARTIFACTS/runs/maxvit_v2_base"
 base_resume=()
 [[ -f "$base/last.pth" ]] && base_resume=(--resume "$base/last.pth")
 "${runner[@]}" "$PYTHON" -m aic.train \
@@ -35,9 +35,9 @@ base_resume=()
   --encoder "$ENCODER" --decoder unet --size 512 \
   --epochs 12 --batch-size "${BATCH_SIZE:-12}" --lr 2e-4 \
   --num-workers "$WORKERS" --epoch-samples 50000 \
-  --channels-last --preprocessed "${base_resume[@]}"
+  --channels-last --focal "${base_resume[@]}"
 
-final="$ARTIFACTS/runs/maxvit_final"
+final="$ARTIFACTS/runs/maxvit_v2_final"
 final_start=(--init-from "$base/best.pth")
 [[ -f "$final/last.pth" ]] && final_start=(--resume "$final/last.pth")
 "${runner[@]}" "$PYTHON" -m aic.train \
@@ -45,7 +45,7 @@ final_start=(--init-from "$base/best.pth")
   --encoder "$ENCODER" --decoder unet --size 512 \
   --epochs 19 --batch-size "${BATCH_SIZE:-12}" --lr 1e-4 \
   --num-workers "$WORKERS" --epoch-samples 50000 \
-  --channels-last --preprocessed "${final_start[@]}"
+  --channels-last --focal "${final_start[@]}"
 
 "${runner[@]}" "$PYTHON" -m aic.predict \
   --data "$TEST_DATA" --test-csv "$TEST_CSV" \

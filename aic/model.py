@@ -5,9 +5,10 @@ positive и (1 - FPR) по negative, а ложной тревогой счита
 площадью от 1% кадра. Обнулять маску по решению отдельной головы надёжнее, чем
 надеяться, что пиксельные вероятности сами окажутся ниже порога.
 
-Опциональный forensic-стем добавляет к RGB высокочастотные остатки (фиксированные
-фильтры SRM и обучаемая свёртка Bayar) — стандартный приём для поиска следов
-пересжатия и ресемплинга на границе вставки.
+Опциональная forensic-ветка извлекает из ненормализованного RGB высокочастотные
+остатки (фиксированные SRM и обучаемая свёртка Bayar) и подмешивает их в
+декодер. Поэтому pretrained encoder получает ровно ожидаемую нормализацию, а
+слабый forensic-сигнал не приходится сжимать обратно в три входных канала.
 """
 
 from __future__ import annotations
@@ -37,10 +38,13 @@ class BayarConv2d(nn.Module):
     def __init__(self, in_channels: int = 3, out_channels: int = 3, kernel_size: int = 5):
         super().__init__()
         self.kernel_size = kernel_size
-        self.weight = nn.Parameter(
-            torch.randn(out_channels, in_channels, kernel_size, kernel_size) * 1e-3
-        )
         self.center = kernel_size // 2
+        initial = torch.full(
+            (out_channels, in_channels, kernel_size, kernel_size),
+            1.0 / (kernel_size * kernel_size - 1),
+        )
+        initial[:, :, self.center, self.center] = 0.0
+        self.weight = nn.Parameter(initial)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         w = self.weight.clone()
@@ -50,12 +54,8 @@ class BayarConv2d(nn.Module):
         return F.conv2d(x, w, padding=self.center)
 
 
-class ForensicStem(nn.Module):
-    """RGB плюс высокочастотные остатки, сжатые обратно до 3 каналов.
-
-    Выход остаётся трёхканальным, чтобы предобученный на ImageNet энкодер
-    подключался без изменений и не терял веса первого слоя.
-    """
+class ForensicFeatures(nn.Module):
+    """SRM/Bayar-признаки на сетке H/4 для дешёвой fusion в декодере."""
 
     def __init__(self):
         super().__init__()
@@ -66,20 +66,19 @@ class ForensicStem(nn.Module):
                 srm[i * 3 + c, c] = k
         self.register_buffer("srm", srm)
         self.bayar = BayarConv2d(3, 3, 5)
-        # 3 (RGB) + 9 (SRM) + 3 (Bayar) -> 3, чтобы вход энкодера не менялся
-        self.mix = nn.Conv2d(15, 3, kernel_size=1)
-        nn.init.zeros_(self.mix.bias)
-        with torch.no_grad():
-            # Инициализация как «пропустить RGB дальше»: обучение стартует
-            # с обычной картинки, а вклад остатков нарастает постепенно
-            self.mix.weight.zero_()
-            for c in range(3):
-                self.mix.weight[c, c, 0, 0] = 1.0
+        self.project = nn.Sequential(
+            nn.Conv2d(12, 16, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(16),
+            nn.SiLU(inplace=True),
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        residual_srm = F.conv2d(x, self.srm, padding=2)
-        residual_bayar = self.bayar(x)
-        return self.mix(torch.cat([x, residual_srm, residual_bayar], dim=1))
+        residuals = torch.cat([
+            F.conv2d(x, self.srm, padding=2),
+            self.bayar(x),
+        ], dim=1)
+        residuals = F.avg_pool2d(residuals, kernel_size=4, stride=4)
+        return self.project(residuals)
 
 
 class ManipulationSegmenter(nn.Module):
@@ -92,6 +91,8 @@ class ManipulationSegmenter(nn.Module):
         encoder_weights: str | None = "imagenet",
         use_forensic_stem: bool = True,
         decoder_channels: tuple[int, ...] = (256, 128, 64, 32, 16),
+        decoder_attention: str | None = "scse",
+        deep_supervision: bool = True,
     ):
         super().__init__()
         aux_params = {"classes": 1, "dropout": 0.2, "pooling": "avg"}
@@ -103,9 +104,17 @@ class ManipulationSegmenter(nn.Module):
             aux_params=aux_params,
         )
         if decoder == "unet":
-            self.net = smp.Unet(decoder_channels=decoder_channels, **common)
+            self.net = smp.Unet(
+                decoder_channels=decoder_channels,
+                decoder_attention_type=decoder_attention,
+                **common,
+            )
         elif decoder == "unetplusplus":
-            self.net = smp.UnetPlusPlus(decoder_channels=decoder_channels, **common)
+            self.net = smp.UnetPlusPlus(
+                decoder_channels=decoder_channels,
+                decoder_attention_type=decoder_attention,
+                **common,
+            )
         elif decoder == "fpn":
             self.net = smp.FPN(**common)
         elif decoder == "deeplabv3plus":
@@ -113,12 +122,86 @@ class ManipulationSegmenter(nn.Module):
         else:
             raise ValueError(f"неизвестный декодер: {decoder}")
 
-        self.stem = ForensicStem() if use_forensic_stem else None
+        preprocessing = smp.encoders.get_preprocessing_params(
+            encoder, pretrained="imagenet"
+        )
+        self.register_buffer(
+            "input_mean",
+            torch.tensor(preprocessing["mean"], dtype=torch.float32).view(1, 3, 1, 1),
+        )
+        self.register_buffer(
+            "input_std",
+            torch.tensor(preprocessing["std"], dtype=torch.float32).view(1, 3, 1, 1),
+        )
+        self.decoder_name = decoder
+        self.deep_supervision = deep_supervision and decoder == "unet"
+        self.forensic = ForensicFeatures() if use_forensic_stem else None
+        if self.forensic is not None:
+            final_channels = decoder_channels[-1]
+            self.forensic_fusion = nn.Conv2d(16, final_channels, kernel_size=1)
+            nn.init.zeros_(self.forensic_fusion.weight)
+            nn.init.zeros_(self.forensic_fusion.bias)
+        else:
+            self.forensic_fusion = None
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.stem is not None:
-            x = self.stem(x)
-        mask_logits, cls_logits = self.net(x)
+        if self.deep_supervision:
+            self.aux_heads = nn.ModuleList([
+                nn.Conv2d(channels, 1, kernel_size=1)
+                for channels in decoder_channels[:-1]
+            ])
+            self.edge_head = nn.Conv2d(decoder_channels[-1], 1, kernel_size=3, padding=1)
+        else:
+            self.aux_heads = nn.ModuleList()
+            self.edge_head = None
+
+        # Начинаем с прежней encoder classification head. Второй вход — средняя
+        # вероятность top-1% пикселей маски — постепенно учит голову учитывать
+        # согласованность глобального решения с локализацией.
+        self.cls_fusion = nn.Linear(2, 1)
+        with torch.no_grad():
+            self.cls_fusion.weight.copy_(torch.tensor([[1.0, 0.0]]))
+            self.cls_fusion.bias.zero_()
+
+    def _decode_unet(self, features: list[torch.Tensor]) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """UNet decoder с доступом к промежуточным картам для train-only heads."""
+        spatial_shapes = [feature.shape[2:] for feature in features][::-1]
+        reversed_features = features[1:][::-1]
+        x = self.net.decoder.center(reversed_features[0])
+        skips = reversed_features[1:]
+        stages = []
+        for i, block in enumerate(self.net.decoder.blocks):
+            height, width = spatial_shapes[i + 1]
+            skip = skips[i] if i < len(skips) else None
+            x = block(x, height, width, skip_connection=skip)
+            stages.append(x)
+        return x, stages
+
+    def forward(self, x: torch.Tensor) -> tuple:
+        raw = x
+        normalized = (x - self.input_mean) / self.input_std
+        features = self.net.encoder(normalized)
+        if self.decoder_name == "unet":
+            decoded, stages = self._decode_unet(features)
+        else:
+            decoded = self.net.decoder(features)
+            stages = []
+
+        if self.forensic is not None:
+            noise = self.forensic(raw)
+            noise = F.interpolate(noise, size=decoded.shape[-2:], mode="bilinear",
+                                  align_corners=False)
+            decoded = decoded + self.forensic_fusion(noise)
+
+        mask_logits = self.net.segmentation_head(decoded)
+        cls_logits = self.net.classification_head(features[-1])
+        k = max(1, mask_logits.shape[-2] * mask_logits.shape[-1] // 100)
+        mask_evidence = torch.topk(mask_logits.flatten(1), k=k, dim=1).values.mean(1, keepdim=True)
+        cls_logits = self.cls_fusion(torch.cat([cls_logits, mask_evidence], dim=1))
+
+        if self.training and self.deep_supervision:
+            aux_logits = [head(stage) for head, stage in zip(self.aux_heads, stages[:-1])]
+            edge_logits = self.edge_head(decoded)
+            return mask_logits, cls_logits, aux_logits, edge_logits
         return mask_logits, cls_logits
 
 

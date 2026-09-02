@@ -25,19 +25,34 @@ import albumentations as A
 import cv2
 import numpy as np
 import torch
+import segmentation_models_pytorch as smp
 from PIL import Image
 from torch.utils.data import Dataset
 
 from .sources import DataSource
 
-IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+
+def encoder_preprocessing(encoder: str) -> dict[str, object]:
+    """Вернуть preprocessing, с которым обучались конкретные pretrained weights."""
+    params = smp.encoders.get_preprocessing_params(encoder, pretrained="imagenet")
+    interpolation = cv2.INTER_LINEAR
+    if encoder.startswith("tu-"):
+        import timm
+
+        cfg = timm.get_pretrained_cfg(encoder.removeprefix("tu-"))
+        interpolation = (cv2.INTER_CUBIC if cfg.interpolation == "bicubic"
+                         else cv2.INTER_LINEAR)
+    return {
+        "mean": tuple(float(x) for x in params["mean"]),
+        "std": tuple(float(x) for x in params["std"]),
+        "interpolation": interpolation,
+    }
 
 
 def recompress(img: np.ndarray, quality: int) -> np.ndarray:
     """Пересохранить массив как JPEG заданного качества и декодировать обратно."""
     buf = io.BytesIO()
-    Image.fromarray(img).save(buf, "JPEG", quality=quality)
+    Image.fromarray(img).save(buf, "JPEG", quality=quality, subsampling=0)
     return np.asarray(Image.open(io.BytesIO(buf.getvalue())).convert("RGB"))
 
 
@@ -142,6 +157,7 @@ class DatasetConfig:
     # Пресет аугментаций; влияет только на обучение, валидация не меняется
     aug_preset: str = "base"
     seed: int = 42
+    interpolation: int = cv2.INTER_LINEAR
 
 
 class ManipulationDataset(Dataset):
@@ -221,30 +237,41 @@ class ManipulationDataset(Dataset):
         if mask.shape != img.shape[:2]:
             mask = cv2.resize(mask, (img.shape[1], img.shape[0]), interpolation=cv2.INTER_NEAREST)
 
+        orig_h, orig_w = img.shape[:2]
         size = self.cfg.size
-        img = cv2.resize(img, (size, size), interpolation=cv2.INTER_LINEAR)
+        img = cv2.resize(img, (size, size), interpolation=self.cfg.interpolation)
         mask = cv2.resize(mask, (size, size), interpolation=cv2.INTER_NEAREST)
 
         if self.cfg.train:
             out = self.augs(image=img, mask=mask)
             img, mask = out["image"], out["mask"]
 
-        x = (img.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
+        # Нормализация выполняется внутри модели. Так forensic-ветка видит
+        # настоящий RGB [0, 1], а encoder — свою model-specific нормализацию.
+        x = img.astype(np.float32) / 255.0
         return {
             "image": torch.from_numpy(x.transpose(2, 0, 1).copy()),
             "mask": torch.from_numpy(mask.astype(np.float32)).unsqueeze(0),
             "label": torch.tensor(float(self.labels[idx])),
             "index": idx,
+            "orig_h": orig_h,
+            "orig_w": orig_w,
         }
+
+    def load_native_mask(self, idx: int, shape: tuple[int, int]) -> np.ndarray:
+        """GT в исходном размере для validation, идентичного test postprocessing."""
+        return self._load_mask(idx, shape).astype(bool)
 
 
 class TestDataset(Dataset):
     """Тестовые изображения: отдаём вместе с исходным размером для обратного ресайза."""
 
-    def __init__(self, paths: list[str], source: DataSource, size: int = 512):
+    def __init__(self, paths: list[str], source: DataSource, size: int = 512,
+                 interpolation: int = cv2.INTER_LINEAR):
         self.paths = paths
         self.source = source
         self.size = size
+        self.interpolation = interpolation
 
     def __len__(self) -> int:
         return len(self.paths)
@@ -253,8 +280,8 @@ class TestDataset(Dataset):
         path = self.paths[idx]
         img = np.asarray(Image.open(io.BytesIO(self.source.read(path))).convert("RGB"))
         h, w = img.shape[:2]
-        img = cv2.resize(img, (self.size, self.size), interpolation=cv2.INTER_LINEAR)
-        x = (img.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
+        img = cv2.resize(img, (self.size, self.size), interpolation=self.interpolation)
+        x = img.astype(np.float32) / 255.0
         return {
             "image": torch.from_numpy(x.transpose(2, 0, 1).copy()),
             "path": path,

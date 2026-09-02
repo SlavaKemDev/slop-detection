@@ -1,8 +1,10 @@
-"""Детерминированная подготовка официального stage1 для обучения.
+"""Подготовка индекса официального stage1 без изменения изображений.
 
-Все train-изображения приводятся к одному размеру и JPEG-профилю, маски
-бинаризуются, а совместимый ``stage1/train.csv`` сохраняется рядом с ними.
-Исходные файлы не изменяются; прерванный запуск можно повторить.
+Раньше этот шаг ресайзил train в 576x576 и повторно сохранял JPEG. Затем loader
+ещё раз ресайзил кадр в 512x512, тогда как test проходил только один resize.
+Для forensic-задачи это создаёт заметный train/test shift, поэтому теперь здесь
+вычисляются только метаданные, а оригинальные файлы остаются единственным
+источником пикселей.
 """
 
 from __future__ import annotations
@@ -13,7 +15,6 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import cv2
 import numpy as np
 import pandas as pd
 from PIL import Image
@@ -24,10 +25,8 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--raw-data", required=True,
                         help="каталог после распаковки train_stage1.zip")
-    parser.add_argument("--out", required=True, help="каталог подготовленных данных")
-    parser.add_argument("--size", type=int, default=576)
+    parser.add_argument("--out", required=True, help="каталог для индекса и manifest")
     parser.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1))
-    parser.add_argument("--overwrite", action="store_true")
     return parser.parse_args()
 
 
@@ -53,37 +52,12 @@ def _resolve_path(raw_root: Path, csv_dir: Path, value: object) -> tuple[Path, P
     raise FileNotFoundError(f"файл из train.csv не найден: {value}")
 
 
-def _save_image(source: Path, destination: Path, size: int, overwrite: bool) -> None:
-    if destination.is_file() and not overwrite:
-        return
-    with Image.open(source) as image:
-        array = np.asarray(image.convert("RGB"))
-    array = cv2.resize(array, (size, size), interpolation=cv2.INTER_LINEAR)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_name(destination.name + ".tmp")
-    image = Image.fromarray(array)
-    if destination.suffix.lower() in {".jpg", ".jpeg"}:
-        image.save(temporary, format="JPEG", quality=100, subsampling=0)
-    else:
-        image.save(temporary, format="PNG")
-    temporary.replace(destination)
-
-
-def _save_mask(source: Path, destination: Path, size: int, overwrite: bool) -> float:
-    if destination.is_file() and not overwrite:
-        with Image.open(destination) as image:
-            return float((np.asarray(image) > 128).mean())
+def _mask_area(source: Path) -> float:
     with Image.open(source) as image:
         mask = np.asarray(image)
     if mask.ndim == 3:
         mask = mask[..., 0]
-    mask = (mask > 128).astype(np.uint8)
-    mask = cv2.resize(mask, (size, size), interpolation=cv2.INTER_NEAREST)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_name(destination.name + ".tmp")
-    Image.fromarray(mask * 255).save(temporary, format="PNG")
-    temporary.replace(destination)
-    return float(mask.mean())
+    return float((mask > 128).mean())
 
 
 def main() -> None:
@@ -103,43 +77,21 @@ def main() -> None:
         column: [_resolve_path(raw_root, train_csv.parent, value) for value in table[column]]
         for column in required
     }
-    image_jobs: dict[Path, Path] = {}
-    mask_jobs: dict[Path, Path] = {}
-    for column in ("orgl_img_path", "chng_img_path"):
-        for pair in resolved[column]:
-            if pair is not None:
-                source, relative = pair
-                image_jobs[out_root / relative] = source
-    for pair in resolved["gt_path"]:
-        if pair is not None:
-            source, relative = pair
-            mask_jobs[out_root / relative] = source
-
-    def prepare_image(item: tuple[Path, Path]) -> None:
-        destination, source = item
-        _save_image(source, destination, args.size, args.overwrite)
-
-    print(f"изображений: {len(image_jobs)}, масок: {len(mask_jobs)}", flush=True)
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        list(tqdm(pool.map(prepare_image, image_jobs.items()),
-                  total=len(image_jobs), desc="images"))
-
-    def prepare_mask(item: tuple[Path, Path]) -> tuple[Path, float]:
-        destination, source = item
-        return destination, _save_mask(source, destination, args.size, args.overwrite)
-
+    mask_sources = sorted({pair[0] for pair in resolved["gt_path"] if pair is not None})
+    print(f"масок для анализа: {len(mask_sources)}", flush=True)
     mask_areas: dict[Path, float] = {}
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        for destination, area in tqdm(pool.map(prepare_mask, mask_jobs.items()),
-                                      total=len(mask_jobs), desc="masks"):
-            mask_areas[destination] = area
+        for source, area in zip(mask_sources,
+                                tqdm(pool.map(_mask_area, mask_sources),
+                                     total=len(mask_sources), desc="masks")):
+            mask_areas[source] = area
 
     enriched = table.copy()
     for column in required:
         enriched[column] = [pair[1].as_posix() if pair is not None else None
                             for pair in resolved[column]]
     enriched["area_frac"] = [
-        mask_areas[out_root / pair[1]] if pair is not None else 0.0
+        mask_areas[pair[0]] if pair is not None else 0.0
         for pair in resolved["gt_path"]
     ]
     enriched["is_neg"] = enriched["area_frac"] == 0.0
@@ -150,9 +102,7 @@ def main() -> None:
     output_csv.parent.mkdir(parents=True, exist_ok=True)
     enriched.to_csv(output_csv, index=False)
     manifest = {
-        "raw_data": str(raw_root), "size": args.size, "jpeg_quality": 100,
-        "jpeg_subsampling": 0, "image_interpolation": "cv2.INTER_LINEAR",
-        "mask_interpolation": "cv2.INTER_NEAREST", "rows": len(enriched),
+        "raw_data": str(raw_root), "pixels_materialized": False, "rows": len(enriched),
         "positive": int((~enriched["is_neg"]).sum()),
         "negative": int(enriched["is_neg"].sum()),
     }

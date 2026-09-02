@@ -125,23 +125,23 @@ def main() -> None:
         root = Path(value)
         root.mkdir(parents=True, exist_ok=True)
         raw_data, test_csv = _make_data(root)
-        data = root / "prepared"
+        index_dir = root / "index"
         _run([
             sys.executable, "-m", "aic.prepare",
-            "--raw-data", str(raw_data), "--out", str(data),
-            "--size", "96", "--workers", "2",
+            "--raw-data", str(raw_data), "--out", str(index_dir),
+            "--workers", "2",
         ], project)
-        train_csv = data / "stage1/train.csv"
+        train_csv = index_dir / "stage1/train.csv"
         if not train_csv.is_file():
             raise AssertionError(f"подготовленный train.csv не создан: {train_csv}")
         run = root / "run"
         _run([
             sys.executable, "-m", "aic.train",
-            "--data", str(data), "--index", str(train_csv), "--out", str(run),
+            "--data", str(raw_data), "--index", str(train_csv), "--out", str(run),
             "--encoder", "resnet18", "--encoder-weights", "none",
             "--decoder", "unet", "--size", "64", "--epochs", "1",
             "--batch-size", "2", "--lr", "1e-3", "--num-workers", "0",
-            "--epoch-samples", "4", "--ema-decay", "0", "--preprocessed",
+            "--epoch-samples", "4", "--ema-decay", "0", "--focal",
         ], project)
         checkpoint = run / "best.pth"
         if not checkpoint.is_file():

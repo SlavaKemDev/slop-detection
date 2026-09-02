@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import torch
+import cv2
 from tqdm.auto import tqdm as _tqdm
 
 
@@ -117,37 +118,38 @@ def collect_val_stats(
 ) -> ValStats:
     """Один проход по валидации со сбором статистик по сетке порогов."""
     model.eval()
-    thr_t = torch.as_tensor(thresholds, device=device, dtype=torch.float32)
-
     dice_rows, area_rows, labels, cls_probs = [], [], [], []
     for batch in tqdm(loader, desc=desc, leave=False):
         images = batch["image"].to(device, non_blocking=True)
         if channels_last:
             images = images.to(memory_format=torch.channels_last)
-        masks = batch["mask"].to(device, non_blocking=True)
-
         with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype,
                             enabled=device.startswith("cuda")):
             mask_logits, cls_logits = model(images)
-        probs = torch.sigmoid(mask_logits.float())
+        probs = torch.sigmoid(mask_logits.float()).cpu().numpy()[:, 0]
 
-        gt_bool = masks > 0.5
-        gt_sum = gt_bool.sum(dim=(1, 2, 3)).float()  # [B]
-        n_pixels = gt_bool.shape[2] * gt_bool.shape[3]
+        # Повторяем submission-путь буквально: resize вероятности в исходное
+        # разрешение, затем threshold. Гистограмма даёт всю тонкую сетку
+        # порогов без тензора [n_thresholds, H, W].
+        batch_dice, batch_area = [], []
+        quantization = 10_000
+        threshold_bins = np.ceil(thresholds * quantization).astype(np.int64)
+        for i, prob in enumerate(probs):
+            h, w = int(batch["orig_h"][i]), int(batch["orig_w"][i])
+            prob_full = cv2.resize(prob, (w, h), interpolation=cv2.INTER_LINEAR)
+            ds_index = int(batch["index"][i])
+            gt = loader.dataset.load_native_mask(ds_index, (h, w))
+            bins = np.floor(np.clip(prob_full, 0, 1) * quantization).astype(np.int32)
+            total_hist = np.bincount(bins.ravel(), minlength=quantization + 1)
+            pos_hist = np.bincount(bins[gt].ravel(), minlength=quantization + 1)
+            pred_sum = np.cumsum(total_hist[::-1])[::-1][threshold_bins]
+            inter = np.cumsum(pos_hist[::-1])[::-1][threshold_bins]
+            gt_sum = int(gt.sum())
+            batch_dice.append(2 * inter / (pred_sum + gt_sum + EPS))
+            batch_area.append(pred_sum / (h * w))
 
-        # Идём по порогам циклом, а не строим тензор [n_thr, B, 1, H, W]:
-        # при батче 96 и 512x512 он занял бы около 2 ГБ, и ещё столько же
-        # ушло бы во временный результат умножения.
-        inter = torch.empty(len(thr_t), gt_bool.shape[0], device=device)
-        pred_sum = torch.empty_like(inter)
-        for i, t in enumerate(thr_t):
-            pred = probs >= t
-            inter[i] = (pred & gt_bool).sum(dim=(1, 2, 3)).float()
-            pred_sum[i] = pred.sum(dim=(1, 2, 3)).float()
-        dice = (2 * inter) / (pred_sum + gt_sum.unsqueeze(0) + EPS)
-
-        dice_rows.append(dice.t().cpu().numpy())
-        area_rows.append((pred_sum / n_pixels).t().cpu().numpy())
+        dice_rows.append(np.asarray(batch_dice))
+        area_rows.append(np.asarray(batch_area))
         labels.append(batch["label"].numpy())
         cls_probs.append(torch.sigmoid(cls_logits.float().flatten()).cpu().numpy())
 
@@ -217,9 +219,9 @@ def tune_thresholds(
     кадры, размеченные организаторами, и потому лучший доступный аналог теста.
     """
     if cls_thresholds is None:
-        cls_thresholds = np.array([0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8])
+        cls_thresholds = np.round(np.arange(0.0, 0.801, 0.01), 3)
     if min_areas is None:
-        min_areas = np.array([0.0, 0.002, 0.005, 0.01])
+        min_areas = np.array([0.0, 0.001, 0.002, 0.003, 0.005, 0.0075, 0.01])
 
     # Если разметки по видам нет, откатываемся на все негативы разом
     if stats.kind is None:
@@ -285,8 +287,13 @@ def train_one_epoch(
         t0 = time.time()
         with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype,
                             enabled=device.startswith("cuda")):
-            mask_logits, cls_logits = model(images)
-            loss, parts = criterion(mask_logits, cls_logits, masks, labels)
+            output = model(images)
+            mask_logits, cls_logits = output[:2]
+            aux_logits = output[2] if len(output) > 2 else None
+            edge_logits = output[3] if len(output) > 3 else None
+            loss, parts = criterion(
+                mask_logits, cls_logits, masks, labels, aux_logits, edge_logits
+            )
         _sync()
         phase["fwd"] += time.time() - t0
 

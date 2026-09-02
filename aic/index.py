@@ -1,0 +1,190 @@
+"""Сборка индекса примеров и разбиение на train/val без утечки.
+
+Индекс объединяет три источника примеров:
+  * positive из stage1 — изменённое изображение и его GT-маска;
+  * negative из stage1 — 3 187 чистых кадров (их мало и они непредставительны);
+  * negative из ``src/`` — 42 530 оригиналов, которые по определению чистые.
+
+Последние обязательно перекодируются в JPEG quality=100: в ``src/`` лежат файлы
+quality=95, а весь ``img/`` и test сохранены в quality=100. Без перекодирования
+модель отличала бы чистые кадры по силе сжатия, а не по содержимому.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+
+def _read_table(path: str | Path) -> pd.DataFrame:
+    """Прочитать индекс из parquet или csv по расширению файла."""
+    path = Path(path)
+    if path.suffix == ".csv":
+        # low_memory=False: столбцы с пропусками иначе читаются по кускам
+        # и получают смешанные типы
+        return pd.read_csv(path, low_memory=False)
+    return pd.read_parquet(path)
+
+
+class _DisjointSet:
+    """Система непересекающихся множеств для группировки связанных строк."""
+
+    def __init__(self) -> None:
+        self.parent: dict[str, str] = {}
+
+    def find(self, x: str) -> str:
+        self.parent.setdefault(x, x)
+        while self.parent[x] != x:
+            self.parent[x] = self.parent[self.parent[x]]
+            x = self.parent[x]
+        return x
+
+    def union(self, a: str, b: str) -> None:
+        ra, rb = self.find(a), self.find(b)
+        if ra != rb:
+            self.parent[rb] = ra
+
+
+def assign_groups(df: pd.DataFrame) -> pd.Series:
+    """Группа = связная компонента по общему оригиналу или общей GT-маске.
+
+    Одна маска переиспользуется до 5 раз (та же область, разные генераторы), а один
+    оригинал даёт несколько правок. Если такие строки разойдутся по train и val,
+    валидация будет оптимистичной.
+    """
+    ds = _DisjointSet()
+    for i, row in enumerate(df.itertuples(index=False)):
+        key = f"row:{i}"
+        ds.union(key, f"gt:{row.gt_path}")
+        if isinstance(row.orgl_img_path, str):
+            ds.union(key, f"src:{row.orgl_img_path}")
+        # Базовый идентификатор кадра из имени файла — связывает строки без orgl_img_path
+        ds.union(key, f"base:{_base_id(row.chng_img_path)}")
+    return pd.Series([ds.find(f"row:{i}") for i in range(len(df))], index=df.index)
+
+
+def _base_id(path: str) -> str:
+    """Идентификатор исходного кадра из имени файла (без хеш-префикса и суффиксов правки)."""
+    stem = Path(path).stem
+    tail = stem.split("_", 1)[1] if "_" in stem else stem
+    for suffix in ("_inpainted", "_small", "_medium", "_large"):
+        if suffix in tail:
+            tail = tail.split(suffix)[0]
+    return tail
+
+
+@dataclass
+class Sample:
+    """Одна запись индекса."""
+
+    img_path: str
+    mask_path: str | None
+    label: int
+    group: str
+    kind: str
+    recompress: int  # целевое JPEG quality или 0, если перекодирование не нужно
+
+
+def build_index(
+    train_full_parquet: str | Path,
+    use_src_negatives: bool = True,
+    src_negative_limit: int | None = None,
+    seed: int = 42,
+) -> pd.DataFrame:
+    """Собрать полный индекс примеров stage1.
+
+    Принимается и parquet, и csv: на кластере не встаёт pyarrow (его свежие
+    колёса собраны под более новый glibc), а тянуть ради индекса сборку из
+    исходников незачем.
+    """
+    df = _read_table(train_full_parquet)
+    df = df.reset_index(drop=True)
+    df["group"] = assign_groups(df)
+
+    stage1 = pd.DataFrame(
+        {
+            "img_path": df["chng_img_path"],
+            "mask_path": df["gt_path"],
+            "label": (~df["is_neg"]).astype(int),
+            "group": df["group"],
+            "kind": np.where(df["is_neg"], "stage1_neg", "stage1_pos"),
+            "recompress": 0,
+            "area_frac": df["area_frac"],
+            "source": df["source"],
+        }
+    )
+
+    parts = [stage1]
+    if use_src_negatives:
+        # Каждый оригинал берём один раз, группу наследуем от строк, где он встречался,
+        # иначе оригинал и его же отредактированная версия попадут в разные фолды.
+        src = df[df["orgl_img_path"].notna()].drop_duplicates("orgl_img_path")
+        if src_negative_limit is not None and len(src) > src_negative_limit:
+            src = src.sample(src_negative_limit, random_state=seed)
+        parts.append(
+            pd.DataFrame(
+                {
+                    "img_path": src["orgl_img_path"],
+                    "mask_path": None,
+                    "label": 0,
+                    "group": src["group"],
+                    "kind": "src_neg",
+                    "recompress": 100,  # выровнять профиль сжатия с img/ и test
+                    "area_frac": 0.0,
+                    "source": src["source"],
+                }
+            )
+        )
+
+    index = pd.concat(parts, ignore_index=True)
+    return index
+
+
+def split_index(
+    index: pd.DataFrame,
+    val_ratio: float = 0.06,
+    seed: int = 42,
+    stage1_neg_val_ratio: float = 0.25,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Разбиение по группам: все строки одной группы попадают в один фолд.
+
+    Негативов stage1 всего 3 187, и только на них можно честно померить FPR —
+    ``src``-негативы придуманы нами и разделяют с обучением тот же способ
+    получения. При обычном разбиении в val попало бы менее 200 таких кадров,
+    чего мало для половины метрики, поэтому группы с ними отбираются в val
+    отдельной, более высокой долей.
+    """
+    rng = np.random.default_rng(seed)
+    neg_groups = set(index.loc[index["kind"] == "stage1_neg", "group"].unique())
+    all_groups = np.asarray(index["group"].unique(), dtype=object)
+
+    with_neg = np.asarray([g for g in all_groups if g in neg_groups], dtype=object)
+    without_neg = np.asarray([g for g in all_groups if g not in neg_groups], dtype=object)
+
+    val_groups: set[str] = set()
+    for pool, ratio in ((with_neg, stage1_neg_val_ratio), (without_neg, val_ratio)):
+        if len(pool) == 0:
+            continue
+        order = rng.permutation(len(pool))
+        n_val = max(1, int(len(pool) * ratio))
+        val_groups.update(pool[order[:n_val]].tolist())
+
+    is_val = index["group"].isin(val_groups)
+    return index[~is_val].reset_index(drop=True), index[is_val].reset_index(drop=True)
+
+
+def describe_split(train: pd.DataFrame, val: pd.DataFrame) -> str:
+    lines = []
+    for name, part in (("train", train), ("val", val)):
+        counts = part["kind"].value_counts().to_dict()
+        lines.append(
+            f"{name}: всего={len(part)} "
+            f"positive={int((part['label'] == 1).sum())} "
+            f"negative={int((part['label'] == 0).sum())} {counts}"
+        )
+    overlap = set(train["group"]) & set(val["group"])
+    lines.append(f"пересечение групп: {len(overlap)}")
+    return "\n".join(lines)

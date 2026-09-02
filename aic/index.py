@@ -12,7 +12,6 @@ quality=95, а весь ``img/`` и test сохранены в quality=100. Бе
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -76,31 +75,14 @@ def _base_id(path: str) -> str:
     return tail
 
 
-@dataclass
-class Sample:
-    """Одна запись индекса."""
-
-    img_path: str
-    mask_path: str | None
-    label: int
-    group: str
-    kind: str
-    recompress: int  # целевое JPEG quality или 0, если перекодирование не нужно
-
-
 def build_index(
-    train_full_parquet: str | Path,
+    train_table: str | Path,
     use_src_negatives: bool = True,
     src_negative_limit: int | None = None,
     seed: int = 42,
 ) -> pd.DataFrame:
-    """Собрать полный индекс примеров stage1.
-
-    Принимается и parquet, и csv: на кластере не встаёт pyarrow (его свежие
-    колёса собраны под более новый glibc), а тянуть ради индекса сборку из
-    исходников незачем.
-    """
-    df = _read_table(train_full_parquet)
+    """Собрать обучающий индекс из подготовленного ``stage1/train.csv``."""
+    df = _read_table(train_table)
     df = df.reset_index(drop=True)
     df["group"] = assign_groups(df)
 

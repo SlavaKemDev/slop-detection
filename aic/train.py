@@ -1,7 +1,7 @@
 """Точка входа обучения.
 
-Запускается одинаково локально (данные читаются из удалённого zip по HTTP Range),
-на Kaggle и на кластере — различается только аргумент ``--data``.
+Запускается одинаково локально и на вычислительном сервере; различаются только
+пути и параметры командной строки.
 """
 
 from __future__ import annotations
@@ -21,11 +21,12 @@ from .engine import (
     collect_val_stats,
     memory_report,
     cosine_scheduler_with_warmup,
+    seed_worker,
     set_seed,
     train_one_epoch,
     tune_thresholds,
 )
-from .index import _read_table, build_index, describe_split, split_index
+from .index import build_index, describe_split, split_index
 from .losses import SegmentationLoss
 from .model import ModelEma, build_model
 from .sources import make_source
@@ -34,13 +35,15 @@ from .sources import make_source
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser()
     p.add_argument("--data", required=True,
-                   help="папка, .zip или hf:<архив> с изображениями")
+                   help="папка или локальный .zip с изображениями")
     p.add_argument("--mask-data", default=None,
                    help="источник масок, если он отличается от --data")
-    p.add_argument("--index", required=True, help="train_full.parquet")
+    p.add_argument("--index", required=True, help="официальный/подготовленный train.csv")
     p.add_argument("--out", default="runs/exp")
 
     p.add_argument("--encoder", default="timm-efficientnet-b4")
+    p.add_argument("--encoder-weights", default="imagenet",
+                   help="веса энкодера; 'none' отключает скачивание (для smoke)")
     p.add_argument("--decoder", default="unet")
     p.add_argument("--no-forensic-stem", action="store_true")
     p.add_argument("--size", type=int, default=512)
@@ -54,7 +57,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42)
 
     p.add_argument("--neg-fraction", type=float, default=0.3,
-                   help="доля негативов в батче (в исходных данных всего 3%)")
+                   help="доля негативов в батче (в исходных данных всего 3%%)")
     p.add_argument("--no-src-negatives", action="store_true")
     p.add_argument("--preprocessed", action="store_true",
                    help="данные уже пересохранены единообразно: не пережимать src-негативы")
@@ -67,16 +70,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--focal", action="store_true")
     p.add_argument("--ema-decay", type=float, default=0.999)
 
-    p.add_argument("--data-parallel", action="store_true",
-                   help="НЕ РЕКОМЕНДУЕТСЯ: на V100 DataParallel оказался в 7 раз "
-                        "медленнее одной карты (48 против 7 изобр/с) — он копирует "
-                        "модель на каждом шаге. Выгоднее несколько независимых "
-                        "однокарточных запусков")
     p.add_argument("--aug-preset", default="base",
                    choices=["base", "strong_freq", "cutout", "strong_geom"],
                    help="набор аугментаций обучения; валидация от него не зависит")
     p.add_argument("--channels-last", action="store_true",
-                   help="раскладка NHWC: на свёрточных энкодерах даёт около +27%")
+                   help="раскладка NHWC: на свёрточных энкодерах даёт около +27%%")
     p.add_argument("--epoch-samples", type=int, default=None,
                    help="сколько примеров считать эпохой (по умолчанию весь train)")
     p.add_argument("--limit-train", type=int, default=None,
@@ -85,9 +83,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--hf-repo", default=None, help="куда выгружать чекпоинты")
     p.add_argument("--resume", default=None,
                    help="продолжить прогон с чекпоинта: веса, оптимизатор, номер эпохи")
-    p.add_argument("--nano-index", default=None,
-                   help="csv с псевдо-размеченными парами nanobanana; "
-                        "они добавляются только в train, валидация не меняется")
     p.add_argument("--init-from", default=None,
                    help="взять только веса и учить заново по новому расписанию")
     return p.parse_args()
@@ -142,17 +137,6 @@ def main() -> None:
             part.sample(min(len(part), per_kind), random_state=args.seed)
             for _, part in val_idx.groupby("kind")
         ]).reset_index(drop=True)
-    if args.nano_index:
-        # nanobanana идёт исключительно в обучение: валидация должна остаться
-        # сравнимой с прогонами без него, а псевдо-маски в ней измеряли бы
-        # совпадение с нашей же разметкой, а не с настоящей
-        nano = _read_table(args.nano_index)
-        nano = nano.assign(group=[f"nano:{i}" for i in range(len(nano))],
-                           recompress=0, source="nanobanana")
-        keep = [c for c in train_idx.columns if c in nano.columns]
-        train_idx = pd.concat([train_idx, nano[keep]], ignore_index=True)
-        print(f"добавлено пар nanobanana: {len(nano)}", flush=True)
-
     print(describe_split(train_idx, val_idx), flush=True)
     print(memory_report("после индекса"), flush=True)
 
@@ -161,11 +145,12 @@ def main() -> None:
 
     train_ds = ManipulationDataset(
         train_idx, img_source, mask_source,
-        DatasetConfig(size=args.size, train=True, aug_preset=args.aug_preset),
+        DatasetConfig(size=args.size, train=True, aug_preset=args.aug_preset,
+                      seed=args.seed),
     )
     val_ds = ManipulationDataset(
         val_idx, img_source, mask_source,
-        DatasetConfig(size=args.size, train=False),
+        DatasetConfig(size=args.size, train=False, seed=args.seed),
     )
 
     sampler = make_balanced_sampler(train_idx, args.neg_fraction, args.seed,
@@ -174,15 +159,18 @@ def main() -> None:
         train_ds, batch_size=args.batch_size, sampler=sampler,
         shuffle=sampler is None, num_workers=args.num_workers,
         pin_memory=True, drop_last=True, persistent_workers=args.num_workers > 0,
+        worker_init_fn=seed_worker,
     )
     val_loader = DataLoader(
         val_ds, batch_size=args.batch_size, shuffle=False,
         num_workers=args.num_workers, pin_memory=True,
-        persistent_workers=args.num_workers > 0,
+        persistent_workers=args.num_workers > 0, worker_init_fn=seed_worker,
     )
 
     model = build_model(
         encoder=args.encoder, decoder=args.decoder,
+        encoder_weights=(None if args.encoder_weights.lower() == "none"
+                         else args.encoder_weights),
         use_forensic_stem=not args.no_forensic_stem,
     ).to(device)
     if args.channels_last:
@@ -190,14 +178,6 @@ def main() -> None:
         model = model.to(memory_format=torch.channels_last)
     ema = ModelEma(model, args.ema_decay) if args.ema_decay else None
     print(memory_report("после модели"), flush=True)
-
-    # DataParallel оборачивает модель только для прохода вперёд/назад: веса,
-    # EMA и сохранение работают с исходным модулем, поэтому в чекпоинте
-    # не появляется префикс "module." и его можно грузить где угодно
-    use_dp = args.data_parallel and torch.cuda.device_count() > 1
-    if use_dp:
-        print(f"DataParallel на {torch.cuda.device_count()} GPU", flush=True)
-    train_model = torch.nn.DataParallel(model) if use_dp else model
 
     criterion = SegmentationLoss(
         bce_weight=args.bce_weight, dice_weight=args.dice_weight,
@@ -209,7 +189,9 @@ def main() -> None:
     scheduler = cosine_scheduler_with_warmup(
         optimizer, total_steps, int(total_steps * args.warmup_ratio)
     )
-    scaler = torch.amp.GradScaler(device, enabled=amp_dtype == torch.float16)
+    scaler = torch.amp.GradScaler(
+        device, enabled=device == "cuda" and amp_dtype == torch.float16
+    )
 
     thresholds = np.round(np.arange(0.05, 0.96, 0.05), 3)
     history = []
@@ -249,14 +231,12 @@ def main() -> None:
     for epoch in range(start_epoch, args.epochs + 1):
         t0 = time.time()
         losses = train_one_epoch(
-            train_model, train_loader, criterion, optimizer, scheduler,
-            device, scaler, ema, amp_dtype, ema_source=model,
+            model, train_loader, criterion, optimizer, scheduler,
+            device, scaler, ema, amp_dtype,
             channels_last=args.channels_last,
         )
 
         eval_model = ema.module if ema is not None else model
-        if use_dp:
-            eval_model = torch.nn.DataParallel(eval_model)
         stats = collect_val_stats(
             eval_model, val_loader, device, thresholds, amp_dtype,
             kind=val_idx["kind"].to_numpy(),

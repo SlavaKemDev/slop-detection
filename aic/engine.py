@@ -11,13 +11,11 @@ from __future__ import annotations
 import math
 import os
 import random
-import sys
 import time
 from dataclasses import dataclass, field
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 from tqdm.auto import tqdm as _tqdm
 
 
@@ -78,7 +76,19 @@ def set_seed(seed: int) -> None:
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
-    torch.backends.cudnn.benchmark = True
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
+
+
+def seed_worker(worker_id: int) -> None:
+    """Синхронизировать random/numpy с seed, назначенным DataLoader-воркеру."""
+    del worker_id
+    worker_seed = torch.initial_seed() % 2**32
+    random.seed(worker_seed)
+    np.random.seed(worker_seed)
+    worker = torch.utils.data.get_worker_info()
+    if worker is not None and hasattr(worker.dataset, "augs"):
+        worker.dataset.augs.set_random_seed(worker_seed)
 
 
 @dataclass
@@ -116,7 +126,8 @@ def collect_val_stats(
             images = images.to(memory_format=torch.channels_last)
         masks = batch["mask"].to(device, non_blocking=True)
 
-        with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype):
+        with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype,
+                            enabled=device.startswith("cuda")):
             mask_logits, cls_logits = model(images)
         probs = torch.sigmoid(mask_logits.float())
 
@@ -241,16 +252,9 @@ def train_one_epoch(
     amp_dtype=torch.float16,
     grad_clip: float = 1.0,
     log_every: int = 20,
-    ema_source=None,
     channels_last: bool = False,
 ) -> dict[str, float]:
-    """Одна эпоха обучения.
-
-    ``ema_source`` — модуль, с которого снимаются веса для EMA. Он нужен, когда
-    ``model`` обёрнут в DataParallel: сглаживать надо исходный модуль, иначе в
-    состоянии появится префикс ``module.``.
-    """
-    ema_source = ema_source if ema_source is not None else model
+    """Одна эпоха обучения."""
     model.train()
     running: dict[str, float] = {}
     n = 0
@@ -279,7 +283,8 @@ def train_one_epoch(
 
         optimizer.zero_grad(set_to_none=True)
         t0 = time.time()
-        with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype):
+        with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype,
+                            enabled=device.startswith("cuda")):
             mask_logits, cls_logits = model(images)
             loss, parts = criterion(mask_logits, cls_logits, masks, labels)
         _sync()
@@ -301,7 +306,7 @@ def train_one_epoch(
         phase["opt"] += time.time() - t0
         t0 = time.time()
         if ema is not None:
-            ema.update(ema_source)
+            ema.update(model)
         _sync()
         phase["ema"] += time.time() - t0
 

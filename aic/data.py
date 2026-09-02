@@ -14,7 +14,12 @@
 from __future__ import annotations
 
 import io
+import os
 from dataclasses import dataclass
+
+# Albumentations иначе делает сетевой version-check при каждом запуске и шумит
+# warning-ом в offline-окружении. На аугментации это не влияет.
+os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
 
 import albumentations as A
 import cv2
@@ -36,7 +41,7 @@ def recompress(img: np.ndarray, quality: int) -> np.ndarray:
     return np.asarray(Image.open(io.BytesIO(buf.getvalue())).convert("RGB"))
 
 
-def build_train_augs(size: int, preset: str = "base") -> A.Compose:
+def build_train_augs(size: int, preset: str = "base", seed: int = 42) -> A.Compose:
     """Аугментации обучения.
 
     Пресеты нужны для A/B: лучший прогон переобучается (train loss падает, а
@@ -75,7 +80,7 @@ def build_train_augs(size: int, preset: str = "base") -> A.Compose:
     ]
 
     if preset == "base":
-        return A.Compose(geometric + photometric + frequency)
+        return A.Compose(geometric + photometric + frequency, seed=seed)
 
     if preset == "strong_freq":
         # Бьём по компрессионному шорткату сильнее: шире диапазон качества
@@ -92,7 +97,7 @@ def build_train_augs(size: int, preset: str = "base") -> A.Compose:
                 ],
                 p=0.5,
             ),
-        ])
+        ], seed=seed)
 
     if preset == "cutout":
         # Классическая мера против переобучения: часть кадра закрывается, и
@@ -105,7 +110,7 @@ def build_train_augs(size: int, preset: str = "base") -> A.Compose:
                 hole_width_range=(0.05, 0.15),
                 fill=0, p=0.4,
             ),
-        ])
+        ], seed=seed)
 
     if preset == "strong_geom":
         # Более широкая геометрия: масштаб и поворот сильнее, добавлено
@@ -120,14 +125,14 @@ def build_train_augs(size: int, preset: str = "base") -> A.Compose:
             ),
             A.GridDistortion(num_steps=5, distort_limit=0.2,
                              border_mode=cv2.BORDER_REFLECT_101, p=0.2),
-        ] + photometric + frequency)
+        ] + photometric + frequency, seed=seed)
 
     raise ValueError(f"неизвестный пресет аугментаций: {preset}")
 
 
-def build_val_augs(size: int) -> A.Compose:
+def build_val_augs(size: int, seed: int = 42) -> A.Compose:
     """На валидации — только приведение к рабочему разрешению (делается отдельно)."""
-    return A.Compose([])
+    return A.Compose([], seed=seed)
 
 
 @dataclass
@@ -136,8 +141,7 @@ class DatasetConfig:
     train: bool = True
     # Пресет аугментаций; влияет только на обучение, валидация не меняется
     aug_preset: str = "base"
-    # Пересжатие src-негативов в quality=100 выравнивает их с img/ и test
-    normalize_negative_quality: int = 100
+    seed: int = 42
 
 
 class ManipulationDataset(Dataset):
@@ -167,8 +171,8 @@ class ManipulationDataset(Dataset):
         self.img_source = img_source
         self.mask_source = mask_source or img_source
         self.cfg = config or DatasetConfig()
-        self.augs = (build_train_augs(self.cfg.size, self.cfg.aug_preset)
-                     if self.cfg.train else build_val_augs(self.cfg.size))
+        self.augs = (build_train_augs(self.cfg.size, self.cfg.aug_preset, self.cfg.seed)
+                     if self.cfg.train else build_val_augs(self.cfg.size, self.cfg.seed))
         self._n_failed = 0
 
     def __len__(self) -> int:

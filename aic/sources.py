@@ -1,8 +1,4 @@
-"""Единый доступ к файлам данных: локальная папка, локальный zip или удалённый zip.
-
-Один и тот же код обучения запускается и на кластере (данные распакованы),
-и на Kaggle (zip рядом), и локально (чтение по HTTP Range без загрузки архива).
-"""
+"""Единый доступ к файлам данных в локальной папке или ZIP-архиве."""
 
 from __future__ import annotations
 
@@ -56,30 +52,8 @@ class ZipSource:
         return (self.prefix + path) in self._names
 
 
-class RemoteZipSource:
-    """Удалённый zip на HuggingFace, чтение по HTTP Range.
-
-    Годится для smoke-запусков и разведки; для полноценного обучения слишком
-    медленно из-за задержек сети на каждую картинку.
-    """
-
-    def __init__(self, archive: str, prefix: str = ""):
-        from hfzip import open_archive  # локальный модуль репозитория
-
-        self.z = open_archive(archive)
-        self.prefix = prefix
-
-    def read(self, path: str) -> bytes:
-        return self.z.read(self.prefix + path)
-
-    def exists(self, path: str) -> bool:
-        return (self.prefix + path) in self.z.entries
-
-
 def make_source(spec: str, prefix: str = "") -> DataSource:
-    """Собрать источник по строке: путь к папке, путь к .zip или ``hf:<имя архива>``."""
-    if spec.startswith("hf:"):
-        return RemoteZipSource(spec[3:], prefix)
+    """Собрать источник по строке: путь к папке или локальному ZIP."""
     p = Path(spec)
     if p.suffix == ".zip":
         return ZipSource(p, prefix)

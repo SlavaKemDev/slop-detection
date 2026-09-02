@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import json
 import zipfile
 from pathlib import Path
 
@@ -36,7 +35,7 @@ def tqdm(*args, **kwargs):
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser()
-    p.add_argument("--data", required=True, help="папка, .zip или hf:<архив> с тестом")
+    p.add_argument("--data", required=True, help="папка или локальный .zip с тестом")
     p.add_argument("--test-csv", required=True)
     p.add_argument("--checkpoint", required=True)
     p.add_argument("--out", default="submission")
@@ -47,7 +46,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--threshold", type=float, default=None)
     p.add_argument("--cls-threshold", type=float, default=None)
     p.add_argument("--min-area", type=float, default=None)
-    p.add_argument("--use-ema", action="store_true", default=True)
+    p.add_argument("--use-ema", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--zip", action="store_true", help="упаковать результат в submission.zip")
     return p.parse_args()
 

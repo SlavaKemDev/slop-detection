@@ -5,7 +5,7 @@
 оспорить. Разведочный анализ данных — в [EDA_FINDINGS.md](EDA_FINDINGS.md).
 
 Лучший результат: **MaxViT-T + UNet @512, val AIC 0.9045** (Dice 0.8390,
-FPR 0.0189). Воспроизведение — [train_best.sh](train_best.sh).
+FPR 0.0189). Воспроизведение — [scripts/train_best.sh](scripts/train_best.sh).
 
 ---
 

@@ -19,6 +19,7 @@ LIMIT_GFLOPS = 100.0
 LIMIT_MS = 50.0
 
 CANDIDATES = [
+    ("tu-maxvit_tiny_tf_512.in1k", "unet"),
     ("resnet34", "unet"),
     ("resnet50", "unet"),
     ("timm-efficientnet-b3", "unet"),
@@ -69,6 +70,7 @@ def main() -> None:
     print(f"{'энкодер':>24} {'декодер':>12} {'размер':>7} {'GFLOPs':>9} {'запас':>7} {'мс':>7}")
     for encoder, decoder in CANDIDATES:
         for size in args.sizes:
+            model = None
             try:
                 model = build_model(
                     encoder=encoder, decoder=decoder,
@@ -81,7 +83,8 @@ def main() -> None:
             except Exception as exc:
                 print(f"{encoder:>24} {decoder:>12} {size:>7}  ошибка: {type(exc).__name__}: {exc}")
             finally:
-                del model
+                if model is not None:
+                    del model
                 if args.device == "cuda":
                     torch.cuda.empty_cache()
 

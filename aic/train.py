@@ -42,6 +42,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--out", default="runs/exp")
 
     p.add_argument("--encoder", default="timm-efficientnet-b4")
+    p.add_argument("--encoder-weights", default="imagenet",
+                   help="веса энкодера; 'none' отключает скачивание (для smoke)")
     p.add_argument("--decoder", default="unet")
     p.add_argument("--no-forensic-stem", action="store_true")
     p.add_argument("--size", type=int, default=512)
@@ -60,6 +62,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--weight-decay", type=float, default=1e-2)
     p.add_argument("--warmup-ratio", type=float, default=0.05)
+    p.add_argument("--lr-schedule", default="cosine",
+                   choices=["cosine", "linear", "constant"],
+                   help="расписание LR: для дообучения constant/linear не выбивают веса")
     p.add_argument("--encoder-lr-scale", type=float, default=1.0,
                    help="множитель шага для энкодера: он приходит обученным, "
                         "а декодер при смене разрешения собирается заново")
@@ -221,9 +226,10 @@ def main() -> None:
 
     model = build_model(
         encoder=args.encoder, decoder=args.decoder,
+        encoder_weights=(None if args.encoder_weights.lower() == "none" else args.encoder_weights),
         use_forensic_stem=not args.no_forensic_stem,
         drop_path_rate=args.drop_path,
-        img_size=args.img_size,
+        img_size=(args.img_size or (args.size if args.encoder.startswith("tu-") else None)),
         **({"decoder_channels": tuple(args.decoder_channels)}
            if args.decoder_channels else {}),
     ).to(device)
@@ -271,7 +277,8 @@ def main() -> None:
                                   fused=(device == "cuda"))
     total_steps = len(train_loader) * args.epochs
     scheduler = cosine_scheduler_with_warmup(
-        optimizer, total_steps, int(total_steps * args.warmup_ratio)
+        optimizer, total_steps, int(total_steps * args.warmup_ratio),
+        kind=args.lr_schedule,
     )
     scaler = torch.amp.GradScaler(device, enabled=amp_dtype == torch.float16)
 

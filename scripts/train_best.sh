@@ -34,7 +34,7 @@ base_resume=()
   --data "$TRAIN_DATA" --index "$TRAIN_CSV" --out "$base" \
   --encoder "$ENCODER" --decoder unet \
   --decoder-channels 128 64 32 16 8 \
-  --size 576 \
+  --size 576 --img-size 576 \
   --epochs 12 --batch-size "${BATCH_SIZE:-12}" --lr 2e-4 \
   --num-workers "$WORKERS" --epoch-samples 50000 \
   --channels-last --preprocessed "${base_resume[@]}"
@@ -46,7 +46,7 @@ final_start=(--init-from "$base/best.pth")
   --data "$TRAIN_DATA" --index "$TRAIN_CSV" --out "$final" \
   --encoder "$ENCODER" --decoder unet \
   --decoder-channels 128 64 32 16 8 \
-  --size 576 \
+  --size 576 --img-size 576 \
   --epochs 6 --batch-size "${BATCH_SIZE:-12}" --lr 2e-5 \
   --lr-schedule constant \
   --lovasz-weight 0.5 \

@@ -1,0 +1,86 @@
+run_name: maxvit576-combined
+
+paths:
+  data: data
+  checkpoints: checkpoints
+  logs: logs
+  submissions: submissions
+
+data:
+  download_workers: 12
+  extract_workers: 8
+  prepare_workers: 8
+  keep_archives: false
+
+warm_start:
+  path: checkpoints/pretrained/tiom4eg-sota.pth
+  url: https://disk.360.yandex.ru/d/7qva61QBvb8-dg
+  download_workers: 8
+
+model:
+  encoder: tu-maxvit_tiny_tf_512.in1k
+  encoder_weights: imagenet
+  decoder: unet
+  decoder_channels: [128, 64, 32, 16, 8]
+  size: 576
+  img_size: 576
+  no_decoder_attention: true  # SCSE оставлен в коде, но съедает критичный FLOPs-запас
+  forensic_activation: abs
+  classifier_mode: encoder
+  mask_evidence_fraction: 0.005
+  channels_last: true
+
+training:
+  batch_size: 12
+  num_workers: 8
+  epoch_samples: 50000
+  seed: 42
+  weight_decay: 0.01
+  encoder_lr_scale: 0.2
+  neg_fraction: 0.10
+  aug_preset: mild_freq
+  soft_mask: true
+
+loss:
+  bce_weight: 1.0
+  dice_weight: 1.0
+  lovasz_weight: 0.5
+  cls_weight: 0.5
+  aux_weight: 0.25
+  edge_weight: 0.2
+  positive_only_mask_loss: true
+  negative_area_weight: 0.1
+  negative_area_target: 0.005
+  boundary_radius: 2
+
+validation:
+  val_ratio: 0.06
+
+stages:
+  - name: base
+    epochs: 12
+    lr: 0.0002
+    warmup_ratio: 0.05
+    lr_schedule: cosine
+  - name: lovasz-finetune
+    epochs: 4
+    lr: 0.00002
+    encoder_lr_scale: 0.5
+    warmup_ratio: 0.0
+    lr_schedule: constant
+
+comet:
+  enabled: auto
+  project: aic-digital-detective
+  workspace: null
+  mode: auto
+  tags: [maxvit, 576, combined, soft-mask, lovasz]
+  log_checkpoints: false
+  # На каждой эпохе: фиксированные positive/negative из train и validation/test.
+  samples_per_class: 1
+
+submission:
+  enabled: true
+  batch_size: 16
+  num_workers: 8
+  path_prefix: ""

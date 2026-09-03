@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +19,8 @@ from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
+import torch
+import yaml
 from PIL import Image
 
 
@@ -116,6 +120,61 @@ def _verify_submission(path: Path, expected_sizes: list[tuple[int, int]]) -> Non
                         raise AssertionError(f"{prediction}: значения маски {values}")
 
 
+def _verify_fixed_sample_logging() -> None:
+    """Проверить формирование четырёх Comet-картинок без сетевого Comet SDK."""
+    project = Path(__file__).resolve().parents[1]
+    if str(project) not in sys.path:
+        sys.path.insert(0, str(project))
+    from aic.train import _log_fixed_samples
+
+    class Dataset:
+        def __getitem__(self, index: int) -> dict:
+            image = torch.full((3, 16, 16), 0.25 + index * 0.25)
+            mask = torch.zeros(1, 16, 16)
+            if index == 0:
+                mask[:, 4:12, 4:12] = 1
+            return {"image": image, "mask": mask}
+
+    class Model(torch.nn.Module):
+        def forward(self, images: torch.Tensor):
+            mask = torch.full((len(images), 1, 16, 16), -2.0)
+            mask[:, :, 5:11, 5:11] = 2.0
+            classification = torch.tensor([[2.0], [-2.0], [2.0], [-2.0]])
+            return mask, classification
+
+    class Recorder:
+        enabled = True
+
+        def __init__(self):
+            self.images: list[dict] = []
+            self.metrics: dict[str, float] = {}
+
+        def log_image(self, image_data, **kwargs):
+            assert isinstance(image_data, Image.Image)
+            assert image_data.size == (48, 58)
+            self.images.append(kwargs)
+
+        def log_metrics(self, values, **kwargs):
+            del kwargs
+            self.metrics.update(values)
+
+    samples = [
+        {"split": split, "class": class_name, "name": f"{split}/{class_name}",
+         "dataset_index": index, "img_path": f"{split}-{class_name}.jpg",
+         "kind": "stage1_pos" if index == 0 else "stage1_neg", "label": 1 - index}
+        for split in ("train", "test")
+        for index, class_name in enumerate(("positive", "negative"))
+    ]
+    recorder = Recorder()
+    _log_fixed_samples(
+        Model(), {"train": Dataset(), "test": Dataset()}, samples, recorder,
+        device="cpu", amp_dtype=torch.float16, channels_last=False, epoch=1,
+        best={"threshold": 0.5, "cls_threshold": 0.5, "min_area": 0.0},
+    )
+    assert len(recorder.images) == 4
+    assert len(recorder.metrics) == 12
+
+
 def main() -> None:
     args = parse_args()
     project = Path(__file__).resolve().parents[1]
@@ -125,37 +184,53 @@ def main() -> None:
         root = Path(value)
         root.mkdir(parents=True, exist_ok=True)
         raw_data, test_csv = _make_data(root)
-        index_dir = root / "index"
+        managed_data = root / "data"
+        shutil.copytree(raw_data, managed_data / "raw", dirs_exist_ok=True)
+        shutil.copytree(test_csv.parent, managed_data / "raw/test_stage1", dirs_exist_ok=True)
+        config = {
+            "run_name": "smoke",
+            "paths": {
+                "data": str(managed_data),
+                "checkpoints": str(root / "checkpoints"),
+                "logs": str(root / "logs"),
+                "submissions": str(root / "submissions"),
+            },
+            "data": {"prepare_workers": 2},
+            "model": {
+                "encoder": "resnet18", "encoder_weights": "none",
+                "decoder": "unet", "decoder_channels": [128, 64, 32, 16, 8],
+                "size": 64, "no_decoder_attention": True,
+            },
+            "training": {
+                "batch_size": 2, "num_workers": 0, "epoch_samples": 4,
+                "seed": 42, "ema_decay": 0,
+            },
+            "loss": {"focal": True, "lovasz_weight": 0.5},
+            "stages": [{"name": "base", "epochs": 1, "lr": 1e-3}],
+            "comet": {"enabled": False},
+            "submission": {
+                "enabled": True, "batch_size": 2, "num_workers": 0,
+                "path_prefix": "",
+            },
+        }
+        config_path = root / "smoke.yaml"
+        config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
         _run([
-            sys.executable, "-m", "aic.prepare",
-            "--raw-data", str(raw_data), "--out", str(index_dir),
-            "--workers", "2",
+            sys.executable, "-m", "aic.launch", "--root", str(project),
+            "--config", str(config_path),
         ], project)
-        train_csv = index_dir / "stage1/train.csv"
-        if not train_csv.is_file():
-            raise AssertionError(f"подготовленный train.csv не создан: {train_csv}")
-        run = root / "run"
-        _run([
-            sys.executable, "-m", "aic.train",
-            "--data", str(raw_data), "--index", str(train_csv), "--out", str(run),
-            "--encoder", "resnet18", "--encoder-weights", "none",
-            "--decoder", "unet", "--size", "64", "--epochs", "1",
-            "--batch-size", "2", "--lr", "1e-3", "--num-workers", "0",
-            "--epoch-samples", "4", "--ema-decay", "0", "--focal",
-        ], project)
-        checkpoint = run / "best.pth"
-        if not checkpoint.is_file():
-            raise AssertionError(f"checkpoint не создан: {checkpoint}")
-
-        output = root / "submission"
-        _run([
-            sys.executable, "-m", "aic.predict",
-            "--data", str(test_csv.parent), "--test-csv", str(test_csv),
-            "--checkpoint", str(checkpoint), "--out", str(output),
-            "--path-prefix", "", "--batch-size", "2", "--num-workers", "0", "--zip",
-        ], project)
-        _verify_submission(Path(str(output) + ".zip"), [(75, 61), (69, 83), (92, 70)])
-        print(f"SMOKE OK: train → val → checkpoint → predict → {output}.zip", flush=True)
+        output = root / "submissions/smoke.zip"
+        _verify_submission(output, [(75, 61), (69, 83), (92, 70)])
+        assert (root / "checkpoints/smoke/base/best.pth").is_file()
+        assert (root / "logs/smoke/base/train.log").is_file()
+        fixed_samples = json.loads(
+            (root / "logs/smoke/base/fixed_samples.json").read_text(encoding="utf-8")
+        )
+        assert {sample["name"] for sample in fixed_samples} == {
+            "train/positive", "train/negative", "test/positive", "test/negative"
+        }
+        _verify_fixed_sample_logging()
+        print(f"SMOKE OK: launcher → train → val → checkpoint → {output}", flush=True)
 
 
 if __name__ == "__main__":

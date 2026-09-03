@@ -24,6 +24,7 @@ os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
 import albumentations as A
 import cv2
 import numpy as np
+import pandas as pd
 import torch
 import segmentation_models_pytorch as smp
 from PIL import Image
@@ -78,9 +79,7 @@ def build_train_augs(size: int, preset: str = "base", seed: int = 42) -> A.Compo
         A.RandomBrightnessContrast(0.2, 0.2, p=0.4),
         A.HueSaturationValue(10, 15, 10, p=0.2),
     ]
-    # Разрушители высоких частот: без них модель цепляется за уровень сжатия
-    # и размер кадра, с ними — вынуждена смотреть на содержимое
-    frequency = [
+    strong_frequency = [
         A.ImageCompression(quality_range=(55, 100), p=0.5),
         A.OneOf(
             [
@@ -93,9 +92,28 @@ def build_train_augs(size: int, preset: str = "base", seed: int = 42) -> A.Compo
             p=0.3,
         ),
     ]
+    mild_frequency = [
+        A.ImageCompression(quality_range=(90, 100), p=0.25),
+        A.OneOf(
+            [
+                A.GaussianBlur(blur_limit=(3, 3)),
+                A.GaussNoise(std_range=(0.01, 0.035)),
+                A.Downscale(scale_range=(0.8, 0.95),
+                            interpolation_pair={"downscale": cv2.INTER_AREA,
+                                                "upscale": cv2.INTER_LINEAR}),
+            ],
+            p=0.10,
+        ),
+    ]
 
     if preset == "base":
-        return A.Compose(geometric + photometric + frequency, seed=seed)
+        return A.Compose(geometric + photometric + strong_frequency, seed=seed)
+
+    if preset == "mild_freq":
+        return A.Compose(geometric + photometric + mild_frequency, seed=seed)
+
+    if preset == "no_freq":
+        return A.Compose(geometric + photometric, seed=seed)
 
     if preset == "strong_freq":
         # Бьём по компрессионному шорткату сильнее: шире диапазон качества
@@ -118,12 +136,12 @@ def build_train_augs(size: int, preset: str = "base", seed: int = 42) -> A.Compo
         # Классическая мера против переобучения: часть кадра закрывается, и
         # модель не может опереться на один участок. Маска не трогается —
         # закрытая область остаётся размеченной как есть.
-        return A.Compose(geometric + photometric + frequency + [
+        return A.Compose(geometric + photometric + strong_frequency + [
             A.CoarseDropout(
                 num_holes_range=(1, 6),
                 hole_height_range=(0.05, 0.15),
                 hole_width_range=(0.05, 0.15),
-                fill=0, p=0.4,
+                fill=0, fill_mask=0, p=0.4,
             ),
         ], seed=seed)
 
@@ -140,7 +158,7 @@ def build_train_augs(size: int, preset: str = "base", seed: int = 42) -> A.Compo
             ),
             A.GridDistortion(num_steps=5, distort_limit=0.2,
                              border_mode=cv2.BORDER_REFLECT_101, p=0.2),
-        ] + photometric + frequency, seed=seed)
+        ] + photometric + strong_frequency, seed=seed)
 
     raise ValueError(f"неизвестный пресет аугментаций: {preset}")
 
@@ -158,6 +176,7 @@ class DatasetConfig:
     aug_preset: str = "base"
     seed: int = 42
     interpolation: int = cv2.INTER_LINEAR
+    soft_mask: bool = False
 
 
 class ManipulationDataset(Dataset):
@@ -204,14 +223,15 @@ class ManipulationDataset(Dataset):
         return img
 
     def _load_mask(self, idx: int, shape: tuple[int, int]) -> np.ndarray:
+        soft = self.cfg.train and self.cfg.soft_mask
         path = self.mask_paths[idx]
         if path is None:
-            return np.zeros(shape, dtype=np.uint8)
+            return np.zeros(shape, dtype=(np.float32 if soft else np.uint8))
         raw = self.mask_source.read(path)
         m = np.asarray(Image.open(io.BytesIO(raw)))
         if m.ndim == 3:
             m = m[..., 0]
-        return (m > 128).astype(np.uint8)
+        return m.astype(np.float32) / 255.0 if soft else (m > 128).astype(np.uint8)
 
     def __getitem__(self, idx: int) -> dict:
         try:
@@ -234,13 +254,16 @@ class ManipulationDataset(Dataset):
             fallback = int(np.random.choice(same_label))
             return self[fallback] if fallback != idx else self[(idx + 1) % len(self)]
 
+        mask_interpolation = (cv2.INTER_AREA if self.cfg.train and self.cfg.soft_mask
+                              else cv2.INTER_NEAREST)
         if mask.shape != img.shape[:2]:
-            mask = cv2.resize(mask, (img.shape[1], img.shape[0]), interpolation=cv2.INTER_NEAREST)
+            mask = cv2.resize(mask, (img.shape[1], img.shape[0]),
+                              interpolation=mask_interpolation)
 
         orig_h, orig_w = img.shape[:2]
         size = self.cfg.size
         img = cv2.resize(img, (size, size), interpolation=self.cfg.interpolation)
-        mask = cv2.resize(mask, (size, size), interpolation=cv2.INTER_NEAREST)
+        mask = cv2.resize(mask, (size, size), interpolation=mask_interpolation)
 
         if self.cfg.train:
             out = self.augs(image=img, mask=mask)
@@ -299,7 +322,8 @@ class TestDataset(Dataset):
 
 
 def make_balanced_sampler(index, neg_fraction: float = 0.3, seed: int = 42,
-                          num_samples: int | None = None):
+                          num_samples: int | None = None,
+                          small_boost: float = 0.0):
     """Сэмплер, выводящий долю негативов в батче на заданный уровень.
 
     В stage1 негативов всего 3%, а метрика штрафует ложные срабатывания наравне
@@ -315,6 +339,14 @@ def make_balanced_sampler(index, neg_fraction: float = 0.3, seed: int = 42,
     w_pos = (1.0 - neg_fraction) / n_pos
     w_neg = neg_fraction / n_neg
     weights = np.where(labels == 1, w_pos, w_neg)
+    if small_boost > 0 and "area_frac" in index:
+        area = pd.to_numeric(index["area_frac"], errors="coerce").to_numpy(np.float64)
+        area = np.where(np.isfinite(area) & (area > 0), area, 0.1)
+        multiplier = np.clip((0.1 / area) ** small_boost, 1.0, 8.0)
+        positive = labels == 1
+        weights = weights.astype(np.float64)
+        weights[positive] *= multiplier[positive]
+        weights[positive] *= (1.0 - neg_fraction) / weights[positive].sum()
     generator = torch.Generator().manual_seed(seed)
     return torch.utils.data.WeightedRandomSampler(
         torch.as_tensor(weights, dtype=torch.double),

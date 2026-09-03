@@ -79,6 +79,10 @@ target/
 .ipynb_checkpoints
 
 # Данные и результаты воспроизводимого пайплайна
+data/
+checkpoints/
+logs/
+submissions/
 data_raw/
 data_576/
 artifacts/
@@ -225,3 +229,4 @@ __marimo__/
 
 # Own
 results/
+.DS_Store

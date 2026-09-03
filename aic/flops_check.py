@@ -61,20 +61,36 @@ def latency_ms(model: torch.nn.Module, size: int, device: str, iters: int = 30) 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--sizes", type=int, nargs="+", default=[512])
+    ap.add_argument("--sizes", type=int, nargs="+", default=[576])
+    ap.add_argument("--encoder", default="tu-maxvit_tiny_tf_512.in1k")
+    ap.add_argument("--decoder", default="unet")
+    ap.add_argument("--decoder-channels", type=int, nargs="+",
+                    default=[128, 64, 32, 16, 8])
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    ap.add_argument("--stem", action="store_true", help="считать с forensic-стемом")
+    ap.add_argument("--stem", action=argparse.BooleanOptionalAction, default=True,
+                    help="считать с forensic-веткой")
+    ap.add_argument("--decoder-attention", action="store_true")
+    ap.add_argument("--forensic-activation", default="abs",
+                    choices=["abs", "logabs", "square", "tlu"])
     ap.add_argument("--latency", action="store_true")
+    ap.add_argument("--all-candidates", action="store_true")
     args = ap.parse_args()
 
     print(f"{'энкодер':>24} {'декодер':>12} {'размер':>7} {'GFLOPs':>9} {'запас':>7} {'мс':>7}")
-    for encoder, decoder in CANDIDATES:
+    candidates = CANDIDATES if args.all_candidates else [(args.encoder, args.decoder)]
+    for encoder, decoder in candidates:
         for size in args.sizes:
             model = None
             try:
                 model = build_model(
                     encoder=encoder, decoder=decoder,
                     encoder_weights=None, use_forensic_stem=args.stem,
+                    decoder_channels=tuple(args.decoder_channels),
+                    decoder_attention="scse" if args.decoder_attention else None,
+                    deep_supervision=False,
+                    img_size=size if encoder.startswith("tu-") else None,
+                    forensic_activation=args.forensic_activation,
+                    classifier_mode="encoder",
                 )
                 g = strict_gflops(model, size)
                 ms = latency_ms(model, size, args.device) if args.latency else float("nan")

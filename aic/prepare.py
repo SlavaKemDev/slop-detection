@@ -60,12 +60,21 @@ def _mask_area(source: Path) -> float:
     return float((mask > 128).mean())
 
 
-def main() -> None:
-    args = parse_args()
-    raw_root = Path(args.raw_data).expanduser().resolve()
-    out_root = Path(args.out).expanduser().resolve()
+def prepare_index(raw_data: str | Path, out: str | Path, workers: int = 8) -> Path:
+    """Построить индекс и вернуть путь к CSV; повторный вызов безопасен."""
+    workers = max(1, workers)
+    raw_root = Path(raw_data).expanduser().resolve()
+    out_root = Path(out).expanduser().resolve()
     if raw_root == out_root:
         raise ValueError("--out должен отличаться от --raw-data")
+    output_csv = out_root / "stage1/train.csv"
+    manifest_path = out_root / "preprocess.json"
+    if output_csv.is_file() and manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if (manifest.get("index_version") == 2 and
+                Path(manifest.get("raw_data", "")).resolve() == raw_root):
+            print(f"индекс уже готов: {output_csv}", flush=True)
+            return output_csv
     train_csv = _find_train_csv(raw_root)
     table = pd.read_csv(train_csv, low_memory=False).reset_index(drop=True)
     required = ("orgl_img_path", "chng_img_path", "gt_path")
@@ -80,7 +89,7 @@ def main() -> None:
     mask_sources = sorted({pair[0] for pair in resolved["gt_path"] if pair is not None})
     print(f"масок для анализа: {len(mask_sources)}", flush=True)
     mask_areas: dict[Path, float] = {}
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         for source, area in zip(mask_sources,
                                 tqdm(pool.map(_mask_area, mask_sources),
                                      total=len(mask_sources), desc="masks")):
@@ -98,10 +107,10 @@ def main() -> None:
     if "source" not in enriched:
         enriched["source"] = "stage1"
 
-    output_csv = out_root / "stage1/train.csv"
     output_csv.parent.mkdir(parents=True, exist_ok=True)
     enriched.to_csv(output_csv, index=False)
     manifest = {
+        "index_version": 2,
         "raw_data": str(raw_root), "pixels_materialized": False, "rows": len(enriched),
         "positive": int((~enriched["is_neg"]).sum()),
         "negative": int(enriched["is_neg"].sum()),
@@ -111,6 +120,12 @@ def main() -> None:
     )
     print(f"индекс: {output_csv}", flush=True)
     print(json.dumps(manifest, ensure_ascii=False), flush=True)
+    return output_csv
+
+
+def main() -> None:
+    args = parse_args()
+    prepare_index(args.raw_data, args.out, args.workers)
 
 
 if __name__ == "__main__":

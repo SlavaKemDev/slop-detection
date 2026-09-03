@@ -55,10 +55,17 @@ class BayarConv2d(nn.Module):
 
 
 class ForensicFeatures(nn.Module):
-    """SRM/Bayar-признаки на сетке H/4 для дешёвой fusion в декодере."""
+    """SRM/Bayar-признаки на сетке H/4 для дешёвой fusion в декодере.
 
-    def __init__(self):
+    Нелинейность применяется до уменьшения разрешения: иначе положительные и
+    отрицательные high-pass отклики взаимно уничтожаются в average pooling.
+    """
+
+    def __init__(self, activation: str = "abs"):
         super().__init__()
+        if activation not in {"abs", "logabs", "square", "tlu"}:
+            raise ValueError(f"неизвестная forensic-нелинейность: {activation}")
+        self.activation = activation
         srm = torch.zeros(9, 3, 5, 5)
         for i, (kernel, scale) in enumerate(zip(_SRM_KERNELS, _SRM_SCALES)):
             k = torch.tensor(kernel, dtype=torch.float32) / scale
@@ -67,7 +74,8 @@ class ForensicFeatures(nn.Module):
         self.register_buffer("srm", srm)
         self.bayar = BayarConv2d(3, 3, 5)
         self.project = nn.Sequential(
-            nn.Conv2d(12, 16, kernel_size=3, padding=1, bias=False),
+            nn.Conv2d(12, 16, kernel_size=3, padding=1,
+                      stride=(4 if activation == "tlu" else 1), bias=False),
             nn.BatchNorm2d(16),
             nn.SiLU(inplace=True),
         )
@@ -77,6 +85,16 @@ class ForensicFeatures(nn.Module):
             F.conv2d(x, self.srm, padding=2),
             self.bayar(x),
         ], dim=1)
+        if self.activation == "abs":
+            residuals = residuals.abs()
+        elif self.activation == "logabs":
+            residuals = torch.log1p(residuals.abs())
+        elif self.activation == "square":
+            residuals = residuals.square()
+        else:
+            # Для signed TLU используем обучаемый stride-downsample вместо
+            # average pooling, который снова погасил бы остатки.
+            return self.project(residuals.clamp(-3.0, 3.0))
         residuals = F.avg_pool2d(residuals, kernel_size=4, stride=4)
         return self.project(residuals)
 
@@ -93,8 +111,17 @@ class ManipulationSegmenter(nn.Module):
         decoder_channels: tuple[int, ...] = (256, 128, 64, 32, 16),
         decoder_attention: str | None = "scse",
         deep_supervision: bool = True,
+        img_size: int | None = None,
+        drop_path_rate: float = 0.0,
+        forensic_activation: str = "abs",
+        classifier_mode: str = "encoder",
+        mask_evidence_fraction: float = 0.005,
     ):
         super().__init__()
+        if classifier_mode not in {"encoder", "detached_mask", "joint_mask"}:
+            raise ValueError(f"неизвестный classifier_mode: {classifier_mode}")
+        self.classifier_mode = classifier_mode
+        self.mask_evidence_fraction = mask_evidence_fraction
         aux_params = {"classes": 1, "dropout": 0.2, "pooling": "avg"}
         common = dict(
             encoder_name=encoder,
@@ -103,6 +130,10 @@ class ManipulationSegmenter(nn.Module):
             classes=1,
             aux_params=aux_params,
         )
+        if encoder.startswith("tu-") and img_size is not None:
+            common["img_size"] = img_size
+        if encoder.startswith("tu-") and drop_path_rate > 0:
+            common["drop_path_rate"] = drop_path_rate
         if decoder == "unet":
             self.net = smp.Unet(
                 decoder_channels=decoder_channels,
@@ -135,7 +166,7 @@ class ManipulationSegmenter(nn.Module):
         )
         self.decoder_name = decoder
         self.deep_supervision = deep_supervision and decoder == "unet"
-        self.forensic = ForensicFeatures() if use_forensic_stem else None
+        self.forensic = ForensicFeatures(forensic_activation) if use_forensic_stem else None
         if self.forensic is not None:
             final_channels = decoder_channels[-1]
             self.forensic_fusion = nn.Conv2d(16, final_channels, kernel_size=1)
@@ -154,13 +185,14 @@ class ManipulationSegmenter(nn.Module):
             self.aux_heads = nn.ModuleList()
             self.edge_head = None
 
-        # Начинаем с прежней encoder classification head. Второй вход — средняя
-        # вероятность top-1% пикселей маски — постепенно учит голову учитывать
-        # согласованность глобального решения с локализацией.
-        self.cls_fusion = nn.Linear(2, 1)
-        with torch.no_grad():
-            self.cls_fusion.weight.copy_(torch.tensor([[1.0, 0.0]]))
-            self.cls_fusion.bias.zero_()
+        self.cls_fusion = None
+        if classifier_mode != "encoder":
+            # Инициализация сохраняет старое encoder-only поведение. В default
+            # detached-режиме image BCE не раздувает маленькую маску градиентом.
+            self.cls_fusion = nn.Linear(2, 1)
+            with torch.no_grad():
+                self.cls_fusion.weight.copy_(torch.tensor([[1.0, 0.0]]))
+                self.cls_fusion.bias.zero_()
 
     def _decode_unet(self, features: list[torch.Tensor]) -> tuple[torch.Tensor, list[torch.Tensor]]:
         """UNet decoder с доступом к промежуточным картам для train-only heads."""
@@ -194,9 +226,15 @@ class ManipulationSegmenter(nn.Module):
 
         mask_logits = self.net.segmentation_head(decoded)
         cls_logits = self.net.classification_head(features[-1])
-        k = max(1, mask_logits.shape[-2] * mask_logits.shape[-1] // 100)
-        mask_evidence = torch.topk(mask_logits.flatten(1), k=k, dim=1).values.mean(1, keepdim=True)
-        cls_logits = self.cls_fusion(torch.cat([cls_logits, mask_evidence], dim=1))
+        if self.cls_fusion is not None:
+            k = max(1, round(mask_logits.shape[-2] * mask_logits.shape[-1]
+                             * self.mask_evidence_fraction))
+            mask_evidence = torch.topk(
+                mask_logits.flatten(1), k=k, dim=1
+            ).values.mean(1, keepdim=True)
+            if self.classifier_mode == "detached_mask":
+                mask_evidence = mask_evidence.detach()
+            cls_logits = self.cls_fusion(torch.cat([cls_logits, mask_evidence], dim=1))
 
         if self.training and self.deep_supervision:
             aux_logits = [head(stage) for head, stage in zip(self.aux_heads, stages[:-1])]
@@ -220,11 +258,29 @@ class ModelEma:
             p.requires_grad_(False)
         self.decay = decay
 
+        self._ema_f: list[torch.Tensor] = []
+        self._src_f: list[torch.Tensor] = []
+        self._other: list[tuple[torch.Tensor, torch.Tensor]] = []
+        self._bound_to: int | None = None
+
+    def _bind(self, model: nn.Module) -> None:
+        source = model.state_dict()
+        for key, value in self.module.state_dict().items():
+            if value.dtype.is_floating_point:
+                self._ema_f.append(value)
+                self._src_f.append(source[key])
+            else:
+                self._other.append((value, source[key]))
+        self._bound_to = id(model)
+
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
-        msd = model.state_dict()
-        for k, v in self.module.state_dict().items():
-            if v.dtype.is_floating_point:
-                v.mul_(self.decay).add_(msd[k].detach(), alpha=1.0 - self.decay)
-            else:
-                v.copy_(msd[k])
+        if self._bound_to != id(model):
+            self._ema_f.clear()
+            self._src_f.clear()
+            self._other.clear()
+            self._bind(model)
+        torch._foreach_mul_(self._ema_f, self.decay)
+        torch._foreach_add_(self._ema_f, self._src_f, alpha=1.0 - self.decay)
+        for destination, source in self._other:
+            destination.copy_(source)

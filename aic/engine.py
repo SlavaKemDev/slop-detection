@@ -204,6 +204,10 @@ def aic_from_stats(
             sel = (~is_pos) & (stats.kind == kind)
             if sel.any():
                 out[f"fpr_{kind}"] = float(false_alarm[sel].mean())
+        for kind in ("holdout_gen", "holdout_sib", "stage1_pos"):
+            sel = is_pos & (stats.kind == kind)
+            if sel.any():
+                out[f"dice_{kind}"] = float(dice[sel].mean())
     return out
 
 
@@ -255,8 +259,13 @@ def train_one_epoch(
     grad_clip: float = 1.0,
     log_every: int = 20,
     channels_last: bool = False,
+    ema_source=None,
+    tracker=None,
+    epoch: int = 0,
+    global_step_start: int = 0,
 ) -> dict[str, float]:
     """Одна эпоха обучения."""
+    ema_source = ema_source if ema_source is not None else model
     model.train()
     running: dict[str, float] = {}
     n = 0
@@ -313,7 +322,7 @@ def train_one_epoch(
         phase["opt"] += time.time() - t0
         t0 = time.time()
         if ema is not None:
-            ema.update(model)
+            ema.update(ema_source)
         _sync()
         phase["ema"] += time.time() - t0
 
@@ -322,30 +331,58 @@ def train_one_epoch(
         for k, v in parts.items():
             running[k] = running.get(k, 0.0) + v
         if step % log_every == 0 or step == 3:
+            elapsed = time.time() - t_start
+            seen = (step + 1) * images.shape[0]
             pbar.set_postfix({k: f"{v/n:.4f}" for k, v in running.items()})
             if verbose and step:
-                elapsed = time.time() - t_start
-                seen = (step + 1) * images.shape[0]
                 eta = elapsed / (step + 1) * (n_steps - step - 1)
                 ph = "  ".join(f"{k}={v / (step + 1) * 1000:.0f}мс"
                                 for k, v in phase.items())
                 print(f"  шаг {step + 1}/{n_steps}  loss={running['total'] / n:.4f}  "
                       f"{seen / elapsed:.0f} изобр/с  осталось ~{eta / 60:.1f} мин  "
                       f"[{ph}]", flush=True)
+            if tracker is not None:
+                tracker.log_metrics(
+                    {f"train/{key}": value / n for key, value in running.items()}
+                    | {
+                        "train/images_per_second": seen / max(elapsed, 1e-8),
+                        "train/lr": optimizer.param_groups[0]["lr"],
+                    },
+                    step=global_step_start + step,
+                    epoch=epoch,
+                )
 
     return {k: v / max(n, 1) for k, v in running.items()}
 
 
 def cosine_scheduler_with_warmup(
-    optimizer, total_steps: int, warmup_steps: int, min_lr_ratio: float = 0.02
+    optimizer,
+    total_steps: int,
+    warmup_steps: int,
+    min_lr_ratio: float = 0.02,
+    kind: str = "cosine",
+    stable_ratio: float = 0.7,
 ):
-    """Линейный разогрев и косинусное затухание — по шагам, а не по эпохам."""
+    """Warmup + cosine/linear/constant/WSD расписание по шагам."""
+    if kind not in {"cosine", "linear", "constant", "wsd"}:
+        raise ValueError(f"неизвестное расписание LR: {kind}")
 
     def lr_lambda(step: int) -> float:
         if step < warmup_steps:
             return step / max(1, warmup_steps)
         progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
         progress = min(1.0, progress)
+        if kind == "constant":
+            return 1.0
+        if kind == "linear":
+            return min_lr_ratio + (1 - min_lr_ratio) * (1 - progress)
+        if kind == "wsd":
+            if progress <= stable_ratio:
+                return 1.0
+            decay = (progress - stable_ratio) / max(1e-8, 1 - stable_ratio)
+            return min_lr_ratio + (1 - min_lr_ratio) * 0.5 * (
+                1 + math.cos(math.pi * decay)
+            )
         cosine = 0.5 * (1 + math.cos(math.pi * progress))
         return min_lr_ratio + (1 - min_lr_ratio) * cosine
 

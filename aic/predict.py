@@ -57,10 +57,10 @@ def main() -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
-    if ckpt.get("architecture_version") != 2:
+    if ckpt.get("architecture_version") != 3:
         raise ValueError(
             "checkpoint относится к старой архитектуре; для текущего pipeline "
-            "нужен checkpoint с architecture_version=2"
+            "нужен checkpoint с architecture_version=3"
         )
     saved = ckpt["args"]
     best = ckpt.get("best", {})
@@ -75,12 +75,21 @@ def main() -> None:
     model = build_model(
         encoder=saved["encoder"], decoder=saved["decoder"],
         encoder_weights=None, use_forensic_stem=not saved["no_forensic_stem"],
+        decoder_channels=tuple(saved.get("decoder_channels", (256, 128, 64, 32, 16))),
         decoder_attention=(None if saved.get("no_decoder_attention", False) else "scse"),
         deep_supervision=not saved.get("no_deep_supervision", False),
+        img_size=saved.get("img_size") or saved.get("size"),
+        drop_path_rate=saved.get("drop_path", 0.0),
+        forensic_activation=saved.get("forensic_activation", "abs"),
+        classifier_mode=saved.get("classifier_mode", "encoder"),
+        mask_evidence_fraction=saved.get("mask_evidence_fraction", 0.005),
     )
     state = ckpt["ema"] if (args.use_ema and ckpt.get("ema")) else ckpt["model"]
     model.load_state_dict(state)
     model = model.to(device).eval()
+    channels_last = bool(saved.get("channels_last", False))
+    if channels_last:
+        model = model.to(memory_format=torch.channels_last)
 
     with open(args.test_csv, newline="", encoding="utf-8") as f:
         rows = [r["img_path"].strip() for r in csv.DictReader(f)]
@@ -103,6 +112,8 @@ def main() -> None:
     idx = 0
     for batch in tqdm(loader, desc="predict"):
         images = batch["image"].to(device, non_blocking=True)
+        if channels_last:
+            images = images.to(memory_format=torch.channels_last)
         with torch.autocast(device_type=device.split(":")[0], dtype=torch.float16,
                             enabled=device == "cuda"):
             mask_logits, cls_logits = model(images)

@@ -57,8 +57,9 @@ def assign_groups(df: pd.DataFrame) -> pd.Series:
     ds = _DisjointSet()
     for i, row in enumerate(df.itertuples(index=False)):
         key = f"row:{i}"
-        ds.union(key, f"gt:{row.gt_path}")
-        if isinstance(row.orgl_img_path, str):
+        if isinstance(row.gt_path, str) and row.gt_path:
+            ds.union(key, f"gt:{row.gt_path}")
+        if isinstance(row.orgl_img_path, str) and row.orgl_img_path:
             ds.union(key, f"src:{row.orgl_img_path}")
         # Базовый идентификатор кадра из имени файла — связывает строки без orgl_img_path
         ds.union(key, f"base:{_base_id(row.chng_img_path)}")
@@ -156,6 +157,46 @@ def split_index(
 
     is_val = index["group"].isin(val_groups)
     return index[~is_val].reset_index(drop=True), index[is_val].reset_index(drop=True)
+
+
+def split_by_generator(
+    index: pd.DataFrame,
+    holdout: list[str],
+    val_ratio: float = 0.06,
+    seed: int = 42,
+    stage1_neg_val_ratio: float = 0.25,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Убрать целые семейства генераторов в диагностическую валидацию.
+
+    В val переносятся полные связанные группы, а соседние изображения знакомых
+    генераторов маркируются отдельно. Разница ``holdout_gen``/``holdout_sib``
+    отделяет перенос на новый метод от переноса на новую сцену.
+    """
+    keys = [key.lower() for key in holdout]
+    positive = index["label"] == 1
+    matches = index["img_path"].str.lower().apply(
+        lambda path: any(key in path for key in keys)
+    ) & positive
+    holdout_groups = set(index.loc[matches, "group"].unique())
+    if not holdout_groups:
+        raise ValueError(f"в индексе не найдены генераторы: {holdout}")
+
+    _, negative_val = split_index(
+        index[~positive], val_ratio, seed, stage1_neg_val_ratio
+    )
+    validation_groups = holdout_groups | set(negative_val["group"].unique())
+    is_validation = index["group"].isin(validation_groups)
+    train = index[~is_validation].reset_index(drop=True)
+    validation = index[is_validation].copy().reset_index(drop=True)
+
+    val_positive = validation["label"] == 1
+    in_holdout_group = validation["group"].isin(holdout_groups)
+    direct_match = validation["img_path"].str.lower().apply(
+        lambda path: any(key in path for key in keys)
+    )
+    validation.loc[val_positive & in_holdout_group & direct_match, "kind"] = "holdout_gen"
+    validation.loc[val_positive & in_holdout_group & ~direct_match, "kind"] = "holdout_sib"
+    return train, validation
 
 
 def describe_split(train: pd.DataFrame, val: pd.DataFrame) -> str:

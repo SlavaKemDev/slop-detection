@@ -1,8 +1,4 @@
-"""Точка входа обучения.
-
-Запускается одинаково локально и на вычислительном сервере; различаются только
-пути и параметры командной строки.
-"""
+"""Обучение объединённой MaxViT-576 модели с auto-data и Comet ML."""
 
 from __future__ import annotations
 
@@ -14,268 +10,575 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
+from PIL import Image, ImageDraw
 from torch.utils.data import DataLoader
 
-from .data import (
-    DatasetConfig,
-    ManipulationDataset,
-    encoder_preprocessing,
-    make_balanced_sampler,
-)
-from .engine import (
-    collect_val_stats,
-    memory_report,
-    cosine_scheduler_with_warmup,
-    seed_worker,
-    set_seed,
-    train_one_epoch,
-    tune_thresholds,
-)
-from .index import build_index, describe_split, split_index
+from .bootstrap import ensure_dataset, find_train_root
+from .data import DatasetConfig, ManipulationDataset, encoder_preprocessing, make_balanced_sampler
+from .engine import (collect_val_stats, cosine_scheduler_with_warmup, memory_report,
+                     seed_worker, set_seed, train_one_epoch, tune_thresholds)
+from .index import build_index, describe_split, split_by_generator, split_index
 from .losses import SegmentationLoss
 from .model import ModelEma, build_model
+from .paths import ProjectPaths
+from .prepare import prepare_index
 from .sources import make_source
+from .tracking import CometTracker
+
+ARCHITECTURE_VERSION = 3
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser()
-    p.add_argument("--data", required=True,
-                   help="папка или локальный .zip с изображениями")
-    p.add_argument("--mask-data", default=None,
-                   help="источник масок, если он отличается от --data")
-    p.add_argument("--index", required=True, help="официальный/подготовленный train.csv")
-    p.add_argument("--out", default="runs/exp")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--project-root", default=".")
+    parser.add_argument("--data-root", default="data")
+    parser.add_argument("--data", default=None, help="готовый train root; иначе auto-download")
+    parser.add_argument("--mask-data", default=None)
+    parser.add_argument("--index", default=None, help="готовый расширенный train.csv")
+    parser.add_argument("--out", default=None, help="checkpoint dir")
+    parser.add_argument("--log-dir", default=None)
+    parser.add_argument("--run-name", default="maxvit576-combined")
+    parser.add_argument("--download-workers", type=int, default=12)
+    parser.add_argument("--extract-workers", type=int, default=8)
+    parser.add_argument("--prepare-workers", type=int, default=8)
+    parser.add_argument("--no-auto-data", action="store_true")
 
-    p.add_argument("--encoder", default="timm-efficientnet-b4")
-    p.add_argument("--encoder-weights", default="imagenet",
-                   help="веса энкодера; 'none' отключает скачивание (для smoke)")
-    p.add_argument("--decoder", default="unet")
-    p.add_argument("--no-forensic-stem", "--no-forensic-branch",
-                   dest="no_forensic_stem", action="store_true")
-    p.add_argument("--no-decoder-attention", action="store_true")
-    p.add_argument("--no-deep-supervision", action="store_true")
-    p.add_argument("--size", type=int, default=512)
+    parser.add_argument("--encoder", default="tu-maxvit_tiny_tf_512.in1k")
+    parser.add_argument("--encoder-weights", default="imagenet")
+    parser.add_argument("--decoder", default="unet")
+    parser.add_argument("--decoder-channels", type=int, nargs="+",
+                        default=[128, 64, 32, 16, 8])
+    parser.add_argument("--size", type=int, default=576)
+    parser.add_argument("--img-size", type=int, default=None)
+    parser.add_argument("--drop-path", type=float, default=0.0)
+    parser.add_argument("--no-forensic-stem", "--no-forensic-branch",
+                        dest="no_forensic_stem", action="store_true")
+    parser.add_argument("--forensic-activation", default="abs",
+                        choices=["abs", "logabs", "square", "tlu"])
+    attention = parser.add_mutually_exclusive_group()
+    attention.add_argument("--decoder-attention", dest="no_decoder_attention",
+                           action="store_false")
+    attention.add_argument("--no-decoder-attention", dest="no_decoder_attention",
+                           action="store_true")
+    parser.set_defaults(no_decoder_attention=True)
+    parser.add_argument("--no-deep-supervision", action="store_true")
+    parser.add_argument("--classifier-mode", default="encoder",
+                        choices=["encoder", "detached_mask", "joint_mask"])
+    parser.add_argument("--mask-evidence-fraction", type=float, default=0.005)
 
-    p.add_argument("--epochs", type=int, default=12)
-    p.add_argument("--batch-size", type=int, default=16)
-    p.add_argument("--lr", type=float, default=3e-4)
-    p.add_argument("--weight-decay", type=float, default=1e-2)
-    p.add_argument("--warmup-ratio", type=float, default=0.05)
-    p.add_argument("--num-workers", type=int, default=4)
-    p.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--epochs", type=int, default=12)
+    parser.add_argument("--batch-size", type=int, default=12)
+    parser.add_argument("--lr", type=float, default=2e-4)
+    parser.add_argument("--encoder-lr-scale", type=float, default=0.2)
+    parser.add_argument("--weight-decay", type=float, default=1e-2)
+    parser.add_argument("--warmup-ratio", type=float, default=0.05)
+    parser.add_argument("--lr-schedule", default="cosine",
+                        choices=["cosine", "linear", "constant", "wsd"])
+    parser.add_argument("--num-workers", type=int, default=8)
+    parser.add_argument("--seed", type=int, default=42)
 
-    p.add_argument("--neg-fraction", type=float, default=0.3,
-                   help="доля негативов в батче (в исходных данных всего 3%%)")
-    p.add_argument("--no-src-negatives", action="store_true")
-    p.add_argument("--src-negative-limit", type=int, default=None)
-    p.add_argument("--val-ratio", type=float, default=0.06)
+    parser.add_argument("--neg-fraction", type=float, default=0.10)
+    parser.add_argument("--no-src-negatives", action="store_true")
+    parser.add_argument("--src-negative-limit", type=int, default=None)
+    parser.add_argument("--small-boost", type=float, default=0.0)
+    parser.add_argument("--val-ratio", type=float, default=0.06)
+    parser.add_argument("--holdout-generators", default=None)
 
-    p.add_argument("--cls-weight", type=float, default=0.5)
-    p.add_argument("--dice-weight", type=float, default=1.0)
-    p.add_argument("--bce-weight", type=float, default=1.0)
-    p.add_argument("--focal", action="store_true")
-    p.add_argument("--aux-weight", type=float, default=0.25)
-    p.add_argument("--edge-weight", type=float, default=0.2)
-    p.add_argument("--ema-decay", type=float, default=0.999)
+    parser.add_argument("--cls-weight", type=float, default=0.5)
+    parser.add_argument("--dice-weight", type=float, default=1.0)
+    parser.add_argument("--bce-weight", type=float, default=1.0)
+    parser.add_argument("--focal", action="store_true")
+    parser.add_argument("--lovasz-weight", type=float, default=0.5)
+    parser.add_argument("--aux-weight", type=float, default=0.25)
+    parser.add_argument("--edge-weight", type=float, default=0.2)
+    parser.add_argument("--positive-only-mask-loss", action=argparse.BooleanOptionalAction,
+                        default=True)
+    parser.add_argument("--negative-area-weight", type=float, default=0.1)
+    parser.add_argument("--negative-area-target", type=float, default=0.005)
+    parser.add_argument("--boundary-radius", type=int, default=2)
+    parser.add_argument("--soft-mask", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--ema-decay", type=float, default=0.999)
 
-    p.add_argument("--aug-preset", default="base",
-                   choices=["base", "strong_freq", "cutout", "strong_geom"],
-                   help="набор аугментаций обучения; валидация от него не зависит")
-    p.add_argument("--channels-last", action="store_true",
-                   help="раскладка NHWC: на свёрточных энкодерах даёт около +27%%")
-    p.add_argument("--epoch-samples", type=int, default=None,
-                   help="сколько примеров считать эпохой (по умолчанию весь train)")
-    p.add_argument("--limit-train", type=int, default=None,
-                   help="ограничить train (для smoke-запусков)")
-    p.add_argument("--limit-val", type=int, default=None)
-    p.add_argument("--hf-repo", default=None, help="куда выгружать чекпоинты")
-    p.add_argument("--resume", default=None,
-                   help="продолжить прогон с чекпоинта: веса, оптимизатор, номер эпохи")
-    p.add_argument("--init-from", default=None,
-                   help="взять только веса и учить заново по новому расписанию")
-    return p.parse_args()
+    parser.add_argument("--aug-preset", default="mild_freq",
+                        choices=["base", "mild_freq", "no_freq", "strong_freq",
+                                 "cutout", "strong_geom"])
+    parser.add_argument("--channels-last", action=argparse.BooleanOptionalAction,
+                        default=True)
+    parser.add_argument("--epoch-samples", type=int, default=50_000)
+    parser.add_argument("--limit-train", type=int, default=None)
+    parser.add_argument("--limit-val", type=int, default=None)
+    parser.add_argument("--resume", default=None)
+    parser.add_argument("--init-from", default=None)
+    parser.add_argument("--init-relaxed", action="store_true")
+    parser.add_argument("--hf-repo", default=None)
+
+    parser.add_argument("--comet", action=argparse.BooleanOptionalAction, default=None,
+                        help="auto: включить при наличии COMET_API_KEY")
+    parser.add_argument("--comet-project", default="aic-digital-detective")
+    parser.add_argument("--comet-workspace", default=None)
+    parser.add_argument("--comet-name", default=None)
+    parser.add_argument("--comet-mode", default="auto",
+                        choices=["auto", "online", "offline", "disabled"])
+    parser.add_argument("--comet-tags", nargs="*", default=[])
+    parser.add_argument("--comet-log-checkpoints", action="store_true")
+    parser.add_argument("--comet-samples-per-class", type=int, default=1,
+                        help="фиксированных positive/negative из train и val на эпоху")
+    return parser.parse_args()
+
+
+def _resolve_inputs(args: argparse.Namespace) -> tuple[Path, Path, ProjectPaths]:
+    paths = ProjectPaths.from_root(args.project_root, data=args.data_root)
+    paths.create()
+    if args.data and args.index:
+        return Path(args.data).expanduser().resolve(), Path(args.index).expanduser().resolve(), paths
+    if args.no_auto_data:
+        raise ValueError("задайте одновременно --data и --index либо уберите --no-auto-data")
+    ensure_dataset(
+        paths, ("train",), download_workers=args.download_workers,
+        extract_workers=args.extract_workers,
+    )
+    data_root, _ = find_train_root(paths.raw)
+    index_path = prepare_index(data_root, paths.index, args.prepare_workers)
+    return data_root, index_path, paths
+
+
+def _load_relaxed(model: torch.nn.Module, state: dict[str, torch.Tensor]) -> None:
+    own = model.state_dict()
+    # Принимаем как обычный state_dict, так и веса из DDP/torch.compile.
+    for prefix in ("module.", "_orig_mod."):
+        if state and all(key.startswith(prefix) for key in state):
+            state = {key.removeprefix(prefix): value for key, value in state.items()}
+    compatible = {
+        key: value for key, value in state.items()
+        if key in own and own[key].shape == value.shape
+    }
+    model.load_state_dict(compatible, strict=False)
+    skipped = len(own) - len(compatible)
+    print(f"relaxed load: {len(compatible)}/{len(own)} тензоров, пропущено {skipped}", flush=True)
+
+
+def _make_optimizer(model: torch.nn.Module, args: argparse.Namespace, device: str):
+    encoder, rest = [], []
+    for name, parameter in model.named_parameters():
+        (encoder if name.startswith("net.encoder") else rest).append(parameter)
+    groups = [
+        {"params": encoder, "lr": args.lr * args.encoder_lr_scale},
+        {"params": rest, "lr": args.lr},
+    ]
+    kwargs = {"lr": args.lr, "weight_decay": args.weight_decay}
+    if device == "cuda":
+        kwargs["fused"] = True
+    try:
+        return torch.optim.AdamW(groups, **kwargs)
+    except (TypeError, RuntimeError):
+        kwargs.pop("fused", None)
+        return torch.optim.AdamW(groups, **kwargs)
+
+
+def _validation_slices(stats, best: dict, metadata: pd.DataFrame) -> dict[str, float]:
+    """Dice по размерам GT и доля полных промахов для Comet/error analysis."""
+    threshold_index = int(np.argmin(np.abs(stats.thresholds - best["threshold"])))
+    dice = stats.dice[:, threshold_index].copy()
+    predicted_area = stats.area[:, threshold_index]
+    suppressed = ((stats.cls_prob < best["cls_threshold"]) |
+                  (predicted_area < best["min_area"]))
+    dice[suppressed] = 0.0
+    positive = stats.label > 0.5
+    gt_area = pd.to_numeric(metadata["area_frac"], errors="coerce").fillna(0).to_numpy()
+    buckets = (
+        ("lt_1pct", 0.0, 0.01),
+        ("1_3pct", 0.01, 0.03),
+        ("3_8pct", 0.03, 0.08),
+        ("8_16pct", 0.08, 0.16),
+        ("16_30pct", 0.16, 0.30),
+        ("gte_30pct", 0.30, float("inf")),
+    )
+    result = {}
+    for name, lower, upper in buckets:
+        selected = positive & (gt_area >= lower) & (gt_area < upper)
+        if selected.any():
+            result[f"dice_area/{name}"] = float(dice[selected].mean())
+            result[f"count_area/{name}"] = int(selected.sum())
+    if positive.any():
+        result["diagnostics/complete_miss_rate"] = float((dice[positive] < 0.1).mean())
+        result["diagnostics/median_dice"] = float(np.median(dice[positive]))
+    return result
+
+
+def _select_fixed_samples(
+    train_index: pd.DataFrame,
+    val_index: pd.DataFrame,
+    samples_per_class: int,
+    seed: int,
+) -> list[dict]:
+    """Один раз выбрать стабильные примеры для визуального контроля эпох."""
+    if samples_per_class <= 0:
+        return []
+    result: list[dict] = []
+    offsets = {("train", "positive"): 0, ("train", "negative"): 1,
+               ("test", "positive"): 2, ("test", "negative"): 3}
+    for split, table in (("train", train_index), ("test", val_index)):
+        for class_name, label in (("positive", 1), ("negative", 0)):
+            candidates = table[table["label"] == label]
+            # Для negative показываем официальный stage1, если он есть, а не
+            # искусственно добавленный pristine src-negative.
+            official = candidates[candidates["kind"] == "stage1_neg"]
+            if label == 0 and not official.empty:
+                candidates = official
+            if candidates.empty:
+                print(f"Comet samples: нет {split}/{class_name}", flush=True)
+                continue
+            candidate_indices = candidates.sort_values("img_path").index.to_numpy()
+            rng = np.random.default_rng(seed + 10_000 * offsets[(split, class_name)])
+            selected = rng.choice(
+                candidate_indices,
+                size=min(samples_per_class, len(candidate_indices)),
+                replace=False,
+            )
+            for number, dataset_index in enumerate(np.atleast_1d(selected), start=1):
+                row = table.loc[int(dataset_index)]
+                suffix = f"_{number}" if samples_per_class > 1 else ""
+                result.append({
+                    "split": split,
+                    "class": class_name,
+                    "name": f"{split}/{class_name}{suffix}",
+                    "dataset_index": int(dataset_index),
+                    "img_path": str(row["img_path"]),
+                    "kind": str(row["kind"]),
+                    "label": int(row["label"]),
+                })
+    return result
+
+
+def _overlay(image: np.ndarray, mask: np.ndarray, color: tuple[int, int, int]) -> np.ndarray:
+    output = image.copy()
+    selected = mask.astype(bool)
+    if selected.any():
+        output[selected] = np.clip(
+            output[selected].astype(np.float32) * 0.55
+            + np.asarray(color, dtype=np.float32) * 0.45,
+            0, 255,
+        ).astype(np.uint8)
+    return output
+
+
+def _sample_panel(
+    image: np.ndarray,
+    gt: np.ndarray,
+    prediction: np.ndarray,
+    *,
+    cls_probability: float,
+    predicted_area: float,
+    dice: float | None,
+) -> Image.Image:
+    """Собрать input / GT / prediction в один удобный Comet asset."""
+    panels = [image, _overlay(image, gt, (0, 220, 70)),
+              _overlay(image, prediction, (255, 55, 55))]
+    height, width = image.shape[:2]
+    header = 42
+    canvas = Image.new("RGB", (width * 3, height + header), "white")
+    for column, panel in enumerate(panels):
+        canvas.paste(Image.fromarray(panel), (column * width, header))
+    draw = ImageDraw.Draw(canvas)
+    titles = (
+        "INPUT",
+        "GT (green)",
+        f"PRED (red)  cls={cls_probability:.3f} area={predicted_area:.3f}"
+        + (f" dice={dice:.3f}" if dice is not None else ""),
+    )
+    for column, title in enumerate(titles):
+        draw.text((column * width + 8, 12), title, fill="black")
+    return canvas
+
+
+@torch.no_grad()
+def _log_fixed_samples(
+    model: torch.nn.Module,
+    datasets: dict[str, ManipulationDataset],
+    samples: list[dict],
+    tracker: CometTracker,
+    *,
+    device: str,
+    amp_dtype: torch.dtype,
+    channels_last: bool,
+    epoch: int,
+    best: dict,
+) -> None:
+    if not tracker.enabled or not samples:
+        return
+    items = [datasets[sample["split"]][sample["dataset_index"]] for sample in samples]
+    images = torch.stack([item["image"] for item in items]).to(device, non_blocking=True)
+    if channels_last:
+        images = images.to(memory_format=torch.channels_last)
+    model.eval()
+    with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype,
+                        enabled=device.startswith("cuda")):
+        mask_logits, cls_logits = model(images)
+    probabilities = torch.sigmoid(mask_logits.float()).cpu().numpy()[:, 0]
+    class_probabilities = torch.sigmoid(cls_logits.float().flatten()).cpu().numpy()
+
+    metrics: dict[str, float] = {}
+    for sample, item, probability, cls_probability in zip(
+        samples, items, probabilities, class_probabilities
+    ):
+        image = np.clip(item["image"].numpy().transpose(1, 2, 0) * 255, 0, 255).astype(np.uint8)
+        gt = item["mask"].numpy()[0] > 0.5
+        raw_prediction = probability >= best["threshold"]
+        raw_area = float(raw_prediction.mean())
+        suppressed = (float(cls_probability) < best["cls_threshold"] or
+                      raw_area < best["min_area"])
+        prediction = np.zeros_like(raw_prediction) if suppressed else raw_prediction
+        predicted_area = float(prediction.mean())
+        dice = None
+        if gt.any():
+            dice = float(2 * (prediction & gt).sum() /
+                         (prediction.sum() + gt.sum() + 1e-6))
+        panel = _sample_panel(
+            image, gt, prediction,
+            cls_probability=float(cls_probability), predicted_area=predicted_area,
+            dice=dice,
+        )
+        tracker.log_image(
+            panel, name=f"fixed/{sample['name']}", step=epoch,
+            metadata={
+                "epoch": epoch,
+                "split": sample["split"],
+                "class": sample["class"],
+                "img_path": sample["img_path"],
+                "kind": sample["kind"],
+                "threshold": float(best["threshold"]),
+                "cls_threshold": float(best["cls_threshold"]),
+                "min_area": float(best["min_area"]),
+                "cls_probability": float(cls_probability),
+                "raw_predicted_area": raw_area,
+                "predicted_area": predicted_area,
+                "suppressed": bool(suppressed),
+                "dice": dice,
+            },
+        )
+        metric_prefix = "fixed_sample/" + sample["name"]
+        metrics[f"{metric_prefix}/cls_probability"] = float(cls_probability)
+        metrics[f"{metric_prefix}/predicted_area"] = predicted_area
+        if dice is not None:
+            metrics[f"{metric_prefix}/dice"] = dice
+        else:
+            metrics[f"{metric_prefix}/false_alarm"] = float(predicted_area >= 0.01)
+    tracker.log_metrics(metrics, step=epoch, epoch=epoch)
 
 
 def main() -> None:
     args = parse_args()
     set_seed(args.seed)
-
-    # Воркеры загрузчика передают тензоры через разделяемую память. Стратегия по
-    # умолчанию тратит по файловому дескриптору на тензор, а на узлах кластера
-    # ulimit -n равен 1024 — дескрипторы заканчиваются и поток pin_memory падает
-    # с "Pin memory thread exited unexpectedly". file_system такого лимита не имеет.
     torch.multiprocessing.set_sharing_strategy("file_system")
-    out_dir = Path(args.out)
+    data_root, index_path, paths = _resolve_inputs(args)
+    args.data, args.index = str(data_root), str(index_path)
+    out_dir = (Path(args.out).expanduser().resolve() if args.out else
+               paths.checkpoints / args.run_name)
+    log_dir = (Path(args.log_dir).expanduser().resolve() if args.log_dir else
+               paths.logs / args.run_name)
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "config.json").write_text(json.dumps(vars(args), indent=2, ensure_ascii=False))
+    log_dir.mkdir(parents=True, exist_ok=True)
+    config_text = json.dumps(vars(args), indent=2, ensure_ascii=False)
+    (out_dir / "config.json").write_text(config_text, encoding="utf-8")
+    (log_dir / "config.json").write_text(config_text, encoding="utf-8")
+
+    comet_mode = ("online" if args.comet_mode == "auto" else args.comet_mode)
+    tracker = CometTracker(
+        enabled=args.comet,
+        project_name=args.comet_project,
+        workspace=args.comet_workspace,
+        experiment_name=args.comet_name or args.run_name,
+        mode=comet_mode,
+        run_dir=log_dir,
+        tags=["maxvit-576", "combined", *args.comet_tags],
+    )
+    tracker.log_parameters(vars(args))
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    # bf16 берём только на Ampere и новее. torch.cuda.is_bf16_supported() на V100
-    # (sm_70) возвращает True, хотя тензорных ядер для bf16 там нет: расчёт идёт
-    # эмуляцией, и backward замедляется в двадцать с лишним раз (5.8 с на шаг
-    # против 0.2 с). Проверяем возможности карты напрямую.
     use_bf16 = device == "cuda" and torch.cuda.get_device_capability(0)[0] >= 8
     amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
-    if device == "cuda":
-        cap = torch.cuda.get_device_capability(0)
-        print(f"GPU sm_{cap[0]}{cap[1]}, тип для autocast: "
-              f"{'bfloat16' if use_bf16 else 'float16'}", flush=True)
+    print(f"device={device}, amp={amp_dtype}, checkpoints={out_dir}, logs={log_dir}", flush=True)
 
     index = build_index(
-        args.index,
-        use_src_negatives=not args.no_src_negatives,
-        src_negative_limit=args.src_negative_limit,
-        seed=args.seed,
+        index_path, use_src_negatives=not args.no_src_negatives,
+        src_negative_limit=args.src_negative_limit, seed=args.seed,
     )
-    train_idx, val_idx = split_index(index, args.val_ratio, args.seed)
+    if args.holdout_generators:
+        generators = [item.strip() for item in args.holdout_generators.split(",") if item.strip()]
+        train_index, val_index = split_by_generator(index, generators, args.val_ratio, args.seed)
+    else:
+        train_index, val_index = split_index(index, args.val_ratio, args.seed)
     if args.limit_train:
-        train_idx = train_idx.sample(min(args.limit_train, len(train_idx)),
-                                     random_state=args.seed).reset_index(drop=True)
+        train_index = train_index.sample(min(args.limit_train, len(train_index)),
+                                         random_state=args.seed).reset_index(drop=True)
     if args.limit_val:
-        # Урезаем послойно: иначе при малом лимите негативы исчезнут целиком,
-        # а без них FPR — половина метрики — не считается вовсе
-        per_kind = max(1, args.limit_val // val_idx["kind"].nunique())
-        val_idx = pd.concat([
+        per_kind = max(1, args.limit_val // val_index["kind"].nunique())
+        val_index = pd.concat([
             part.sample(min(len(part), per_kind), random_state=args.seed)
-            for _, part in val_idx.groupby("kind")
+            for _, part in val_index.groupby("kind")
         ]).reset_index(drop=True)
-    print(describe_split(train_idx, val_idx), flush=True)
+    train_index.to_csv(log_dir / "train_split.csv", index=False)
+    val_index.to_csv(log_dir / "val_split.csv", index=False)
+    print(describe_split(train_index, val_index), flush=True)
     print(memory_report("после индекса"), flush=True)
 
-    img_source = make_source(args.data)
-    mask_source = make_source(args.mask_data) if args.mask_data else img_source
-
     preprocessing = encoder_preprocessing(args.encoder)
-    print(f"preprocessing {args.encoder}: mean={preprocessing['mean']} "
-          f"std={preprocessing['std']} interpolation={preprocessing['interpolation']}",
-          flush=True)
-    train_ds = ManipulationDataset(
-        train_idx, img_source, mask_source,
+    image_source = make_source(data_root)
+    mask_source = make_source(args.mask_data) if args.mask_data else image_source
+    train_dataset = ManipulationDataset(
+        train_index, image_source, mask_source,
         DatasetConfig(size=args.size, train=True, aug_preset=args.aug_preset,
-                      seed=args.seed, interpolation=preprocessing["interpolation"]),
+                      seed=args.seed, interpolation=preprocessing["interpolation"],
+                      soft_mask=args.soft_mask),
     )
-    val_ds = ManipulationDataset(
-        val_idx, img_source, mask_source,
+    val_dataset = ManipulationDataset(
+        val_index, image_source, mask_source,
         DatasetConfig(size=args.size, train=False, seed=args.seed,
                       interpolation=preprocessing["interpolation"]),
     )
-
-    sampler = make_balanced_sampler(train_idx, args.neg_fraction, args.seed,
-                                    num_samples=args.epoch_samples)
+    fixed_samples = _select_fixed_samples(
+        train_index, val_index, args.comet_samples_per_class, args.seed
+    )
+    (log_dir / "fixed_samples.json").write_text(
+        json.dumps(fixed_samples, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    sample_datasets: dict[str, ManipulationDataset] = {}
+    if tracker.enabled and fixed_samples:
+        sample_datasets = {
+            # Без stochastic augmentation: меняется prediction, а не картинка.
+            "train": ManipulationDataset(
+                train_index, image_source, mask_source,
+                DatasetConfig(size=args.size, train=False, seed=args.seed,
+                              interpolation=preprocessing["interpolation"]),
+            ),
+            # В UI называем этот размеченный holdout `test`; конкурсный test
+            # во время обучения принципиально не читается.
+            "test": val_dataset,
+        }
+    sampler = make_balanced_sampler(
+        train_index, args.neg_fraction, args.seed, args.epoch_samples,
+        small_boost=args.small_boost,
+    )
     train_loader = DataLoader(
-        train_ds, batch_size=args.batch_size, sampler=sampler,
-        shuffle=sampler is None, num_workers=args.num_workers,
-        pin_memory=True, drop_last=True, persistent_workers=args.num_workers > 0,
+        train_dataset, batch_size=args.batch_size, sampler=sampler,
+        shuffle=sampler is None, num_workers=args.num_workers, pin_memory=True,
+        drop_last=True, persistent_workers=args.num_workers > 0,
         worker_init_fn=seed_worker,
     )
     val_loader = DataLoader(
-        val_ds, batch_size=args.batch_size, shuffle=False,
+        val_dataset, batch_size=args.batch_size, shuffle=False,
         num_workers=args.num_workers, pin_memory=True,
         persistent_workers=args.num_workers > 0, worker_init_fn=seed_worker,
     )
 
     model = build_model(
         encoder=args.encoder, decoder=args.decoder,
-        encoder_weights=(None if args.encoder_weights.lower() == "none"
+        # Локальный checkpoint уже содержит encoder; не инициируем лишнее
+        # скачивание ImageNet-весов перед тем, как тут же их перезаписать.
+        encoder_weights=(None if (args.resume or args.init_from or
+                                  args.encoder_weights.lower() == "none")
                          else args.encoder_weights),
         use_forensic_stem=not args.no_forensic_stem,
+        decoder_channels=tuple(args.decoder_channels),
         decoder_attention=None if args.no_decoder_attention else "scse",
         deep_supervision=not args.no_deep_supervision,
+        img_size=args.img_size or (args.size if args.encoder.startswith("tu-") else None),
+        drop_path_rate=args.drop_path,
+        forensic_activation=args.forensic_activation,
+        classifier_mode=args.classifier_mode,
+        mask_evidence_fraction=args.mask_evidence_fraction,
     ).to(device)
     if args.channels_last:
-        # NHWC заметно ускоряет свёрточные энкодеры в fp16 на тензорных ядрах
         model = model.to(memory_format=torch.channels_last)
     ema = ModelEma(model, args.ema_decay) if args.ema_decay else None
-    print(memory_report("после модели"), flush=True)
-
     criterion = SegmentationLoss(
         bce_weight=args.bce_weight, dice_weight=args.dice_weight,
         cls_weight=args.cls_weight, use_focal=args.focal,
         aux_weight=args.aux_weight, edge_weight=args.edge_weight,
+        lovasz_weight=args.lovasz_weight,
+        positive_only_mask_loss=args.positive_only_mask_loss,
+        negative_area_weight=args.negative_area_weight,
+        negative_area_target=args.negative_area_target,
+        boundary_radius=args.boundary_radius,
     )
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr,
-                                  weight_decay=args.weight_decay)
+    optimizer = _make_optimizer(model, args, device)
     total_steps = len(train_loader) * args.epochs
     scheduler = cosine_scheduler_with_warmup(
-        optimizer, total_steps, int(total_steps * args.warmup_ratio)
+        optimizer, total_steps, round(total_steps * args.warmup_ratio),
+        kind=args.lr_schedule,
     )
-    scaler = torch.amp.GradScaler(
-        device, enabled=device == "cuda" and amp_dtype == torch.float16
-    )
+    scaler = torch.amp.GradScaler(device, enabled=device == "cuda" and amp_dtype == torch.float16)
+    print(memory_report("после модели"), flush=True)
 
-    thresholds = np.round(np.arange(0.05, 0.951, 0.01), 3)
-    history = []
+    history: list[dict] = []
     best_aic = -1.0
     start_epoch = 1
-
-    # Продолжение прогона: веса, EMA и, если они есть в чекпоинте, состояние
-    # оптимизатора и расписания. Старые чекпоинты их не содержат — тогда
-    # обучение продолжается с нуля по расписанию, но с готовых весов.
-    ckpt_path = args.resume or args.init_from
-    if ckpt_path:
-        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        if ckpt.get("architecture_version") != 2:
-            raise ValueError(
-                f"{ckpt_path} относится к старой архитектуре; новый рецепт "
-                "нужно обучать с нуля"
-            )
-        model.load_state_dict(ckpt["model"])
-        if ema is not None and ckpt.get("ema"):
-            ema.module.load_state_dict(ckpt["ema"])
-        print(f"загружены веса из {ckpt_path} (эпоха {ckpt.get('epoch', '?')})", flush=True)
-
+    checkpoint_path = args.resume or args.init_from
+    if checkpoint_path:
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        if not isinstance(checkpoint, dict):
+            raise TypeError(f"checkpoint должен быть словарём, получено {type(checkpoint).__name__}")
+        state = (checkpoint.get("ema") or checkpoint.get("model") or
+                 checkpoint.get("state_dict") or checkpoint)
+        if args.init_relaxed:
+            _load_relaxed(model, state)
+            if ema is not None:
+                _load_relaxed(ema.module, state)
+        else:
+            if checkpoint.get("architecture_version") != ARCHITECTURE_VERSION:
+                raise ValueError("несовместимый checkpoint; используйте --init-relaxed")
+            model.load_state_dict(checkpoint["model"])
+            if ema is not None and checkpoint.get("ema"):
+                ema.module.load_state_dict(checkpoint["ema"])
         if args.resume:
-            for key, obj in (("optimizer", optimizer), ("scheduler", scheduler),
-                             ("scaler", scaler)):
-                if ckpt.get(key) is not None:
-                    obj.load_state_dict(ckpt[key])
-                else:
-                    print(f"в чекпоинте нет состояния {key}, начинаем его заново",
-                          flush=True)
-            start_epoch = int(ckpt.get("epoch", 0)) + 1
-            history = ckpt.get("history", []) or []
-            best_aic = max((h.get("aic", -1.0) for h in history), default=-1.0)
-            print(f"продолжаем с эпохи {start_epoch}, лучший AIC пока {best_aic:.4f}",
-                  flush=True)
+            if "model" not in checkpoint:
+                raise ValueError("--resume требует полный checkpoint; raw state_dict годится только для --init-from")
+            for key, obj in (("optimizer", optimizer), ("scheduler", scheduler), ("scaler", scaler)):
+                if checkpoint.get(key) is not None:
+                    obj.load_state_dict(checkpoint[key])
+            start_epoch = int(checkpoint.get("epoch", 0)) + 1
+            history = checkpoint.get("history", []) or []
+            best_aic = max((row.get("aic", -1.0) for row in history), default=-1.0)
+        print(f"загружен checkpoint {checkpoint_path}; старт с эпохи {start_epoch}", flush=True)
 
-    if start_epoch > args.epochs:
-        print(f"нечего доучивать: start_epoch={start_epoch} > epochs={args.epochs}",
-              flush=True)
-        return
-
+    thresholds = np.round(np.arange(0.05, 0.951, 0.01), 3)
     for epoch in range(start_epoch, args.epochs + 1):
-        t0 = time.time()
+        started = time.time()
         losses = train_one_epoch(
             model, train_loader, criterion, optimizer, scheduler,
-            device, scaler, ema, amp_dtype,
-            channels_last=args.channels_last,
+            device, scaler, ema, amp_dtype, channels_last=args.channels_last,
+            ema_source=model, tracker=tracker, epoch=epoch,
+            global_step_start=(epoch - 1) * len(train_loader),
         )
-
         eval_model = ema.module if ema is not None else model
         stats = collect_val_stats(
             eval_model, val_loader, device, thresholds, amp_dtype,
-            kind=val_idx["kind"].to_numpy(),
-            channels_last=args.channels_last,
+            kind=val_index["kind"].to_numpy(), channels_last=args.channels_last,
         )
         best = tune_thresholds(stats)
-
-        record = {"epoch": epoch, **losses, **best, "seconds": round(time.time() - t0, 1)}
+        best.update(_validation_slices(stats, best, val_index))
+        _log_fixed_samples(
+            eval_model, sample_datasets, fixed_samples, tracker,
+            device=device, amp_dtype=amp_dtype, channels_last=args.channels_last,
+            epoch=epoch, best=best,
+        )
+        record = {"epoch": epoch, **losses, **best,
+                  "seconds": round(time.time() - started, 1)}
         history.append(record)
+        tracker.log_metrics({f"epoch/{key}": value for key, value in record.items()
+                             if isinstance(value, (int, float))}, epoch=epoch)
         print(
-            f"эпоха {epoch}/{args.epochs}  loss={losses['total']:.4f}  "
-            f"AIC={best['aic']:.4f} (dice={best['dice_pos']:.4f} fpr={best['fpr_neg']:.4f} "
-            f"fpr_s1={best.get('fpr_stage1_neg', float('nan')):.4f} "
-            f"fpr_src={best.get('fpr_src_neg', float('nan')):.4f}) "
-            f"порог={best['threshold']:.2f} cls={best['cls_threshold']:.2f} "
-            f"area={best['min_area']:.3f}  {record['seconds']:.0f}с",
+            f"эпоха {epoch}/{args.epochs} loss={losses['total']:.4f} "
+            f"AIC={best['aic']:.5f} dice={best['dice_pos']:.5f} "
+            f"FPR={best['fpr_neg']:.5f} threshold={best['threshold']:.2f} "
+            f"cls={best['cls_threshold']:.2f} area={best['min_area']:.3f}",
             flush=True,
         )
-        (out_dir / "history.json").write_text(json.dumps(history, indent=2, ensure_ascii=False))
-
-        # Состояние оптимизатора и расписания нужно, чтобы прогон можно было
-        # продолжить с той же точки, а не начинать разогрев и косинус заново
+        (out_dir / "history.json").write_text(
+            json.dumps(history, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
         state = {
-            "architecture_version": 2,
+            "architecture_version": ARCHITECTURE_VERSION,
             "epoch": epoch,
             "model": model.state_dict(),
             "ema": ema.module.state_dict() if ema is not None else None,
@@ -290,44 +593,41 @@ def main() -> None:
         if best["aic"] > best_aic:
             best_aic = best["aic"]
             torch.save(state, out_dir / "best.pth")
-            (out_dir / "best.json").write_text(json.dumps(best, indent=2, ensure_ascii=False))
+            (out_dir / "best.json").write_text(
+                json.dumps(best, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+            np.savez_compressed(
+                out_dir / "validation_stats.npz", thresholds=stats.thresholds,
+                dice=stats.dice, area=stats.area, label=stats.label,
+                cls_prob=stats.cls_prob, kind=stats.kind,
+            )
 
-    print(f"лучший AIC на валидации: {best_aic:.4f}", flush=True)
+    if (out_dir / "best.json").is_file():
+        tracker.log_asset(out_dir / "best.json")
+        tracker.log_asset(out_dir / "history.json")
+    if args.comet_log_checkpoints and (out_dir / "best.pth").is_file():
+        tracker.log_asset(out_dir / "best.pth", name=f"{args.run_name}-best.pth")
+    tracker.end()
+    print(f"лучший validation AIC: {best_aic:.5f}; checkpoint: {out_dir / 'best.pth'}", flush=True)
 
     if args.hf_repo:
         _upload(out_dir, args.hf_repo)
 
 
-def _upload(out_dir: Path, repo: str) -> None:
-    """Выгрузить чекпоинты на HuggingFace, чтобы они пережили сессию Kaggle."""
+def _upload(out_dir: Path, repository: str) -> None:
     import os
-
     token = os.environ.get("HF_WRITE_TOKEN")
     if not token:
-        try:
-            from kaggle_secrets import UserSecretsClient
-
-            token = UserSecretsClient().get_secret("HF_WRITE_TOKEN")
-        except Exception:
-            pass
-    if not token:
-        print("HF_WRITE_TOKEN не найден, выгрузка пропущена", flush=True)
+        print("HF_WRITE_TOKEN не найден, выгрузка checkpoint пропущена", flush=True)
         return
-
-    # На вычислительных узлах кластера внешней сети нет, поэтому выгрузка может
-    # не пройти. Веса к этому моменту уже лежат на диске, и ронять из-за этого
-    # многочасовой прогон нельзя — сообщаем и выходим штатно.
     try:
         from huggingface_hub import HfApi
-
         api = HfApi(token=token)
-        api.create_repo(repo, private=True, exist_ok=True)
-        api.upload_folder(folder_path=str(out_dir), repo_id=repo,
+        api.create_repo(repository, private=True, exist_ok=True)
+        api.upload_folder(folder_path=str(out_dir), repo_id=repository,
                           path_in_repo=out_dir.name)
-        print(f"чекпоинты выгружены в {repo}/{out_dir.name}", flush=True)
     except Exception as exc:  # noqa: BLE001
-        print(f"выгрузка на HF не удалась ({type(exc).__name__}: {exc}). "
-              f"Веса лежат в {out_dir}, отправьте их с логин-узла.", flush=True)
+        print(f"выгрузка на HF не удалась: {type(exc).__name__}: {exc}", flush=True)
 
 
 if __name__ == "__main__":

@@ -92,9 +92,12 @@ class ManipulationSegmenter(nn.Module):
         encoder_weights: str | None = "imagenet",
         use_forensic_stem: bool = True,
         decoder_channels: tuple[int, ...] = (256, 128, 64, 32, 16),
+        drop_path_rate: float = 0.0,
+        aux_dropout: float = 0.2,
+        img_size: int | None = None,
     ):
         super().__init__()
-        aux_params = {"classes": 1, "dropout": 0.2, "pooling": "avg"}
+        aux_params = {"classes": 1, "dropout": aux_dropout, "pooling": "avg"}
         common = dict(
             encoder_name=encoder,
             encoder_weights=encoder_weights,
@@ -102,6 +105,17 @@ class ManipulationSegmenter(nn.Module):
             classes=1,
             aux_params=aux_params,
         )
+        # Стохастическая глубина. smp пробрасывает лишние kwargs в timm.create_model,
+        # но только для энкодеров с префиксом tu-; у остальных семейств такого
+        # аргумента нет, и передача его уронила бы сборку.
+        if drop_path_rate > 0 and encoder.startswith("tu-"):
+            common["drop_path_rate"] = drop_path_rate
+        # MaxViT разбивает карту на окна фиксированного размера, поэтому вход
+        # обязан делиться на 512. Но timm умеет пересчитывать размеры окна и
+        # сетки под другой img_size и интерполировать позиционные смещения —
+        # так модель, предобученная на 512, запускается и на 576.
+        if img_size is not None and encoder.startswith("tu-"):
+            common["img_size"] = img_size
         if decoder == "unet":
             self.net = smp.Unet(decoder_channels=decoder_channels, **common)
         elif decoder == "unetplusplus":
@@ -137,11 +151,29 @@ class ModelEma:
             p.requires_grad_(False)
         self.decay = decay
 
-    @torch.no_grad()
-    def update(self, model: nn.Module) -> None:
+        # Списки готовятся один раз: обход state_dict на каждом шаге стоил
+        # заметную часть итерации при 600+ тензорах
+        self._ema_f: list[torch.Tensor] = []
+        self._src_f: list[torch.Tensor] = []
+        self._pairs_other: list[tuple[torch.Tensor, torch.Tensor]] = []
+        self._bound_to: int | None = None
+
+    def _bind(self, model: nn.Module) -> None:
         msd = model.state_dict()
         for k, v in self.module.state_dict().items():
             if v.dtype.is_floating_point:
-                v.mul_(self.decay).add_(msd[k].detach(), alpha=1.0 - self.decay)
+                self._ema_f.append(v)
+                self._src_f.append(msd[k])
             else:
-                v.copy_(msd[k])
+                self._pairs_other.append((v, msd[k]))
+        self._bound_to = id(model)
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        if self._bound_to != id(model):
+            self._ema_f.clear(); self._src_f.clear(); self._pairs_other.clear()
+            self._bind(model)
+        torch._foreach_mul_(self._ema_f, self.decay)
+        torch._foreach_add_(self._ema_f, self._src_f, alpha=1.0 - self.decay)
+        for dst, src in self._pairs_other:
+            dst.copy_(src)

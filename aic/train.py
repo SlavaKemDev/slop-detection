@@ -1,7 +1,7 @@
 """Точка входа обучения.
 
-Запускается одинаково локально и на вычислительном сервере; различаются только
-пути и параметры командной строки.
+Запускается одинаково локально (данные читаются из удалённого zip по HTTP Range),
+на Kaggle и на кластере — различается только аргумент ``--data``.
 """
 
 from __future__ import annotations
@@ -21,12 +21,12 @@ from .engine import (
     collect_val_stats,
     memory_report,
     cosine_scheduler_with_warmup,
-    seed_worker,
     set_seed,
     train_one_epoch,
     tune_thresholds,
 )
-from .index import build_index, describe_split, split_index
+from .index import (_read_table, build_index, describe_split, split_by_generator,
+                    split_index)
 from .losses import SegmentationLoss
 from .model import ModelEma, build_model
 from .sources import make_source
@@ -35,46 +35,79 @@ from .sources import make_source
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser()
     p.add_argument("--data", required=True,
-                   help="папка или локальный .zip с изображениями")
+                   help="папка, .zip или hf:<архив> с изображениями")
     p.add_argument("--mask-data", default=None,
                    help="источник масок, если он отличается от --data")
-    p.add_argument("--index", required=True, help="официальный/подготовленный train.csv")
+    p.add_argument("--index", required=True, help="train_full.parquet")
     p.add_argument("--out", default="runs/exp")
 
     p.add_argument("--encoder", default="timm-efficientnet-b4")
-    p.add_argument("--encoder-weights", default="imagenet",
-                   help="веса энкодера; 'none' отключает скачивание (для smoke)")
     p.add_argument("--decoder", default="unet")
     p.add_argument("--no-forensic-stem", action="store_true")
     p.add_argument("--size", type=int, default=512)
+    p.add_argument("--img-size", type=int, default=None,
+                   help="пересобрать окна энкодера под этот вход (нужно MaxViT вне 512)")
+    p.add_argument("--decoder-channels", type=int, nargs="+", default=None,
+                   help="каналы декодера; облегчённый декодер освобождает FLOPs "
+                        "под большее разрешение")
+    p.add_argument("--init-relaxed", action="store_true",
+                   help="грузить из --init-from только совпадающие по форме тензоры: "
+                        "при смене разрешения таблицы относительных смещений и "
+                        "веса декодера другой ширины не совпадут")
 
     p.add_argument("--epochs", type=int, default=12)
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--weight-decay", type=float, default=1e-2)
     p.add_argument("--warmup-ratio", type=float, default=0.05)
+    p.add_argument("--encoder-lr-scale", type=float, default=1.0,
+                   help="множитель шага для энкодера: он приходит обученным, "
+                        "а декодер при смене разрешения собирается заново")
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--seed", type=int, default=42)
 
     p.add_argument("--neg-fraction", type=float, default=0.3,
-                   help="доля негативов в батче (в исходных данных всего 3%%)")
+                   help="доля негативов в батче (в исходных данных всего 3%)")
     p.add_argument("--no-src-negatives", action="store_true")
+    p.add_argument("--small-boost", type=float, default=0.0,
+                   help="показывать мелкие правки чаще: множитель (0.1/площадь)^boost. "
+                        "Именно на них сосредоточена почти вся потеря Dice")
     p.add_argument("--preprocessed", action="store_true",
                    help="данные уже пересохранены единообразно: не пережимать src-негативы")
     p.add_argument("--src-negative-limit", type=int, default=None)
     p.add_argument("--val-ratio", type=float, default=0.06)
+    p.add_argument("--holdout-generators", default=None,
+                   help="через запятую: убрать эти семейства правок из обучения и "
+                        "мерить перенос на них. Обычная val состоит из тех же "
+                        "генераторов, что и train, и этот риск не видит")
 
     p.add_argument("--cls-weight", type=float, default=0.5)
     p.add_argument("--dice-weight", type=float, default=1.0)
     p.add_argument("--bce-weight", type=float, default=1.0)
     p.add_argument("--focal", action="store_true")
+    p.add_argument("--dice-pos-only", action="store_true",
+                   help="считать Dice только по кадрам с непустой GT: на негативах "
+                        "он требует обнулить микрошум ценой лосса 0.96 из 1.0")
+    p.add_argument("--lovasz-weight", type=float, default=0.0,
+                   help="вес расширения Ловаса; работает там, где Dice уже на плато")
     p.add_argument("--ema-decay", type=float, default=0.999)
+    p.add_argument("--drop-path", type=float, default=0.0,
+                   help="стохастическая глубина в энкодере (только tu-*); "
+                        "штатное средство против переобучения трансформеров")
+    p.add_argument("--soft-mask", action="store_true",
+                   help="мягкая цель на границе: значения маски как есть плюс "
+                        "усреднение по площади при уменьшении. Валидация не меняется")
 
+    p.add_argument("--data-parallel", action="store_true",
+                   help="НЕ РЕКОМЕНДУЕТСЯ: на V100 DataParallel оказался в 7 раз "
+                        "медленнее одной карты (48 против 7 изобр/с) — он копирует "
+                        "модель на каждом шаге. Выгоднее несколько независимых "
+                        "однокарточных запусков")
     p.add_argument("--aug-preset", default="base",
                    choices=["base", "strong_freq", "cutout", "strong_geom"],
                    help="набор аугментаций обучения; валидация от него не зависит")
     p.add_argument("--channels-last", action="store_true",
-                   help="раскладка NHWC: на свёрточных энкодерах даёт около +27%%")
+                   help="раскладка NHWC: на свёрточных энкодерах даёт около +27%")
     p.add_argument("--epoch-samples", type=int, default=None,
                    help="сколько примеров считать эпохой (по умолчанию весь train)")
     p.add_argument("--limit-train", type=int, default=None,
@@ -83,6 +116,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--hf-repo", default=None, help="куда выгружать чекпоинты")
     p.add_argument("--resume", default=None,
                    help="продолжить прогон с чекпоинта: веса, оптимизатор, номер эпохи")
+    p.add_argument("--nano-index", default=None,
+                   help="csv с псевдо-размеченными парами nanobanana; "
+                        "они добавляются только в train, валидация не меняется")
     p.add_argument("--init-from", default=None,
                    help="взять только веса и учить заново по новому расписанию")
     return p.parse_args()
@@ -125,7 +161,12 @@ def main() -> None:
         # вернуло бы асимметрию: src-негативы получили бы лишний проход JPEG.
         index["recompress"] = 0
 
-    train_idx, val_idx = split_index(index, args.val_ratio, args.seed)
+    if args.holdout_generators:
+        keys = [k.strip() for k in args.holdout_generators.split(",") if k.strip()]
+        train_idx, val_idx = split_by_generator(index, keys, args.val_ratio, args.seed)
+        print(f"отложены генераторы: {keys}", flush=True)
+    else:
+        train_idx, val_idx = split_index(index, args.val_ratio, args.seed)
     if args.limit_train:
         train_idx = train_idx.sample(min(args.limit_train, len(train_idx)),
                                      random_state=args.seed).reset_index(drop=True)
@@ -137,6 +178,17 @@ def main() -> None:
             part.sample(min(len(part), per_kind), random_state=args.seed)
             for _, part in val_idx.groupby("kind")
         ]).reset_index(drop=True)
+    if args.nano_index:
+        # nanobanana идёт исключительно в обучение: валидация должна остаться
+        # сравнимой с прогонами без него, а псевдо-маски в ней измеряли бы
+        # совпадение с нашей же разметкой, а не с настоящей
+        nano = _read_table(args.nano_index)
+        nano = nano.assign(group=[f"nano:{i}" for i in range(len(nano))],
+                           recompress=0, source="nanobanana")
+        keep = [c for c in train_idx.columns if c in nano.columns]
+        train_idx = pd.concat([train_idx, nano[keep]], ignore_index=True)
+        print(f"добавлено пар nanobanana: {len(nano)}", flush=True)
+
     print(describe_split(train_idx, val_idx), flush=True)
     print(memory_report("после индекса"), flush=True)
 
@@ -146,32 +198,34 @@ def main() -> None:
     train_ds = ManipulationDataset(
         train_idx, img_source, mask_source,
         DatasetConfig(size=args.size, train=True, aug_preset=args.aug_preset,
-                      seed=args.seed),
+                      soft_mask=args.soft_mask),
     )
     val_ds = ManipulationDataset(
         val_idx, img_source, mask_source,
-        DatasetConfig(size=args.size, train=False, seed=args.seed),
+        DatasetConfig(size=args.size, train=False),
     )
 
     sampler = make_balanced_sampler(train_idx, args.neg_fraction, args.seed,
-                                    num_samples=args.epoch_samples)
+                                    num_samples=args.epoch_samples,
+                                    small_boost=args.small_boost)
     train_loader = DataLoader(
         train_ds, batch_size=args.batch_size, sampler=sampler,
         shuffle=sampler is None, num_workers=args.num_workers,
         pin_memory=True, drop_last=True, persistent_workers=args.num_workers > 0,
-        worker_init_fn=seed_worker,
     )
     val_loader = DataLoader(
         val_ds, batch_size=args.batch_size, shuffle=False,
         num_workers=args.num_workers, pin_memory=True,
-        persistent_workers=args.num_workers > 0, worker_init_fn=seed_worker,
+        persistent_workers=args.num_workers > 0,
     )
 
     model = build_model(
         encoder=args.encoder, decoder=args.decoder,
-        encoder_weights=(None if args.encoder_weights.lower() == "none"
-                         else args.encoder_weights),
         use_forensic_stem=not args.no_forensic_stem,
+        drop_path_rate=args.drop_path,
+        img_size=args.img_size,
+        **({"decoder_channels": tuple(args.decoder_channels)}
+           if args.decoder_channels else {}),
     ).to(device)
     if args.channels_last:
         # NHWC заметно ускоряет свёрточные энкодеры в fp16 на тензорных ядрах
@@ -179,19 +233,47 @@ def main() -> None:
     ema = ModelEma(model, args.ema_decay) if args.ema_decay else None
     print(memory_report("после модели"), flush=True)
 
+    # DataParallel оборачивает модель только для прохода вперёд/назад: веса,
+    # EMA и сохранение работают с исходным модулем, поэтому в чекпоинте
+    # не появляется префикс "module." и его можно грузить где угодно
+    use_dp = args.data_parallel and torch.cuda.device_count() > 1
+    if use_dp:
+        print(f"DataParallel на {torch.cuda.device_count()} GPU", flush=True)
+    train_model = torch.nn.DataParallel(model) if use_dp else model
+
     criterion = SegmentationLoss(
         bce_weight=args.bce_weight, dice_weight=args.dice_weight,
         cls_weight=args.cls_weight, use_focal=args.focal,
+        lovasz_weight=args.lovasz_weight,
+        dice_pos_only=args.dice_pos_only,
     )
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr,
-                                  weight_decay=args.weight_decay)
+    # Разные шаги для энкодера и остального. При переносе на другое разрешение
+    # энкодер приходит обученным (95% параметров), а декодер собирается заново,
+    # и общий шаг обслуживает только одного из них: на прогоне v3_576 пик
+    # 1.5e-4 разрушал перенесённый энкодер, и эпохи 2-5 ушли на восстановление
+    # до уровня первой. Ниже энкодер учится медленно, декодер — быстро.
+    if args.encoder_lr_scale != 1.0:
+        enc, rest = [], []
+        for name, p in model.named_parameters():
+            (enc if name.startswith("net.encoder") else rest).append(p)
+        groups = [{"params": enc, "lr": args.lr * args.encoder_lr_scale},
+                  {"params": rest, "lr": args.lr}]
+        print(f"шаг энкодера {args.lr * args.encoder_lr_scale:.2e} "
+              f"({len(enc)} тензоров), остального {args.lr:.2e} ({len(rest)})", flush=True)
+    else:
+        groups = [{"params": list(model.parameters()), "lr": args.lr}]
+
+    # fused-версия делает весь шаг одним ядром. На 622 тензорах обычная
+    # реализация занимала 134-161 мс на шаг — примерно треть времени итерации,
+    # больше, чем backward. Математика та же, меняется только раскладка ядер.
+    optimizer = torch.optim.AdamW(groups, lr=args.lr,
+                                  weight_decay=args.weight_decay,
+                                  fused=(device == "cuda"))
     total_steps = len(train_loader) * args.epochs
     scheduler = cosine_scheduler_with_warmup(
         optimizer, total_steps, int(total_steps * args.warmup_ratio)
     )
-    scaler = torch.amp.GradScaler(
-        device, enabled=device == "cuda" and amp_dtype == torch.float16
-    )
+    scaler = torch.amp.GradScaler(device, enabled=amp_dtype == torch.float16)
 
     thresholds = np.round(np.arange(0.05, 0.96, 0.05), 3)
     history = []
@@ -204,9 +286,28 @@ def main() -> None:
     ckpt_path = args.resume or args.init_from
     if ckpt_path:
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        model.load_state_dict(ckpt["model"])
+
+        def _load(target, state):
+            if not args.init_relaxed:
+                target.load_state_dict(state)
+                return
+            # Перенос между разными разрешениями: таблицы относительных смещений
+            # у MaxViT зависят от размера окна, а декодер другой ширины не
+            # совпадает вовсе. Берём всё, что совпало по форме, остальное
+            # остаётся инициализированным заново — и это печатается явно.
+            own = target.state_dict()
+            keep = {k: v for k, v in state.items()
+                    if k in own and own[k].shape == v.shape}
+            skipped = [k for k in own if k not in keep]
+            target.load_state_dict(keep, strict=False)
+            print(f"перенесено тензоров: {len(keep)}/{len(own)}; "
+                  f"заново инициализировано: {len(skipped)}", flush=True)
+            if skipped:
+                print("  примеры пропущенных: " + ", ".join(skipped[:5]), flush=True)
+
+        _load(model, ckpt["model"])
         if ema is not None and ckpt.get("ema"):
-            ema.module.load_state_dict(ckpt["ema"])
+            _load(ema.module, ckpt["ema"])
         print(f"загружены веса из {ckpt_path} (эпоха {ckpt.get('epoch', '?')})", flush=True)
 
         if args.resume:
@@ -231,12 +332,14 @@ def main() -> None:
     for epoch in range(start_epoch, args.epochs + 1):
         t0 = time.time()
         losses = train_one_epoch(
-            model, train_loader, criterion, optimizer, scheduler,
-            device, scaler, ema, amp_dtype,
+            train_model, train_loader, criterion, optimizer, scheduler,
+            device, scaler, ema, amp_dtype, ema_source=model,
             channels_last=args.channels_last,
         )
 
         eval_model = ema.module if ema is not None else model
+        if use_dp:
+            eval_model = torch.nn.DataParallel(eval_model)
         stats = collect_val_stats(
             eval_model, val_loader, device, thresholds, amp_dtype,
             kind=val_idx["kind"].to_numpy(),
@@ -250,6 +353,10 @@ def main() -> None:
             f"эпоха {epoch}/{args.epochs}  loss={losses['total']:.4f}  "
             f"AIC={best['aic']:.4f} (dice={best['dice_pos']:.4f} fpr={best['fpr_neg']:.4f} "
             f"fpr_s1={best.get('fpr_stage1_neg', float('nan')):.4f} "
+            + (f"dice_gen={best['dice_holdout_gen']:.4f} "
+               f"dice_sib={best['dice_holdout_sib']:.4f} "
+               if 'dice_holdout_gen' in best else "")
+            + 
             f"fpr_src={best.get('fpr_src_neg', float('nan')):.4f}) "
             f"порог={best['threshold']:.2f} cls={best['cls_threshold']:.2f} "
             f"area={best['min_area']:.3f}  {record['seconds']:.0f}с",

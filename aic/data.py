@@ -14,16 +14,12 @@
 from __future__ import annotations
 
 import io
-import os
 from dataclasses import dataclass
-
-# Albumentations иначе делает сетевой version-check при каждом запуске и шумит
-# warning-ом в offline-окружении. На аугментации это не влияет.
-os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
 
 import albumentations as A
 import cv2
 import numpy as np
+import pandas as pd
 import torch
 from PIL import Image
 from torch.utils.data import Dataset
@@ -41,7 +37,7 @@ def recompress(img: np.ndarray, quality: int) -> np.ndarray:
     return np.asarray(Image.open(io.BytesIO(buf.getvalue())).convert("RGB"))
 
 
-def build_train_augs(size: int, preset: str = "base", seed: int = 42) -> A.Compose:
+def build_train_augs(size: int, preset: str = "base") -> A.Compose:
     """Аугментации обучения.
 
     Пресеты нужны для A/B: лучший прогон переобучается (train loss падает, а
@@ -80,7 +76,7 @@ def build_train_augs(size: int, preset: str = "base", seed: int = 42) -> A.Compo
     ]
 
     if preset == "base":
-        return A.Compose(geometric + photometric + frequency, seed=seed)
+        return A.Compose(geometric + photometric + frequency)
 
     if preset == "strong_freq":
         # Бьём по компрессионному шорткату сильнее: шире диапазон качества
@@ -97,7 +93,7 @@ def build_train_augs(size: int, preset: str = "base", seed: int = 42) -> A.Compo
                 ],
                 p=0.5,
             ),
-        ], seed=seed)
+        ])
 
     if preset == "cutout":
         # Классическая мера против переобучения: часть кадра закрывается, и
@@ -108,9 +104,11 @@ def build_train_augs(size: int, preset: str = "base", seed: int = 42) -> A.Compo
                 num_holes_range=(1, 6),
                 hole_height_range=(0.05, 0.15),
                 hole_width_range=(0.05, 0.15),
-                fill=0, p=0.4,
+                # Без fill_mask маска остаётся прежней под закрашенным прямоугольником,
+                # и модель штрафуется за то, что не видит правку в чёрных пикселях
+                fill=0, fill_mask=0, p=0.4,
             ),
-        ], seed=seed)
+        ])
 
     if preset == "strong_geom":
         # Более широкая геометрия: масштаб и поворот сильнее, добавлено
@@ -125,14 +123,14 @@ def build_train_augs(size: int, preset: str = "base", seed: int = 42) -> A.Compo
             ),
             A.GridDistortion(num_steps=5, distort_limit=0.2,
                              border_mode=cv2.BORDER_REFLECT_101, p=0.2),
-        ] + photometric + frequency, seed=seed)
+        ] + photometric + frequency)
 
     raise ValueError(f"неизвестный пресет аугментаций: {preset}")
 
 
-def build_val_augs(size: int, seed: int = 42) -> A.Compose:
+def build_val_augs(size: int) -> A.Compose:
     """На валидации — только приведение к рабочему разрешению (делается отдельно)."""
-    return A.Compose([], seed=seed)
+    return A.Compose([])
 
 
 @dataclass
@@ -141,7 +139,13 @@ class DatasetConfig:
     train: bool = True
     # Пресет аугментаций; влияет только на обучение, валидация не меняется
     aug_preset: str = "base"
-    seed: int = 42
+    # Пересжатие src-негативов в quality=100 выравнивает их с img/ и test
+    normalize_negative_quality: int = 100
+    # Мягкая маска: значения PNG берутся как есть (48% масок сглажены по краю),
+    # а уменьшение идёт усреднением по площади вместо ближайшего соседа.
+    # Обучающая цель на границе становится непрерывной, а не случайно
+    # выбранным пикселем. На валидацию не влияет: там GT бинаризуется по 0.5.
+    soft_mask: bool = False
 
 
 class ManipulationDataset(Dataset):
@@ -171,8 +175,8 @@ class ManipulationDataset(Dataset):
         self.img_source = img_source
         self.mask_source = mask_source or img_source
         self.cfg = config or DatasetConfig()
-        self.augs = (build_train_augs(self.cfg.size, self.cfg.aug_preset, self.cfg.seed)
-                     if self.cfg.train else build_val_augs(self.cfg.size, self.cfg.seed))
+        self.augs = (build_train_augs(self.cfg.size, self.cfg.aug_preset)
+                     if self.cfg.train else build_val_augs(self.cfg.size))
         self._n_failed = 0
 
     def __len__(self) -> int:
@@ -188,13 +192,17 @@ class ManipulationDataset(Dataset):
         return img
 
     def _load_mask(self, idx: int, shape: tuple[int, int]) -> np.ndarray:
+        soft = self.cfg.train and self.cfg.soft_mask
+        dtype = np.float32 if soft else np.uint8
         path = self.mask_paths[idx]
         if path is None:
-            return np.zeros(shape, dtype=np.uint8)
+            return np.zeros(shape, dtype=dtype)
         raw = self.mask_source.read(path)
         m = np.asarray(Image.open(io.BytesIO(raw)))
         if m.ndim == 3:
             m = m[..., 0]
+        if soft:
+            return m.astype(np.float32) / 255.0
         return (m > 128).astype(np.uint8)
 
     def __getitem__(self, idx: int) -> dict:
@@ -218,12 +226,18 @@ class ManipulationDataset(Dataset):
             fallback = int(np.random.choice(same_label))
             return self[fallback] if fallback != idx else self[(idx + 1) % len(self)]
 
+        # Маска обычно крупнее рабочего разрешения, поэтому ближайший сосед
+        # выбирает на границе случайный пиксель. Усреднение по площади даёт
+        # долю покрытия — то же самое, что делает эталонная метрика при
+        # сравнении на нативном разрешении.
+        m_interp = (cv2.INTER_AREA if (self.cfg.train and self.cfg.soft_mask)
+                    else cv2.INTER_NEAREST)
         if mask.shape != img.shape[:2]:
-            mask = cv2.resize(mask, (img.shape[1], img.shape[0]), interpolation=cv2.INTER_NEAREST)
+            mask = cv2.resize(mask, (img.shape[1], img.shape[0]), interpolation=m_interp)
 
         size = self.cfg.size
         img = cv2.resize(img, (size, size), interpolation=cv2.INTER_LINEAR)
-        mask = cv2.resize(mask, (size, size), interpolation=cv2.INTER_NEAREST)
+        mask = cv2.resize(mask, (size, size), interpolation=m_interp)
 
         if self.cfg.train:
             out = self.augs(image=img, mask=mask)
@@ -241,19 +255,27 @@ class ManipulationDataset(Dataset):
 class TestDataset(Dataset):
     """Тестовые изображения: отдаём вместе с исходным размером для обратного ресайза."""
 
-    def __init__(self, paths: list[str], source: DataSource, size: int = 512):
+    def __init__(self, paths: list[str], source: DataSource, size: int = 512,
+                 prep_size: int = 576):
         self.paths = paths
         self.source = source
         self.size = size
+        # Обучающие шарды получены как PIL BICUBIC в 576, а затем cv2 LINEAR в
+        # рабочий размер. Повторяем ту же цепочку: замер на 500 кадрах показал
+        # +0.0047 Dice против одного cv2 LINEAR из оригинала — ядро ресайза
+        # должно совпадать с тем, на котором модель училась.
+        self.prep_size = prep_size
 
     def __len__(self) -> int:
         return len(self.paths)
 
     def __getitem__(self, idx: int) -> dict:
         path = self.paths[idx]
-        img = np.asarray(Image.open(io.BytesIO(self.source.read(path))).convert("RGB"))
-        h, w = img.shape[:2]
-        img = cv2.resize(img, (self.size, self.size), interpolation=cv2.INTER_LINEAR)
+        pil = Image.open(io.BytesIO(self.source.read(path))).convert("RGB")
+        w, h = pil.size
+        img = np.asarray(pil.resize((self.prep_size, self.prep_size), Image.BICUBIC))
+        if self.size != self.prep_size:
+            img = cv2.resize(img, (self.size, self.size), interpolation=cv2.INTER_LINEAR)
         x = (img.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
         return {
             "image": torch.from_numpy(x.transpose(2, 0, 1).copy()),
@@ -264,11 +286,19 @@ class TestDataset(Dataset):
 
 
 def make_balanced_sampler(index, neg_fraction: float = 0.3, seed: int = 42,
-                          num_samples: int | None = None):
+                          num_samples: int | None = None,
+                          small_boost: float = 0.0):
     """Сэмплер, выводящий долю негативов в батче на заданный уровень.
 
     В stage1 негативов всего 3%, а метрика штрафует ложные срабатывания наравне
     с качеством сегментации, поэтому обучать на исходном балансе невыгодно.
+
+    ``small_boost`` дополнительно смещает выборку к мелким правкам. Разбор
+    валидации показал, что почти вся потеря Dice сидит именно там: при площади
+    правки до 3% кадра Dice равен 0.23–0.52 против 0.95 на крупных, и эти 11%
+    примеров дают 39% всей потери. Метрика усредняет Dice по кадрам, то есть
+    кадр с правкой в 1% весит столько же, сколько кадр с правкой в половину
+    изображения, а обычный сэмплер показывает их одинаково редко.
     """
     labels = index["label"].values
     n_pos = int((labels == 1).sum())
@@ -280,6 +310,18 @@ def make_balanced_sampler(index, neg_fraction: float = 0.3, seed: int = 42,
     w_pos = (1.0 - neg_fraction) / n_pos
     w_neg = neg_fraction / n_neg
     weights = np.where(labels == 1, w_pos, w_neg)
+
+    if small_boost > 0 and "area_frac" in index:
+        # Множитель (0.1 / area)^boost, ограниченный сверху: без ограничения
+        # правки в доли процента выбирались бы почти всё время
+        area = pd.to_numeric(index["area_frac"], errors="coerce").to_numpy(dtype=np.float64)
+        area = np.where(np.isfinite(area) & (area > 0), area, 0.1)
+        mult = np.clip((0.1 / area) ** small_boost, 1.0, 8.0)
+        pos = labels == 1
+        weights = weights.astype(np.float64)
+        weights[pos] *= mult[pos]
+        # Доля негативов не должна поехать из-за перевзвешивания позитивов
+        weights[pos] *= (1.0 - neg_fraction) / weights[pos].sum()
     generator = torch.Generator().manual_seed(seed)
     return torch.utils.data.WeightedRandomSampler(
         torch.as_tensor(weights, dtype=torch.double),

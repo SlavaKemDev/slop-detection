@@ -537,3 +537,8 @@ ZIP около 3.2 МБ
 ```
 
 То есть другому агенту важно воспроизвести не только замену mean/std, а всю согласованную цепочку: model-specific preprocessing → raw forensic branch → exact native validation → новые training losses → architecture v2 checkpoints. Иначе отдельные изменения могут либо не дать эффекта, либо снова создать несовпадение train/test.
+> **Исторический changelog.** Документ описывает старую конфигурацию
+> `architecture_version=2` (512×512, SCSE/Focal и прежний FLOPs count), а не
+> текущую объединённую модель. Актуальная архитектура и точные 98.9295 strict
+> GFLOPs описаны в [`SOLUTION.md`](SOLUTION.md), запуск — в
+> [`README.md`](README.md).

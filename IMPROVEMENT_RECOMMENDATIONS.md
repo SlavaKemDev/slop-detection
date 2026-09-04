@@ -1,568 +1,412 @@
-# Рекомендации по улучшению решения
+# Рекомендации по дальнейшему улучшению
 
-Дата анализа: 2026-09-03.
+Дата актуализации: 2026-09-04.
 
-Документ суммирует аудит текущего проекта, результатов двух решений, постановки
-соревнования, презентации `Combined.pdf`, статьи
-`Explaining AI-Image Detection: What the Heatmap Actually Shows` и актуальных
-работ по локализации манипуляций изображений.
+Этот документ содержит только ещё не реализованные или не проверенные
+экспериментально направления. Описание уже работающего решения вынесено в
+[`SOLUTION.md`](SOLUTION.md).
 
-## 1. Краткий вывод
+## 1. Текущая точка отсчёта
 
-Текущий лучший локальный результат из `results/best.json`:
+Лучший подтверждённый результат на hidden test — **0.9412230411210415** у
+checkpoint эпохи 6 base-стадии. Его локальная метрика равна **0.9437613**.
+Лучший локальный checkpoint на момент аудита получен на эпохе 7:
 
-- AIC: **0.9344**;
-- Dice positive: **0.8818**;
-- FPR negative: **0.0063**;
-- mask threshold: `0.74`;
-- classification threshold: `0.0`.
+| Метрика | Значение |
+|---|---:|
+| AIC | 0.9446515 |
+| Dice positive | 0.9012433 |
+| FPR на official `stage1_neg` | 0.0075472 |
+| mask threshold | 0.50 |
+| classification threshold | 0.80 |
+| minimum predicted area | 0.0 |
 
-При Dice `0.8818` даже полное устранение FPR подняло бы AIC лишь примерно до
-`0.9372`. Чтобы получить AIC `0.96857` при текущем FPR, нужен Dice около
-`0.9447`, то есть почти на 6.3 процентного пункта выше. Поэтому разрыв до
-лидеров нельзя закрыть одной морфологией, дополнительными эпохами или более
-точной настройкой классификационного порога.
+Это важное изменение относительно предыдущего аудита: FPR уже не является
+главным ограничением. Даже при нулевом FPR текущий Dice дал бы AIC около
+`0.9481`. Для AIC `0.96857` при текущем FPR нужен Dice примерно `0.9458`, то
+есть основной разрыв теперь находится в локализации positive-примеров.
 
-Наиболее перспективные направления:
+### Где именно теряется Dice
 
-1. проверить повтор исходных сцен и масок между train и test;
-2. проверить DINOv3 ViT-S/16 с LoRA и лёгким decoder вместо тяжёлого DPT;
-3. привести training loss в соответствие с AIC, перестав требовать полностью
-   пустую сегментацию на каждом negative;
-4. исправить подавление сигнала в текущей SRM/Bayar-ветке;
-5. ослабить аугментации, уничтожающие высокочастотный сигнал;
-6. заменить запрещённый по FLOPs ансамбль на distillation, model soup или
-   условный выбор одной модели.
+| Площадь GT | Dice | Число примеров |
+|---|---:|---:|
+| `<1%` | 0.5334 | 161 |
+| `1–3%` | 0.6655 | 503 |
+| `3–8%` | 0.8730 | 1155 |
+| `8–16%` | 0.9155 | 1349 |
+| `16–30%` | 0.9570 | 1374 |
+| `≥30%` | 0.9721 | 1616 |
 
-## 2. Почему особенно важен аудит train-test overlap
+Медианный Dice равен `0.9708`, но `2.97%` positive-кадров имеют Dice ниже
+`0.1`. Следовательно, проблема — не типичная маска, а длинный хвост сложных и
+маленьких правок.
 
-В train обнаружены следующие зависимости:
+### Как читать рекомендации с учётом FLOPs
 
-- одна GT-маска переиспользуется до пяти раз;
-- один исходник порождает несколько вариантов правки;
-- варианты могут отличаться генератором, сохраняя сцену и область изменения;
-- часть строк содержит исходное изображение `src`.
+Текущая модель занимает **98.9295 из 100 strict GFLOPs**. Перечисленные ниже
+идеи — очередь независимых экспериментов, а не набор модулей, которые нужно
+одновременно добавить в финальную модель. Оценки ожидаемого прироста также не
+складываются.
 
-Текущий `aic/index.py` корректно объединяет такие примеры в группы при
-train/validation split. Однако возможное пересечение этих групп с test пока не
-проверено.
+| Группа | Пункты | Можно объединять? | Итоговая стоимость |
+|---|---|---|---:|
+| FLOPs-безопасный стек | sampling, gate calibration, negative balance, model soup, pseudo-label training, distillation | да | около 98.93 GFLOPs |
+| Перераспределение архитектуры | edge refinement, multi-scale forensic, DCT/reliability | только один победивший вариант и только с компенсирующим упрощением других блоков | строго <100 GFLOPs |
+| Альтернативная модель | DINOv3 ViT-S/16 + tiny decoder | нет, она заменяет MaxViT | сначала измерить, затем обучать |
 
-Разрыв между вторым и третьим местом лидерборда (`0.96638` против `0.94208`)
-может указывать на dataset-specific сигнал. Это гипотеза, а не установленный
-факт, но её нужно проверить до очередного большого architecture sweep.
+При текущем запасе `1.0705` GFLOPs безопаснее сначала исчерпать улучшения,
+которые меняют только обучение, веса или постобработку. Любое изменение графа
+инференса принимается только после повторного замера всей модели, а не стоимости
+добавленного блока отдельно.
 
-### Что проверять
+## 2. Приоритет 0: выбрать и воспроизвести правильный image preprocessing
 
-Построить поиск ближайших соседей test по трём уровням:
+Подтверждённый hidden score получен на HSE-кэше `data_q98`, а не на data path
+переносимого YAML-launcher. В кэше и `img`, и `src` заранее приведены PIL
+Bicubic к 576×576 и сохранены как JPEG q98 4:4:4. Локальная validation этого
+запуска также читает q98 576×576, тогда как test inference читает нативные
+изображения, ресайзит их в модели и возвращает prediction в исходный размер.
 
-1. быстрый perceptual hash: pHash, dHash, PDQ;
-2. глобальные embeddings: DINOv3, CLIP или текущий encoder;
-3. локальная проверка кандидатов: keypoints, RANSAC, ECC/homography.
+До новых архитектурных запусков необходимо провести контролируемый A/B на одном
+grouped split и одной общей validation:
 
-Искать совпадения test с:
+1. train на q98-кэше;
+2. train на оригинальных байтах;
+3. обе модели валидировать на одной и той же native validation;
+4. отдельно проверить symmetric q98 validation только как domain diagnostic;
+5. победивший preprocessing перенести в репозиторий и notebook, чтобы чистый
+   запуск воспроизводил scored recipe, а не только архитектуру.
 
-- `train/src`;
-- `train/img`;
-- другими генерациями одной сцены;
-- примерами с совпадающей или геометрически преобразованной GT-маской.
+Этот пункт не меняет inference FLOPs, но блокирует корректную интерпретацию всех
+следующих экспериментов. Пока A/B не завершён, нельзя приписывать разницу модели,
+если одновременно менялся q98/native data path.
 
-Если найден pristine-исходник test-изображения, можно локализовать правку через
-выровненный image difference. Если найден другой отредактированный вариант той
-же сцены и той же области, можно перенести train-маску после геометрического
-выравнивания.
+## 3. Приоритет 1: hard-example и area-balanced sampling
 
-Такой алгоритм использует test только во время inference, но перенос масок через
-обнаруженный overlap может трактоваться организаторами как эксплуатация утечки.
-Перед использованием в финальном решении следует письменно уточнить его
-допустимость.
+В коде уже есть параметр `small_boost`, но в лучшем рецепте он равен `0.0`.
+Это первое изменение, которое стоит проверить: оно не добавляет ни одного FLOP
+на инференсе и напрямую бьёт в самый слабый срез.
 
-## 3. Что полезно из материалов друзей
+Рекомендуемый sweep:
 
-### 3.1. Симметричный контроль истории кодирования
+| Запуск | `small_boost` | Остальные параметры |
+|---|---:|---|
+| контроль | 0.0 | текущий рецепт |
+| S1 | 0.25 | без изменений |
+| S2 | 0.50 | без изменений |
+| S3 | 0.75 | без изменений |
 
-Главный практический результат статьи: почти идеальный PR-AUC `0.9999` упал до
-`0.7254`, когда synthetic-сторона теста была перекодирована в формат real.
-Односторонняя «починка» также не решила проблему: модель научилась различать
-собственный re-encoder и остальные изображения. Основной измеренный выигрыш дал
-одинаковый финальный encode обеих сторон.
+Одновременно нужно логировать не только общий Dice, но и шесть существующих
+area-buckets. Победитель должен улучшать `<1%` и `1–3%`, не снижая заметно
+`≥8%`.
 
-Для нашего проекта из этого следуют два правила:
+Следующий шаг после sampler — маска-ориентированное масштабирование. Для части
+positive-примеров следует делать crop вокруг GT с переменным контекстом и затем
+resize до 576. Нельзя всегда центрировать правку: иначе положение объекта станет
+shortcut. Разумная смесь — примерно 25–40% mask-aware crops и остальные кадры
+целиком.
 
-- codec history необходимо измерять отдельно от семантики;
-- преобразование только `src_neg` недостаточно считать доказательством полного
-  устранения shortcut.
+Ожидаемый эффект: **+0.003–0.008 AIC**, без дополнительных inference FLOPs.
+Оценка ориентировочная и не складывается с эффектами остальных пунктов.
 
-Нужно провести факторный эксперимент:
+## 4. Приоритет 2: заменить жёсткий classifier gate калиброванным решением
 
-| Train positives | Stage1 negatives | `src` negatives | Назначение |
-|---|---|---|---|
-| native | native | q100 | текущий вариант |
-| одинаковый финальный q100 | одинаковый q100 | одинаковый q100 | симметричный encode |
-| native | native | исключены | контроль влияния `src` |
-| native + mild JPEG aug | native + mild JPEG aug | q100 + mild JPEG aug | мягкая устойчивость |
+Текущий лучший checkpoint использует `cls_threshold=0.8`. На validation это
+снижает FPR с примерно `0.0277` до `0.00755`, но одновременно уменьшает
+positive Dice с `0.90544` до `0.90124` и полностью подавляет 92 positive-маски.
+Особенно сильно страдают маленькие области: подавлено 25 из 161 масок `<1%` и
+23 из 503 масок `1–3%`.
 
-Важно проверять модель и на native validation, и на нескольких контролируемых
-re-encode версиях. Победителя для соревнования выбирать по native AIC, а
-re-encode использовать как диагностику зависимости от shortcut.
+Необходимо сохранить OOF probability maps и сравнить три дешёвых варианта:
 
-### 3.2. Разделение visual и forensic каналов
+1. динамический pixel threshold:
 
-В статье visual embedding и дешёвые FFT/SRM statistics рассматриваются отдельно.
-Это полезнее, чем смешивать residuals с RGB до pretrained encoder. Текущий проект
-уже следует этой идее, но реализация forensic-ветки требует исправления,
-описанного ниже.
+   ```text
+   threshold = clip(a - b * P(manipulated), low, high)
+   ```
 
-### 3.3. Frozen backbone и ограниченная адаптация
+2. обнуление только при одновременном выполнении нескольких условий: низкий
+   `P(manipulated)`, низкий top-k mask confidence и малая предсказанная площадь;
+3. маленький калибратор над `cls_probability`, площадью, top-k confidence и
+   entropy маски. Он обучается только на OOF/validation-признаках, без test.
 
-Авторы замораживают большой visual encoder, потому что 13 тысяч synthetic
-примеров недостаточно, чтобы безопасно полностью дообучать большой ViT. В нашей
-задаче данных больше, но наблюдаемое переобучение и слабый результат полностью
-дообученного DINOv3 показывают, что стоит проверить:
+Параметры нельзя подбирать на том же наборе, по которому выбирается checkpoint.
+Нужны отдельная calibration-часть либо out-of-fold predictions. При текущих 795
+official negative одна ложная тревога меняет FPR примерно на `0.00126`, поэтому
+также нужен bootstrap interval и выбор широкого устойчивого плато порогов.
 
-- frozen backbone + decoder;
-- LoRA на attention QKV;
-- layer-wise learning-rate decay;
-- замороженные ранние стадии и обучаемые последние стадии.
+Теоретический потолок идеального восстановления полезных масок, отброшенных
+текущим gate, при сохранении текущего FPR — около **+0.0023 AIC**. Реалистичный
+ожидаемый эффект: **+0.001–0.003 AIC**, FLOPs пренебрежимо малы.
 
-### 3.4. Holdout целых семейств генераторов
+## 5. Приоритет 3: несколько seed и model soup
 
-Случайный grouped split не показывает, насколько решение переносится на
-незнакомый generator family. Нужен диагностический leave-one-family-out или хотя
-бы отчёт метрик по источникам и методам генерации. Это не обязательно должно
-стать главным checkpoint-selection split для лидерборда, но покажет, какие
-источники формируют ошибки.
+Инфраструктура `aic/soup.py` уже реализована, включая пересчёт BatchNorm
+statistics, но несколько полноценных seed-run ещё не обучены и soup не
+проверен. Это способ получить часть эффекта ансамбля при одном forward.
 
-### 3.5. Аудит GT против реально изменённых пикселей
+План:
 
-В статье requested intervention mask заметно отличается от фактической области
-pixel changes, причём величина leakage зависит от генератора. Для stage1 нужно
-повторить аудит на строках с `src`:
+1. обучить лучший рецепт с seed `42`, `43`, `44` и, если позволяет бюджет, `45`;
+2. не менять одновременно архитектуру, split и расписание — веса должны лежать
+   в одной basin и быть совместимы для averaging;
+3. сравнить лучший одиночный checkpoint, uniform soup и greedy soup;
+4. пересчитать BatchNorm statistics на train после каждого усреднения;
+5. подбирать состав soup на calibration split, а финальные пороги — по OOF.
 
-- построить robust difference `src` против `img` после alignment;
-- измерить долю изменения в core, boundary ring и за пределами GT;
-- разбить статистику по generator, inpainting method и размеру маски;
-- проверить, не учится ли модель предсказывать фактический diff вместо
-  конкурсной GT-маски.
+Ожидаемый эффект: **+0.001–0.004 AIC**, без роста inference FLOPs или latency.
+Прямой ансамбль logits запрещён практическим бюджетом: два MaxViT-forward дают
+примерно 197.9 strict GFLOPs.
 
-### 3.6. Что из материалов не подходит
+## 6. Приоритет 4: исправить состав negative-сэмплов и проверить codec shortcut
 
-Их `object_region` и `region_ensemble` — методы объяснения image classifier, а
-не обученные сегментаторы. Детектор срабатывает только на 142 из 368 локальных
-правок, а построение heatmap занимает секунды на изображение. Это несовместимо с
-лимитом 50 ms и не должно заменять основной segmentation pipeline.
+В индексе примерно 42.5 тысячи `src_neg` и 3.2 тысячи official `stage1_neg`.
+Balanced sampler задаёт общую долю negative `0.10`, но внутри negative выбирает
+примеры пропорционально их количеству. Поэтому подавляющее большинство
+negative-batch составляют искусственно добавленные `src`, тогда как FPR
+валидации считается по official negative.
 
-Кроме того, их собственный датасет нельзя добавлять в обучение: условие
-разрешает только данные соревнования.
+Нужен трёхклассовый sampler с отдельными квотами. Начальный sweep:
 
-## 4. Проблемы текущей модели и loss
+| Positive | Official negative | `src` negative |
+|---:|---:|---:|
+| 90% | 5% | 5% |
+| 90% | 7.5% | 2.5% |
+| 85% | 7.5% | 7.5% |
 
-### 4.1. Сегментационный loss слишком строго штрафует negative
+В portable pipeline `src` читается из исходного JPEG и перекодируется в q100.
+В scored pipeline `src` сначала был сохранён в q98-кэш, а loader затем повторно
+перекодирует его в q100; positive и official negative остаются q98. Ни одна
+цепочка не гарантирует полного устранения codec shortcut. Поэтому необходим
+факторный контроль:
 
-Сейчас Focal/BCE и Dice считаются на всех изображениях, включая negative, а
-balanced sampler поднимает долю negative до 30%. Модель учится занулять каждый
-negative-пиксель, хотя AIC штрафует кадр только при площади предсказания не
-меньше 1%.
+- текущие q98 positive/official negative + q98->q100 `src`;
+- native positive/official negative + native->q100 `src`;
+- без `src_neg`;
+- с ограничением числа `src_neg` до числа official negative;
+- одинаковый финальный encode всех трёх групп;
+- symmetric mild JPEG augmentation всех групп.
 
-Это расходует ёмкость модели на уже почти решённую часть метрики и может
-вынуждать использовать высокий mask threshold, ухудшая границы positive-масок.
+Главный критерий — общая native validation AIC; q98/re-encode validation
+используется только как диагностика shortcut. Ожидаемый эффект: **0–+0.003
+AIC**. Возможен и отрицательный результат, если codec history совпадает с
+полезным test-сигналом.
 
-Рекомендуемый вариант:
+## 7. Условный эксперимент: использовать edge prediction в итоговой маске
+
+Edge head сейчас обучается, но его logits отбрасываются на inference. В поздних
+эпохах взвешенный edge-loss составляет около 30% total loss, то есть заметная
+часть градиента оптимизирует только общие decoder features.
+
+Стоит добавить один дешёвый residual refinement:
 
 ```text
-positive:
-    focal/bce + dice/tversky + boundary
-
-negative:
-    image classification loss
-    + differentiable area hinge:
-      relu(mean(sigmoid(mask_logits)) - target_area)
+decoded features + coarse mask logits + edge logits
+    -> 2–3 depthwise/separable conv
+    -> residual correction
+    -> final mask logits
 ```
 
-Проверить `target_area` в диапазоне `0.003–0.008` и `neg_fraction`:
+Edge head должен участвовать в единственном forward, а не запускать повторный
+backbone. Полезно сравнить boundary band, distance-transform target и
+edge-guided correction отдельно.
 
-- `0.05`;
-- `0.10`;
-- `0.15`;
-- текущий `0.30` как контроль.
+Текущая модель уже занимает `98.9295` из 100 strict GFLOPs, поэтому refinement
+должен стоить не более примерно **1.0 GFLOP**, либо сначала нужно освободить
+бюджет уменьшением decoder. Практические варианты — `1x1` correction или одна
+depthwise-separable свёртка на низком разрешении. Более тяжёлую голову нельзя
+добавлять поверх текущей модели. Ожидаемый эффект: **+0.001–0.004 AIC**,
+прежде всего на границах средних и маленьких масок.
 
-### 4.2. Classification loss может раздувать маленькие маски
+## 8. Альтернативное перераспределение FLOPs: усилить forensic stream
 
-В `aic/model.py` классификатор получает средний top-1% mask-logit. Этот признак
-не отсоединён от вычислительного графа, поэтому image-level BCE распространяет
-градиент обратно в segmentation mask.
+Текущая ветка извлекает 12 SRM/Bayar residual channels, переводит их в 16
+каналов на `/4` и добавляет только в последнюю карту decoder. Это дешёво, но
+слишком неглубоко: decoder не видит forensic evidence на нескольких масштабах.
 
-В train есть 3024 positive-маски площадью менее 1%. Для них такая связь может
-поощрять модель поднимать отклик примерно на 1% изображения, то есть
-переоценивать истинную область.
+Следующие варианты проверяются по одному:
 
-Абляции:
+1. fusion forensic features в decoder уровнях `/8` и `/4`;
+2. отдельные `mean(abs)`, variance и `log1p(abs)` statistics;
+3. компактный JPEG/DCT-grid stream;
+4. spatial reliability/confidence map, модулирующая RGB-features;
+5. небольшой native-patch encoder, обученный контрастивно и затем замороженный.
 
-1. `mask_evidence.detach()`;
-2. classification head только от encoder features;
-3. top-k `0.1%`, `0.25%`, `0.5%`, `1%`;
-4. ConvGeM или log-sum-exp pooling маски вместо жёсткого top-k;
-5. полностью отключённый classification loss.
+Текущая модель занимает **98.9295 strict GFLOPs** при 576×576, поэтому её
+фактический запас — только **1.0705 GFLOPs**. Multi-scale fusion или DCT stream
+стоимостью 2–8 GFLOPs поверх неё не помещаются. Сначала необходимо освободить
+бюджет одним из способов:
 
-Текущий лучший checkpoint сам выбрал `cls_threshold=0.0`, поэтому полезность
-головы уже выглядит сомнительно и должна быть подтверждена отдельной абляцией.
+- ещё уменьшить decoder channels;
+- упростить последний decoder block;
+- выполнять новый stream на `/8` или `/16` и использовать только дешёвую
+  channel modulation;
+- перейти на encoder с меньшей базовой стоимостью.
 
-### 4.3. Edge supervision почти не влияет
+Каждую комбинацию нужно целиком измерять через
+`torch.utils.flop_counter.FlopCounterMode`, а финальный latency — batch 1 на
+H100. Без предварительного удешевления допустимо добавить не более примерно
+1.0 GFLOP, причём лучше оставить запас на непосчитанные операции.
 
-В `results/history.json` edge loss находится около `0.003`. При весе `0.2` его
-вклад в total loss составляет около `0.0006`, то есть значительно меньше одного
-процента. Кроме того, edge head используется только при обучении и не участвует
-в итоговой маске.
+Ожидаемый эффект после перераспределения, а не увеличения FLOPs-бюджета:
+**+0.002–0.007 AIC**.
 
-Рекомендуется:
+## 9. Разрешённое использование `nanobanana`
 
-- balanced boundary BCE или boundary Dice;
-- boundary band шириной 2–4 пикселя вместо однопиксельного контура;
-- подобрать вес по реальному градиентному вкладу, а не по исходному масштабу;
-- добавить edge-logit как вход refinement head основной маски;
-- сравнить с distance-transform supervision.
+`nanobanana` — предоставленный организаторами набор пар `src/img` без GT, поэтому
+его можно использовать для pretraining или pseudo-labeling. Конкурсный test для
+этого использовать категорически нельзя.
 
-### 4.4. Удаляется информация мягких GT-границ
+Безопасный план pseudo-labeling:
 
-Около половины GT-масок содержат больше двух значений, но loader сразу переводит
-их в `(mask > 128)`. Для evaluation нужна бинарная маска, однако при обучении
-полезно сохранить антиалиасную границу как soft target.
+1. на размеченных stage1-парах с `src` построить robust difference после
+   alignment и измерить его Dice с GT;
+2. обучить teacher на stage1 и получить soft masks для `nanobanana/img`;
+3. объединить teacher confidence с aligned `abs(src-img)`, отбрасывая
+   неуверенные и плохо выровненные пары;
+4. сначала обучать student с малым весом pseudo-loss, затем дообучить только на
+   настоящем stage1 GT;
+5. не переносить в pseudo-mask все изменившиеся пиксели автоматически: реальный
+   image difference может быть шире конкурсной семантической маски.
 
-Проверить:
+Менее рискованный вариант — contrastive patch pretraining без жёстких
+pseudo-masks: positive/generated patches брать из уверенных областей `img`, а
+content-matched real patches — из соответствующего `src`. Это близко к идее
+[DiffusionPrint](https://arxiv.org/abs/2604.12443).
 
-- `mask_float = mask / 255` с bilinear resize при обучении;
-- бинарную маску только для Dice-части;
-- soft target для BCE/Focal и boundary supervision;
-- core/ring/outside targets через erosion/dilation.
+Чтобы не увеличить FLOPs, pseudo-labeling должен дообучать ту же MaxViT-модель,
+а contrastive pretraining — инициализировать уже существующий forensic stream
+или использоваться через distillation. Добавлять отдельный patch encoder поверх
+текущей модели нельзя без компенсирующего удешевления.
 
-## 5. Исправление forensic-ветки
+Ожидаемый эффект: **+0.003–0.010 AIC**, но дисперсия высокая из-за возможного
+шума pseudo-labels. При описанной схеме стоимость инференса не меняется.
 
-Текущий путь:
+## 10. Альтернативная архитектура: DINOv3 ViT-S/16 + LoRA
 
-```text
-RGB -> SRM/Bayar signed residuals -> avg_pool2d -> Conv -> BN -> SiLU
-```
+Это кандидат с наибольшим потенциальным выигрышем, но и с максимальным риском.
+[DINOv3-IML](https://arxiv.org/abs/2604.16083) показывает, что frozen DINOv3 с
+LoRA на QKV может превосходить full fine-tuning в data-scarce image forensics.
+Предыдущий тяжёлый DINOv3+DPT результат к этому варианту не относится: DPT был
+главным источником лишних FLOPs.
 
-Проблема: average pooling выполняется над знаковыми high-pass residuals до
-нелинейности. Положительные и отрицательные отклики взаимно гасятся, поэтому
-ветка может передавать существенно меньше forensic-информации, чем ожидается.
-
-Проверить следующие варианты, начиная с самого дешёвого:
-
-1. `abs(residuals) -> avg_pool2d`;
-2. TLU/clamp, как в steganalysis residual networks;
-3. square или `log1p(abs(residuals))`;
-4. `Conv/BN/SiLU -> stride-4 Conv` вместо average pooling;
-5. отдельные statistics: mean absolute response, variance, kurtosis;
-6. fusion forensic features на `/4` и `/8`, а не только в последнюю decoder map;
-7. небольшой DCT/JPEG-grid stream.
-
-Каждую сборку нужно проверить с `torch.utils.flop_counter.FlopCounterMode`.
-У MaxViT остаётся около 8.6 strict GFLOPs запаса, поэтому ветка должна оставаться
-маленькой.
-
-## 6. Архитектуры, которые стоит проверить
-
-### 6.1. DINOv3 ViT-S/16 + LoRA + tiny decoder
-
-Это главный новый архитектурный кандидат. Работа 2026 года показывает, что для
-image forensics LoRA на frozen DINOv3 стабильно сильнее полного fine-tuning, а
-ViT-S уже превосходит ряд специализированных моделей.
-
-Предлагаемая конфигурация:
+Минимальная конфигурация для проверки:
 
 ```text
 DINOv3 ViT-S/16
 LoRA QKV rank 32 или 64
-features из нескольких transformer blocks
-1x1 projection + маленький FPN/MLP decoder
-лёгкий /4 RGB или forensic edge refinement
-выход 1xHxW
+features нескольких transformer blocks
+1x1 projections + tiny FPN/Conv3 decoder
+лёгкий /4 edge/forensic refinement
 ```
 
-Размеры для проверки: сначала 512, затем 576. Предыдущий результат DINOv3+DPT
-на 284.5 GFLOPs не опровергает этот вариант: основную стоимость там создавал
-тяжёлый decoder. Новый вариант должен измеряться отдельно.
+Порядок эксперимента:
 
-### 6.2. DiffusionPrint-подобный patch encoder на разрешённых данных
+1. посчитать strict FLOPs на 512 до скачивания/полного обучения;
+2. проверить короткий запуск на том же split и тех же area-slices;
+3. только при положительном сигнале считать 576;
+4. сравнить LoRA, frozen backbone и layer-wise LR decay;
+5. не переходить на ViT-B/L без доказанного соблюдения 100 GFLOPs и 50 ms.
 
-DiffusionPrint обучает patch-level forensic representation контрастивно и
-использует dense feature map как вторую модальность сегментатора. Наш stage1
-подходит для аналогичного pretraining:
+Ожидаемый эффект: **+0.005–0.020 AIC либо регрессия**. Это отдельная замена
+MaxViT, а не дополнительная ветка поверх него.
 
-- real patch из `src`;
-- generated patch внутри GT;
-- hard negatives с совпадающим содержанием;
-- повтор одной сцены у разных генераторов;
-- generator-aware auxiliary classification.
+## 11. Distillation специализированных teachers
 
-Можно обучить маленький CNN на native patches 64–128 px, затем заморозить его и
-подмешать features в основной decoder. Это использует только разрешённые данные
-и сохраняет single-pass inference.
+Если DINOv3-IML или multi-spectral модель улучшит validation, но не уложится в
+ограничения, её следует использовать только как teacher на train/OOF:
 
-### 6.3. Идеи MVSS-Net, CAT-Net и TruFor
+- настоящий GT остаётся главным supervision;
+- soft teacher mask получает малый дополнительный вес;
+- disagreement teacher/GT увеличивает sampling трудных областей;
+- student остаётся единственной MaxViT-моделью на inference;
+- test pseudo-labels не создаются.
 
-Полностью переносить эти модели не обязательно. Полезные компоненты:
+В качестве архитектурных источников полезны multi-scale/multi-spectral идеи
+[M2SFormer](https://arxiv.org/abs/2506.20922), параллельная micro/macro обработка
+[Mesorch](https://ojs.aaai.org/index.php/AAAI/article/view/33198) и
+classification-aware multi-scale fusion из
+[MIML/APSC-Net](https://openaccess.thecvf.com/content/CVPR2024/papers/Qu_Towards_Modern_Image_Manipulation_Localization_A_Large-Scale_Dataset_and_Novel_CVPR_2024_paper.pdf).
 
-- MVSS-Net: отдельная noise branch, edge supervision и image/pixel multi-scale
-  supervision;
-- CAT-Net: DCT/compression stream;
-- TruFor: RGB + learned noise fingerprint и reliability map;
-- APSC-Net: adaptive multi-scale fusion и classification-aware threshold.
+Ожидаемый эффект distillation: **+0.002–0.008 AIC**, без роста inference FLOPs.
 
-Для нашей задачи разумнее реализовывать отдельные дешёвые компоненты поверх уже
-сильного encoder, чем сразу переносить тяжёлую полную архитектуру.
+## 12. Рекомендуемый порядок экспериментов
 
-### 6.4. Итеративный refinement
+### Этап A: без изменения модели
 
-RITA показывает пользу последовательного уточнения маски. Полный
-autoregressive pipeline может оказаться слишком дорогим, но можно проверить
-двухшаговый decoder с общим backbone:
+1. Сначала зафиксировать q98/native A/B на общей native validation и выбрать
+   канонический data path.
+2. OOF-калибровка gate и dynamic threshold.
+3. `small_boost` sweep.
+4. Отдельные квоты official/`src` negative.
+5. Codec ablation.
 
-```text
-coarse mask -> cheap refinement head(image features, coarse mask) -> final mask
-```
+Эти эксперименты имеют лучший баланс риска, стоимости и ожидаемого выигрыша.
 
-Если повторно используется только decoder, а не backbone, дополнительная
-стоимость может остаться небольшой.
+### Этап B: single-model ensemble effect
 
-## 7. Аугментации и разрешение
+1. Три seed лучшего рецепта.
+2. Greedy/uniform soup с BatchNorm recalibration.
+3. Повторная OOF-калибровка уже для soup.
 
-### 7.1. Frequency-аугментации могут уничтожать полезный сигнал
+### Этап C: взаимоисключающие изменения архитектуры
 
-Текущий `base` preset:
+1. Сначала найти способ освободить FLOPs без значимого падения AIC.
+2. Отдельно проверить edge-guided residual refinement.
+3. Отдельно проверить multi-scale forensic fusion.
+4. Отдельно проверить DCT-lite/reliability stream.
+5. Выбрать не сумму модулей, а одну лучшую полную конфигурацию с измеренной
+   стоимостью ниже 100 strict GFLOPs.
 
-- JPEG `q55–100` с вероятностью 0.5;
-- blur/noise/downscale с общей вероятностью 0.3;
-- всё это применяется после квадратного resize.
+### Этап D: training-only улучшения и альтернативная модель
 
-Это полезно для общей robustness, но train `img` и test проходят один и тот же
-официальный q100 pipeline. Для leaderboard модель, возможно, должна использовать
-этот сигнал, а не становиться полностью к нему инвариантной.
+1. Для текущего MaxViT: `nanobanana` pseudo-labeling/pretraining без новой
+   inference-ветки и distillation в ту же архитектуру.
+2. Отдельный кандидат: DINOv3 ViT-S/16 + LoRA + tiny decoder вместо MaxViT.
+3. Не объединять MaxViT и DINOv3 в inference ensemble.
 
-Минимальный sweep:
+## 13. Как принимать изменения
 
-| Preset | JPEG | Blur/noise/downscale |
-|---|---:|---:|
-| `no_freq` | нет | нет |
-| `mild_freq` | q90–100, p=0.25 | p=0.10 |
-| `base` | q55–100, p=0.50 | p=0.30 |
-| `strong_freq` | текущий усиленный вариант | текущий усиленный вариант |
+Эксперимент нельзя принимать по одному максимуму AIC. Для каждого кандидата
+нужно сохранять:
 
-Сравнивать нужно не только общий AIC, но и Dice по generator/source и
-устойчивость под контролируемым re-encode.
-
-### 7.2. 576 имеет смысл, но не решает весь разрыв
-
-Высокочастотный forensic-сигнал заметно ослабевает после resize. Поэтому 576
-остаётся полезным направлением, особенно для ViT-S с лёгкой головой. Однако два
-решения около 0.93 показывают, что само разрешение не даёт нужного скачка до
-0.968.
-
-### 7.3. Native patch supervision
-
-Для forensic encoder можно обучаться на native patches до глобального resize.
-Это сохраняет JPEG/DCT/noise traces. На inference нужно либо вычислять такой
-stream дешёво на 576, либо включить его в модель так, чтобы preprocessing и его
-время входили в проверяемый pipeline.
-
-## 8. Thresholding и постпроцессинг
-
-### 8.1. Classification-aware dynamic threshold
-
-Вместо жёсткого обнуления маски по classification score проверить порог вида:
-
-```text
-mask_threshold = clip(a - b * P(manipulated), low, high)
-```
-
-Для уверенного positive порог уменьшается, восстанавливая границы и слабые
-пиксели; для вероятного negative увеличивается. Параметры подбирать только на
-validation/OOF. Такой подход используется в APSC-Net.
-
-### 8.2. Стабильность выбора порога
-
-В текущей истории mask threshold скачет примерно от `0.53` до `0.76`, а лучший
-checkpoint резко выбирает `0.74` и `cls_threshold=0`. Это признак дисперсии
-checkpoint/threshold selection. На validation около 795 настоящих negative, и
-одна ошибка изменяет FPR примерно на `0.00126`.
-
-Рекомендуется:
-
-- bootstrap доверительный интервал AIC;
-- выбирать пороги по среднему нескольких folds/seeds;
-- сохранять validation probability maps;
-- разделить checkpoint selection и окончательную настройку порогов;
-- предпочитать широкое стабильное плато узкому максимуму.
-
-### 8.3. Морфология — низший приоритет
-
-Анализ текущего `results/final.zip`:
-
-- 2160 масок;
-- 211 полностью пустых, то есть 9.77%;
-- у непустых масок медиана числа connected components равна 1;
-- медианная доля крупнейшей компоненты равна 100%;
-- только 48 непустых предсказаний имеют площадь менее 1%.
-
-Следовательно, largest-component filtering и hole filling могут дать небольшой
-прирост, но не объясняют разрыв до топ-1. Их нужно подбирать на validation и не
-удалять автоматически небольшие secondary regions.
-
-## 9. Как использовать две текущие модели при лимите FLOPs
-
-Прямой ансамбль двух моделей стоит примерно `91.4 + 98 = 189.4` strict GFLOPs
-на изображение и нарушает лимит 100 GFLOPs. Готовый blend PNG-масок также не
-будет воспроизводим допустимым inference pipeline.
-
-### Допустимые альтернативы
-
-#### Distillation
-
-Использовать обе модели как teachers только на train/OOF и обучить один student:
-
-- основной supervision — GT;
-- soft mask/logit consensus teachers — дополнительный loss;
-- disagreement map — повышенный вес трудных областей;
-- никаких test pseudo-labels.
-
-#### Model soup
-
-Обучить несколько запусков одной архитектуры из общей pretrained
-инициализации, затем усреднить веса. Inference остаётся одним forward.
-
-Текущий `aic/soup.py` следует проверить и дополнить:
-
-- пересчётом BatchNorm statistics после averaging;
-- оценкой soup на отдельной calibration split;
-- вариантами seed, augmentation и loss weights;
-- сравнением uniform, greedy и линейной интерполяции лучших пар.
-
-#### Conditional routing
-
-Сначала измерить per-image oracle: сколько даёт выбор лучшей из двух моделей для
-каждого validation-примера. Если выигрыш велик и выбор предсказуем по дешёвым
-признакам, использовать router, запускающий только одну модель.
-
-Возможные признаки:
-
-- исходный размер и aspect ratio;
-- дешёвые FFT/SRM statistics;
-- confidence/entropy предварительной лёгкой головы;
-- источник, предсказанный маленьким классификатором.
-
-Router плюс выбранная модель должны укладываться в 100 GFLOPs в худшем случае,
-а не только в среднем.
-
-## 10. Необходимая диагностика
-
-До следующего большого обучения нужно сохранить нативные probability maps на
-validation для обеих моделей и построить:
-
-1. Dice по generator/source;
-2. Dice по площади GT: `<1%`, `1–5%`, `5–20%`, `20–50%`, `>50%`;
-3. Dice по типу правки: insert/remove/replace/inpaint;
-4. Dice core, boundary ring и outside;
-5. FPR отдельно на stage1 negative и `src` negative;
-6. calibration classification score;
-7. корреляцию ошибок двух моделей;
-8. probability-blend oracle;
-9. per-image model-selection oracle;
-10. влияние threshold, dilation/erosion и component filtering.
-
-Probability blending нужно исследовать до бинаризации. OR/AND уже бинарных
-масок скрывает информацию и обычно даёт худший потолок.
-
-## 11. Приоритетный план экспериментов
-
-### Этап 0. Без полного обучения
-
-1. Train-test near-duplicate/retrieval audit.
-2. Сохранение и анализ validation probabilities двух моделей.
-3. Oracle blend и oracle router.
-4. Error slices по generator, area и boundary.
-5. Bootstrap стабильности thresholds.
-
-### Этап 1. Четыре параллельные короткие абляции
-
-| Эксперимент | Изменение | Главный вопрос |
-|---|---|---|
-| E1 | positive-only mask loss + negative area hinge + `neg_fraction=0.1` | мешает ли избыточное подавление negative Dice на positive? |
-| E2 | `detach(mask_evidence)` и независимый cls head | раздувает ли classification loss маленькие маски? |
-| E3 | `abs/TLU` перед forensic downsample + нормальный boundary loss | работает ли forensic/edge supervision фактически? |
-| E4 | `no_freq` или `mild_freq` augmentation | уничтожает ли текущая augmentation полезные traces? |
-
-Для раннего сравнения использовать одинаковый split, seed, число sampled images
-и короткое расписание. Победителей затем обучать полноценно.
-
-### Этап 2. Новый архитектурный кандидат
-
-1. Локальный smoke DINOv3 ViT-S LoRA + tiny decoder.
-2. Строгий FLOP count на 512 и 576.
-3. Короткое обучение на одном split.
-4. Только после положительного сигнала — полный прогон.
-
-### Этап 3. Single-model ensemble effect
-
-1. 3–4 запуска лучшего рецепта с разными seed/augmentation.
-2. Soup с BatchNorm recalibration.
-3. Если soup недостаточен — distillation двух архитектур.
-4. Router проверять только при высоком per-image oracle и дешёвом предсказуемом
-   правиле выбора.
-
-## 12. Критерии принятия изменений
-
-Не следует принимать эксперимент только по одному максимальному AIC. Для
-каждого кандидата сохранять:
-
-- AIC и bootstrap interval;
-- Dice positive;
-- FPR на настоящих stage1 negatives;
-- Dice по размерам маски и генераторам;
-- стабильность порога;
+- AIC, Dice positive и FPR official negative;
+- Dice по шести диапазонам площади GT;
+- median Dice и complete-miss rate;
+- raw Dice/FPR до classifier gate и после него;
+- bootstrap interval и устойчивость выбранных порогов;
 - strict GFLOPs через `FlopCounterMode`;
-- batch-1 latency на H100 или максимально близком доступном GPU;
-- все preprocessing operations, входящие в inference.
+- batch-1 latency полного preprocessing + model + postprocessing на H100;
+- seed, split, checkpoint и все параметры запуска.
 
-Минимальный кандидат на полный прогон должен улучшать Dice без заметного роста
-FPR и показывать прирост не в одной случайной подгруппе.
+Hidden leaderboard используется только для подтверждения уже выбранного
+решения, а не для настройки threshold или выбора абляций.
 
-## 13. Что не стоит делать
+## 14. Что не стоит делать
 
-- Не запускать две модели на каждом изображении: это превышает FLOPs.
-- Не использовать TTA из нескольких forward passes без отдельного расчёта общей
-  стоимости.
-- Не обучаться на test или его pseudo-labels.
-- Не добавлять внешние forensic datasets, включая датасет друзей.
-- Не выбирать threshold по leaderboard.
-- Не считать увеличение разрешения достаточным объяснением всего разрыва.
-- Не продолжать текущий рецепт ещё десятки эпох без изменения регуляризации:
-  train loss уже падает при почти остановившемся validation Dice.
-- Не использовать агрессивный cutout с неизменённой GT-маской: он создаёт
-  заведомо неверные pixel labels в закрытой области.
+- Не улучшать только FPR: его текущий вклад в отставание уже мал.
+- Не запускать два backbone, TTA или прямой ensemble — это нарушит FLOPs-бюджет.
+- Не использовать test для pseudo-labeling, self-training, calibration или
+  model selection.
+- Не добавлять внешние датасеты; допустимы только stage1 и `nanobanana`.
+- Не переносить полностью SARIF, autoregressive RITA или iterative DiffIML:
+  повторные/тяжёлые проходы несовместимы с ограничениями.
+- Не делать агрессивную морфологию главным направлением: она не восстановит
+  полностью пропущенные маленькие маски.
+- Не считать `src -> q100` полным устранением JPEG shortcut без абляции.
+- Не считать Lovász fine-tune лучшим до отдельной validation и hidden-проверки.
+- Не складывать ожидаемые приросты или архитектурные модули из этого документа:
+  каждый финальный кандидат измеряется целиком и отдельно.
+- Не сравнивать q98-train и native-train на разных validation pipelines.
 
-## 14. Источники
-
-Локальные материалы:
-
-- `/Users/chertan/Downloads/Combined.pdf`;
-- `/Users/chertan/Downloads/2607.29581v1.pdf`;
-- `/Users/chertan/Downloads/arXiv-2607.29581v1/main.tex`.
-
-Внешние первичные источники:
+## 15. Основные источники
 
 - [DINOv3 Beats Specialized Detectors: A Simple Foundation Model Baseline for Image Forensics](https://arxiv.org/abs/2604.16083)
-- [официальная реализация DINOv3-IML](https://github.com/Irennnne/DINOv3-IML)
+- [DiffusionPrint: Learning Generative Fingerprints for Diffusion-Based Inpainting Localization](https://arxiv.org/abs/2604.12443)
+- [M2SFormer: Multi-Spectral and Multi-Scale Transformer for Image Manipulation Localization](https://arxiv.org/abs/2506.20922)
+- [Mesorch: Mining Micro- and Macro-Semantic Inconsistencies for Image Manipulation Detection](https://ojs.aaai.org/index.php/AAAI/article/view/33198)
 - [Towards Modern Image Manipulation Localization: A Large-Scale Dataset and Novel Methods](https://openaccess.thecvf.com/content/CVPR2024/papers/Qu_Towards_Modern_Image_Manipulation_Localization_A_Large-Scale_Dataset_and_Novel_CVPR_2024_paper.pdf)
-- [MVSS-Net: Image Manipulation Detection by Multi-View Multi-Scale Supervision](https://openaccess.thecvf.com/content/ICCV2021/papers/Chen_Image_Manipulation_Detection_by_Multi-View_Multi-Scale_Supervision_ICCV_2021_paper.pdf)
-- [CAT-Net: Compression Artifact Tracing Network](https://openaccess.thecvf.com/content/WACV2021/html/Kwon_CAT-Net_Compression_Artifact_Tracing_Network_for_Detection_and_Localization_of_WACV_2021_paper.html)
-- [TruFor: Leveraging All-Round Clues for Trustworthy Image Forgery Detection and Localization](https://openaccess.thecvf.com/content/CVPR2023/html/Guillaro_TruFor_Leveraging_All-Round_Clues_for_Trustworthy_Image_Forgery_Detection_and_CVPR_2023_paper.html)
-- [DiffusionPrint: Learning Generative Fingerprints for Diffusion-Based Inpainting Localization](https://openaccess.thecvf.com/content/CVPR2026W/AIMS/html/Giakoumoglou_DiffusionPrint_Learning_Generative_Fingerprints_for_Diffusion-Based_Inpainting_Localization_CVPRW_2026_paper.html)
-- [Revisiting Image Manipulation Localization under Realistic Manipulation Scenarios](https://openaccess.thecvf.com/content/CVPR2026F/html/Zhu_Revisiting_Image_Manipulation_Localization_under_Realistic_Manipulation_Scenarios_CVPRF_2026_paper.html)
+- [IMDL-BenCo: A Comprehensive Benchmark and Codebase for Image Manipulation Detection & Localization](https://proceedings.neurips.cc/paper_files/paper/2024/hash/f280a398c243b5fdaa09f57ece880fc9-Abstract-Datasets_and_Benchmarks_Track.html)
 - [Model Soups: Averaging Weights of Multiple Fine-Tuned Models Improves Accuracy Without Increasing Inference Time](https://proceedings.mlr.press/v162/wortsman22a.html)
 
-## 15. Вычислительные ограничения
-
-Никакие большие вычисления и скачивания в рамках этого анализа не запускались.
-Перед полным overlap-аудитом, скачиванием новых pretrained weights или запуском
-серии экспериментов нужно отдельно выбрать площадку: локальный smoke,
-SLURM-кластер или Kaggle.
+Большие вычисления и скачивания для подготовки этого документа не запускались.

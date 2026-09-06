@@ -1,0 +1,45 @@
+# Credentials and local configuration
+.env
+.env.*
+!.env.example
+
+# Python caches and environments
+__pycache__/
+*.py[codz]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# Editors and OS files
+.idea/
+.vscode/
+.DS_Store
+
+# Datasets, run outputs, logs and submissions
+data/
+data_*/
+checkpoints/
+runtime/
+runs/
+logs/
+results/
+submissions/
+artifacts/
+
+# Model weights and large numeric artifacts: never commit these to this branch.
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.onnx
+*.npz
+*.npy
+
+# Generated archives
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+

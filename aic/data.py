@@ -1,0 +1,388 @@
+"""Датасет и аугментации для сегментации изменённых областей.
+
+Аугментации подобраны с оглядкой на природу задачи: признак подделки живёт как в
+семантике («объект выглядит дорисованным»), так и в мелких артефактах сжатия и
+ресемплинга. Поэтому геометрия применяется свободно, а всё, что стирает
+высокие частоты (блюр, шум, пересжатие), — умеренно и с невысокой вероятностью.
+
+Отдельно решается проблема шортката: 82% train-негативов имеют сторону ровно 640,
+а негативы из ``src/`` сохранены в quality=95 против quality=100 у остальных.
+Поэтому ``src``-негативы перекодируются в q100, а к обучающей выборке применяется
+случайное пересжатие — чтобы уровень компрессии перестал коррелировать с меткой.
+"""
+
+from __future__ import annotations
+
+import io
+import os
+from dataclasses import dataclass
+
+# Albumentations иначе делает сетевой version-check при каждом запуске и шумит
+# warning-ом в offline-окружении. На аугментации это не влияет.
+os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
+
+import albumentations as A
+import cv2
+import numpy as np
+import pandas as pd
+import torch
+import segmentation_models_pytorch as smp
+from PIL import Image
+from torch.utils.data import Dataset
+
+from .sources import DataSource
+
+
+def encoder_preprocessing(encoder: str) -> dict[str, object]:
+    """Вернуть preprocessing, с которым обучались конкретные pretrained weights."""
+    params = smp.encoders.get_preprocessing_params(encoder, pretrained="imagenet")
+    interpolation = cv2.INTER_LINEAR
+    if encoder.startswith("tu-"):
+        import timm
+
+        cfg = timm.get_pretrained_cfg(encoder.removeprefix("tu-"))
+        interpolation = (cv2.INTER_CUBIC if cfg.interpolation == "bicubic"
+                         else cv2.INTER_LINEAR)
+    return {
+        "mean": tuple(float(x) for x in params["mean"]),
+        "std": tuple(float(x) for x in params["std"]),
+        "interpolation": interpolation,
+    }
+
+
+def recompress(img: np.ndarray, quality: int) -> np.ndarray:
+    """Пересохранить массив как JPEG заданного качества и декодировать обратно."""
+    buf = io.BytesIO()
+    Image.fromarray(img).save(buf, "JPEG", quality=quality, subsampling=0)
+    return np.asarray(Image.open(io.BytesIO(buf.getvalue())).convert("RGB"))
+
+
+def build_train_augs(size: int, preset: str = "base", seed: int = 42) -> A.Compose:
+    """Аугментации обучения.
+
+    Пресеты нужны для A/B: лучший прогон переобучается (train loss падает, а
+    валидационный Dice стоит), и это единственный рычаг, бьющий именно в это.
+    Все варианты отличаются от ``base`` ровно одним аспектом, чтобы результат
+    можно было приписать конкретному изменению.
+    """
+    geometric = [
+        # Геометрия безопасна: признак подделки к ней инвариантен
+        A.HorizontalFlip(p=0.5),
+        A.VerticalFlip(p=0.15),
+        A.RandomRotate90(p=0.3),
+        A.Affine(
+            translate_percent=(-0.08, 0.08), scale=(0.8, 1.2), rotate=(-15, 15),
+            border_mode=cv2.BORDER_REFLECT_101, p=0.5,
+        ),
+    ]
+    photometric = [
+        A.RandomBrightnessContrast(0.2, 0.2, p=0.4),
+        A.HueSaturationValue(10, 15, 10, p=0.2),
+    ]
+    strong_frequency = [
+        A.ImageCompression(quality_range=(55, 100), p=0.5),
+        A.OneOf(
+            [
+                A.GaussianBlur(blur_limit=(3, 5)),
+                A.GaussNoise(std_range=(0.02, 0.1)),
+                A.Downscale(scale_range=(0.5, 0.9),
+                            interpolation_pair={"downscale": cv2.INTER_AREA,
+                                                "upscale": cv2.INTER_LINEAR}),
+            ],
+            p=0.3,
+        ),
+    ]
+    mild_frequency = [
+        A.ImageCompression(quality_range=(90, 100), p=0.25),
+        A.OneOf(
+            [
+                A.GaussianBlur(blur_limit=(3, 3)),
+                A.GaussNoise(std_range=(0.01, 0.035)),
+                A.Downscale(scale_range=(0.8, 0.95),
+                            interpolation_pair={"downscale": cv2.INTER_AREA,
+                                                "upscale": cv2.INTER_LINEAR}),
+            ],
+            p=0.10,
+        ),
+    ]
+
+    if preset == "base":
+        return A.Compose(geometric + photometric + strong_frequency, seed=seed)
+
+    if preset == "mild_freq":
+        return A.Compose(geometric + photometric + mild_frequency, seed=seed)
+
+    if preset == "no_freq":
+        return A.Compose(geometric + photometric, seed=seed)
+
+    if preset == "strong_freq":
+        # Бьём по компрессионному шорткату сильнее: шире диапазон качества
+        # и чаще срабатывание. Риск — стереть сам форензический сигнал.
+        return A.Compose(geometric + photometric + [
+            A.ImageCompression(quality_range=(35, 100), p=0.8),
+            A.OneOf(
+                [
+                    A.GaussianBlur(blur_limit=(3, 7)),
+                    A.GaussNoise(std_range=(0.02, 0.15)),
+                    A.Downscale(scale_range=(0.4, 0.9),
+                                interpolation_pair={"downscale": cv2.INTER_AREA,
+                                                    "upscale": cv2.INTER_LINEAR}),
+                ],
+                p=0.5,
+            ),
+        ], seed=seed)
+
+    if preset == "cutout":
+        # Классическая мера против переобучения: часть кадра закрывается, и
+        # модель не может опереться на один участок. Маска не трогается —
+        # закрытая область остаётся размеченной как есть.
+        return A.Compose(geometric + photometric + strong_frequency + [
+            A.CoarseDropout(
+                num_holes_range=(1, 6),
+                hole_height_range=(0.05, 0.15),
+                hole_width_range=(0.05, 0.15),
+                fill=0, fill_mask=0, p=0.4,
+            ),
+        ], seed=seed)
+
+    if preset == "strong_geom":
+        # Более широкая геометрия: масштаб и поворот сильнее, добавлено
+        # упругое искажение сетки. Границы правок становятся разнообразнее.
+        return A.Compose([
+            A.HorizontalFlip(p=0.5),
+            A.VerticalFlip(p=0.25),
+            A.RandomRotate90(p=0.5),
+            A.Affine(
+                translate_percent=(-0.12, 0.12), scale=(0.7, 1.4), rotate=(-30, 30),
+                border_mode=cv2.BORDER_REFLECT_101, p=0.7,
+            ),
+            A.GridDistortion(num_steps=5, distort_limit=0.2,
+                             border_mode=cv2.BORDER_REFLECT_101, p=0.2),
+        ] + photometric + strong_frequency, seed=seed)
+
+    raise ValueError(f"неизвестный пресет аугментаций: {preset}")
+
+
+def build_val_augs(size: int, seed: int = 42) -> A.Compose:
+    """На валидации — только приведение к рабочему разрешению (делается отдельно)."""
+    return A.Compose([], seed=seed)
+
+
+@dataclass
+class DatasetConfig:
+    size: int = 512
+    train: bool = True
+    # Пресет аугментаций; влияет только на обучение, валидация не меняется
+    aug_preset: str = "base"
+    seed: int = 42
+    interpolation: int = cv2.INTER_LINEAR
+    soft_mask: bool = False
+    augmentation_size: int | None = None
+    forensic_size: int | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("size", "augmentation_size", "forensic_size"):
+            value = getattr(self, name)
+            if value is not None and (not isinstance(value, int) or value <= 0):
+                raise ValueError(f"{name} must be a positive integer")
+        if self.augmentation_size is not None and self.augmentation_size < max(
+                self.size, self.forensic_size or self.size):
+            raise ValueError("augmentation_size cannot be smaller than either input view")
+
+    @property
+    def canvas_size(self) -> int:
+        return self.augmentation_size or max(self.size, self.forensic_size or self.size)
+
+
+def rgb_views(image: np.ndarray, size: int, forensic_size: int | None,
+              interpolation: int) -> dict[str, torch.Tensor]:
+    """Derive each input directly from one aligned source, never by upsampling RGB."""
+    def tensor_at(target: int) -> torch.Tensor:
+        resized = cv2.resize(image, (target, target), interpolation=interpolation)
+        value = resized.astype(np.float32) / 255.0
+        return torch.from_numpy(value.transpose(2, 0, 1).copy())
+
+    result = {"image": tensor_at(size)}
+    if forensic_size is not None:
+        result["forensic_image"] = (result["image"] if forensic_size == size
+                                     else tensor_at(forensic_size))
+    return result
+
+
+class ManipulationDataset(Dataset):
+    """Пары «изображение — маска изменённой области».
+
+    Negative-примеры не имеют файла маски: для них возвращается нулевая маска,
+    а метка уровня изображения равна 0.
+    """
+
+    def __init__(
+        self,
+        index,
+        img_source: DataSource,
+        mask_source: DataSource | None = None,
+        config: DatasetConfig | None = None,
+    ):
+        # Держим обычные списки и массивы, а не DataFrame: загрузчик форкает
+        # процессы-воркеры, и pandas-объект копируется в каждый из них целиком.
+        # Заодно уходит построение Series на каждый вызов __getitem__.
+        self.img_paths: list[str] = index["img_path"].tolist()
+        self.mask_paths: list[str | None] = [
+            m if isinstance(m, str) else None for m in index["mask_path"]
+        ]
+        self.labels = index["label"].to_numpy(dtype=np.float32)
+        self.recompress = index["recompress"].to_numpy(dtype=np.int16)
+
+        self.img_source = img_source
+        self.mask_source = mask_source or img_source
+        self.cfg = config or DatasetConfig()
+        self.augs = (build_train_augs(self.cfg.canvas_size, self.cfg.aug_preset, self.cfg.seed)
+                     if self.cfg.train else build_val_augs(self.cfg.size, self.cfg.seed))
+        self._n_failed = 0
+
+    def __len__(self) -> int:
+        return len(self.img_paths)
+
+    def _load_image(self, idx: int) -> np.ndarray:
+        raw = self.img_source.read(self.img_paths[idx])
+        img = np.asarray(Image.open(io.BytesIO(raw)).convert("RGB"))
+        quality = int(self.recompress[idx])
+        if quality:
+            # Выравнивание профиля сжатия; иначе quality станет признаком метки
+            img = recompress(img, quality)
+        return img
+
+    def _load_mask(self, idx: int, shape: tuple[int, int]) -> np.ndarray:
+        soft = self.cfg.train and self.cfg.soft_mask
+        path = self.mask_paths[idx]
+        if path is None:
+            return np.zeros(shape, dtype=(np.float32 if soft else np.uint8))
+        raw = self.mask_source.read(path)
+        m = np.asarray(Image.open(io.BytesIO(raw)))
+        if m.ndim == 3:
+            m = m[..., 0]
+        return m.astype(np.float32) / 255.0 if soft else (m > 128).astype(np.uint8)
+
+    def __getitem__(self, idx: int) -> dict:
+        try:
+            img = self._load_image(idx)
+            mask = self._load_mask(idx, img.shape[:2])
+        except Exception as exc:  # noqa: BLE001
+            # Одиночные битые или недостающие файлы не должны ронять многочасовой
+            # прогон: подставляем другой пример той же метки и сообщаем об этом.
+            # Полное падение оправдано только если испорчены не единицы файлов.
+            self._n_failed += 1
+            if self._n_failed <= 10:
+                print(f"пропуск {self.img_paths[idx]}: {type(exc).__name__}: {exc}",
+                      flush=True)
+            if self._n_failed > max(100, len(self) // 100):
+                raise RuntimeError(
+                    f"слишком много нечитаемых файлов ({self._n_failed}), "
+                    f"данные повреждены"
+                ) from exc
+            same_label = np.flatnonzero(self.labels == self.labels[idx])
+            fallback = int(np.random.choice(same_label))
+            return self[fallback] if fallback != idx else self[(idx + 1) % len(self)]
+
+        mask_interpolation = (cv2.INTER_AREA if self.cfg.train and self.cfg.soft_mask
+                              else cv2.INTER_NEAREST)
+        if mask.shape != img.shape[:2]:
+            mask = cv2.resize(mask, (img.shape[1], img.shape[0]),
+                              interpolation=mask_interpolation)
+
+        orig_h, orig_w = img.shape[:2]
+        size = self.cfg.size
+        if self.cfg.train:
+            canvas = self.cfg.canvas_size
+            img = cv2.resize(img, (canvas, canvas), interpolation=self.cfg.interpolation)
+            mask = cv2.resize(mask, (canvas, canvas), interpolation=mask_interpolation)
+            out = self.augs(image=img, mask=mask)
+            img, mask = out["image"], out["mask"]
+        mask = cv2.resize(mask, (size, size), interpolation=mask_interpolation)
+
+        # Нормализация выполняется внутри модели. Так forensic-ветка видит
+        # настоящий RGB [0, 1], а encoder — свою model-specific нормализацию.
+        return {
+            **rgb_views(img, size, self.cfg.forensic_size, self.cfg.interpolation),
+            "mask": torch.from_numpy(mask.astype(np.float32)).unsqueeze(0),
+            "label": torch.tensor(float(self.labels[idx])),
+            "index": idx,
+            "orig_h": orig_h,
+            "orig_w": orig_w,
+        }
+
+    def load_native_mask(self, idx: int, shape: tuple[int, int]) -> np.ndarray:
+        """GT в исходном размере для validation, идентичного test postprocessing."""
+        mask = self._load_mask(idx, shape)
+        # В исходном stage1 встречаются пары, где размеры файла GT и изображения
+        # различаются. В __getitem__ такие маски уже приводятся к размеру кадра,
+        # а нативный validation-путь раньше пропускал это выравнивание и падал
+        # при boolean indexing. Повторяем здесь ту же nearest-интерполяцию.
+        if mask.shape != shape:
+            h, w = shape
+            mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST)
+        return mask.astype(bool)
+
+
+class TestDataset(Dataset):
+    """Тестовые изображения: отдаём вместе с исходным размером для обратного ресайза."""
+
+    def __init__(self, paths: list[str], source: DataSource, size: int = 512,
+                 interpolation: int = cv2.INTER_LINEAR, forensic_size: int | None = None):
+        DatasetConfig(size=size, forensic_size=forensic_size, train=False)
+        self.paths = paths
+        self.source = source
+        self.size = size
+        self.interpolation = interpolation
+        self.forensic_size = forensic_size
+
+    def __len__(self) -> int:
+        return len(self.paths)
+
+    def __getitem__(self, idx: int) -> dict:
+        path = self.paths[idx]
+        img = np.asarray(Image.open(io.BytesIO(self.source.read(path))).convert("RGB"))
+        h, w = img.shape[:2]
+        return {
+            **rgb_views(img, self.size, self.forensic_size, self.interpolation),
+            "path": path,
+            "orig_h": h,
+            "orig_w": w,
+        }
+
+
+def make_balanced_sampler(index, neg_fraction: float = 0.3, seed: int = 42,
+                          num_samples: int | None = None,
+                          small_boost: float = 0.0):
+    """Сэмплер, выводящий долю негативов в батче на заданный уровень.
+
+    В stage1 негативов всего 3%, а метрика штрафует ложные срабатывания наравне
+    с качеством сегментации, поэтому обучать на исходном балансе невыгодно.
+    """
+    labels = index["label"].values
+    n_pos = int((labels == 1).sum())
+    n_neg = int((labels == 0).sum())
+    if n_neg == 0 or n_pos == 0:
+        return None
+
+    # Веса подобраны так, чтобы ожидаемая доля негативов равнялась neg_fraction
+    w_pos = (1.0 - neg_fraction) / n_pos
+    w_neg = neg_fraction / n_neg
+    weights = np.where(labels == 1, w_pos, w_neg)
+    if small_boost > 0 and "area_frac" in index:
+        area = pd.to_numeric(index["area_frac"], errors="coerce").to_numpy(np.float64)
+        area = np.where(np.isfinite(area) & (area > 0), area, 0.1)
+        multiplier = np.clip((0.1 / area) ** small_boost, 1.0, 8.0)
+        positive = labels == 1
+        weights = weights.astype(np.float64)
+        weights[positive] *= multiplier[positive]
+        weights[positive] *= (1.0 - neg_fraction) / weights[positive].sum()
+    generator = torch.Generator().manual_seed(seed)
+    return torch.utils.data.WeightedRandomSampler(
+        torch.as_tensor(weights, dtype=torch.double),
+        # Размер эпохи можно сократить, чтобы чаще получать валидацию и
+        # чекпоинты при ограниченном времени счёта
+        num_samples=num_samples or len(index),
+        replacement=True,
+        generator=generator,
+    )

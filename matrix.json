@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "donor_path": "/scratch/ws/aaturevich-aic/runs/v5_wavelet_full_native_p1/best.pth",
+  "donor_sha256": "a64f0e6a42aaa3ab84ea1908071871f1ff605141183ea95811d2b8bbd8fab1d2",
+  "donor_initial_aic": 0.9399509933192302,
+  "donor_epoch": 1,
+  "donor_job_id": "4304426",
+  "selected_after_job_completed": true,
+  "donor_native_dice": 0.8937450973191957,
+  "donor_native_fpr_official": 0.00880503144654088,
+  "donor_native_fpr_source": 0.01921537229783827,
+  "donor_native_mask_threshold": 0.53,
+  "donor_native_cls_threshold": 0.74,
+  "baseline_scope": "same native full validation, 6953 official plus 2498 source-negative diagnostics",
+  "plan": "docs/plans/2026-09-05-native-night.md"
+}

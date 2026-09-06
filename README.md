@@ -4,6 +4,19 @@
 `v5_combined_ep12_native_4x50k` на HSE cHARISMa. Ветка намеренно не наследует
 `slava-fix1`: её история начинается с этого experiment bundle.
 
+## Документация
+
+- [`STATEMENT.md`](STATEMENT.md) — условие задачи, метрика и ограничения;
+- [`SOLUTION.md`](SOLUTION.md) — устройство именно этого v5-решения;
+- [`EDA_FINDINGS.md`](EDA_FINDINGS.md) — состав валидации и разрезы качества;
+- [`FINDINGS.md`](FINDINGS.md) — подтверждённые выводы по run;
+- [`FIXES.md`](FIXES.md) — изменения, сделанные в v5 pipeline;
+- [`IMPROVEMENT_RECOMMENDATIONS.md`](IMPROVEMENT_RECOMMENDATIONS.md) — следующие
+  эксперименты без подмены текущего результата;
+- [`REVIEW_PACKAGE.md`](REVIEW_PACKAGE.md) — аудит состава immutable bundle.
+
+`AGENTS.md` содержит рабочие правила репозитория и не является описанием модели.
+
 ## Результат
 
 - validation AIC: `0.9521260799322314`;
@@ -91,4 +104,3 @@ python -m aic.predict \
 Ветка не содержит checkpoint, validation arrays, датасеты, логи или submission
 archives. `.gitignore` запрещает `*.pth`, `*.pt`, `*.ckpt`, `*.safetensors`,
 `*.onnx`, `*.npz`, `*.npy` и каталоги с runtime-артефактами.
-

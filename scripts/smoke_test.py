@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,7 +15,9 @@ sys.path.insert(0, str(ROOT))
 import numpy as np
 import torch
 import yaml
+from requests.exceptions import ChunkedEncodingError
 
+from aic import bootstrap
 from aic.launch import commands
 from aic.calibrate_moe import parse_args as parse_calibration_args
 from aic.eval_moe import parse_args as parse_holdout_args
@@ -49,6 +52,50 @@ class CountingExpert(torch.nn.Module):
         if self.training:
             return mask, cls, [mask * 0.5], mask * 0.25
         return mask, cls
+
+
+class FakeProgress:
+    def __init__(self):
+        self.total = 0
+
+    def update(self, value):
+        self.total += value
+
+
+class FakeResponse:
+    status_code = 206
+
+    def __init__(self, chunks, error=None):
+        self.chunks = chunks
+        self.error = error
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def iter_content(self, chunk_size):
+        del chunk_size
+        yield from self.chunks
+        if self.error is not None:
+            raise self.error
+
+
+class FakeSession:
+    def __init__(self, responses, requested_ranges):
+        self.responses = responses
+        self.requested_ranges = requested_ranges
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def get(self, _, *, headers, **__):
+        self.requested_ranges.append(headers["Range"])
+        return self.responses.pop(0)
 
 
 def main() -> None:
@@ -102,6 +149,28 @@ def main() -> None:
             pass
         else:
             raise AssertionError("no-auto-data accepted absent explicit paths")
+
+        part = root / "part-00000"
+        requested_ranges = []
+        responses = [
+            FakeResponse([b"abc"], ChunkedEncodingError("broken stream")),
+            FakeResponse([b"defghij"]),
+        ]
+        progress = FakeProgress()
+        with (
+            patch.object(
+                bootstrap, "_session",
+                side_effect=lambda: FakeSession(responses, requested_ranges),
+            ),
+            patch.object(bootstrap.time, "sleep"),
+        ):
+            bootstrap._download_range(
+                "https://example.invalid/data", part, 0, 9,
+                progress, threading.Lock(), max_attempts=2,
+            )
+        assert part.read_bytes() == b"abcdefghij"
+        assert requested_ranges == ["bytes=0-9", "bytes=3-9"]
+        assert progress.total == 10
 
     image = torch.rand(2, 3, 8, 8)
     experts = [CountingExpert(1.0), CountingExpert(2.0), CountingExpert(3.0)]

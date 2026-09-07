@@ -22,9 +22,7 @@ export NO_ALBUMENTATIONS_UPDATE=1
 
 cd "$code"
 ulimit -n 65536 2>/dev/null || true
-for checkpoint in router subtle obvious; do
-  test -f "$workspace/runs/slava-moe-v6/$checkpoint/best.pth"
-done
+test -f "$workspace/runs/slava-moe-v6/best.pth"
 
 srun --ntasks=1 --cpus-per-task="${SLURM_CPUS_PER_TASK:-8}" \
   "$python_bin" -m aic.launch --config configs/moe_v6.yaml --stage calibrate

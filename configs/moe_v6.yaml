@@ -5,7 +5,6 @@ paths:
   calibration_out: /scratch/ws/aaturevich-aic/runs/slava-moe-v6/calibration
   holdout_out: /scratch/ws/aaturevich-aic/runs/slava-moe-v6/holdout
 
-# Native files and augmentations stay at 1024, matching the best v5 protocol.
 data:
   image_root: /scratch/ws/aaturevich-aic/data_native
   mask_root: /scratch/ws/aaturevich-aic/data
@@ -16,64 +15,65 @@ data:
   stage1_neg_val_ratio: 0.20
   stage1_neg_holdout_ratio: 0.20
 
-router:
-  image_size: 576
+model:
+  num_experts: 3
+  size: 576
+  forensic_size: 576
   router_size: 352
-  subtle_threshold: 0.08
-  expert_weight: 1.0
-  clean_sample_fraction: 0.50
-  threshold_grid_min: 0.05
-  threshold_grid_max: 0.95
-  threshold_grid_step: 0.025
-  epochs: 12
-  batch_size: 64
-  epoch_samples: 60000
-  lr: 0.0003
-  weight_decay: 0.01
-  aug_preset: mild_freq
-  channels_last: true
+  encoder_weights: imagenet
 
-experts:
-  common:
-    encoder: tu-maxvit_tiny_tf_512.in1k
-    encoder_weights: imagenet
-    decoder: unet
-    decoder_channels: [64, 32, 16, 8, 8]
-    size: 576
-    forensic_size: 576
-    augmentation_size: 1024
-    no_decoder_attention: true
-    no_image_classifier: true
-    cls_weight: 0.0
-    expert_route_area: 0.08
-    val_route_manifest: /scratch/ws/aaturevich-aic/runs/slava-moe-v6/router/calibration_routes.csv
-    epochs: 12
-    batch_size: 12
-    epoch_samples: 50000
-    lr: 0.0002
-    encoder_lr_scale: 0.2
-    weight_decay: 0.01
-    warmup_ratio: 0.05
-    lr_schedule: cosine
-    neg_fraction: 0.10
-    soft_mask: true
-    lovasz_weight: 0.5
-    aux_weight: 0.25
-    edge_weight: 0.2
-    aug_preset: mild_freq
-    channels_last: true
-    no_auto_data: true
-    no_comet: true
-  subtle:
-    expert_role: subtle
-    subtle_max_area: 0.12
-    obvious_min_area: 0.04
-    sampler_seed: 42
-  obvious:
-    expert_role: obvious
-    subtle_max_area: 0.12
-    obvious_min_area: 0.04
-    sampler_seed: 43
+training:
+  epochs: 16
+  batch_size: 1
+  grad_accumulation: 4
+  epoch_samples: 30000
+  expert_lr: 0.0002
+  encoder_lr_scale: 0.20
+  router_lr: 0.0003
+  weight_decay: 0.01
+  warmup_ratio: 0.05
+  lr_schedule: cosine
+  grad_clip: 1.0
+  num_workers: 8
+  seed: 42
+  neg_fraction: 0.10
+  small_boost: 0.0
+  aug_preset: mild_freq
+  soft_mask: true
+  channels_last: true
+  ema_decay: 0.0
+  log_every: 20
+
+loss:
+  cls_weight: 0.5
+  dice_weight: 1.0
+  bce_weight: 1.0
+  lovasz_weight: 0.5
+  aux_weight: 0.25
+  edge_weight: 0.2
+  positive_only_mask_loss: true
+  negative_area_weight: 0.1
+  negative_area_target: 0.005
+  boundary_radius: 2
+
+# Phase 1 starts as the unchanged v5 objective on the soft mixture.  The
+# anti-death term starts first, then uncertainty is penalized, temperature is
+# annealed, and finally the forward mixture becomes straight-through top-1.
+routing:
+  temperature_start: 2.0
+  temperature_end: 0.25
+  temperature_start_fraction: 0.30
+  temperature_end_fraction: 0.95
+  balance_weight: 0.05
+  balance_start_fraction: 0.10
+  balance_end_fraction: 0.40
+  balance_ema_decay: 0.98
+  balance_current_weight: 0.50
+  sharpness_weight: 0.03
+  sharpness_start_fraction: 0.35
+  sharpness_end_fraction: 0.85
+  hard_start_fraction: 0.70
+  hard_end_fraction: 0.95
 
 deployment:
   strict_ceiling_gflops: 98.0
@@ -81,4 +81,4 @@ deployment:
   batch_size: 1
   num_workers: 8
   channels_last: true
-  use_ema: true
+  use_ema: false

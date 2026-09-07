@@ -1,120 +1,102 @@
 from __future__ import annotations
 
-import pandas as pd
 import torch
 
-from aic.index import filter_expert_training
-from aic.moe import (
-    ROUTE_CLEAN,
-    ROUTE_OBVIOUS,
-    ROUTE_SUBTLE,
-    HardRoutedMoE,
-    routing_targets,
-)
-from aic.train_router import _loss, _routing_metrics, _sampler
+from aic.moe import ImageRouter, SoftToHardMoE
+from aic.moe_training import (RoutingScheduleConfig, routing_regularizers,
+                              schedule_at)
 
 
 class FixedRouter(torch.nn.Module):
-    def __init__(self, route: int):
+    num_experts = 3
+
+    def __init__(self, logits=(0.0, 0.0, 0.0)):
         super().__init__()
-        self.route = route
+        self.logits = torch.nn.Parameter(torch.tensor(logits, dtype=torch.float32))
 
     def forward(self, image):
-        logits = image.new_full((image.shape[0], 3), -10.0)
-        logits[:, self.route] = 10.0
-        return logits
+        return self.logits.unsqueeze(0).expand(image.shape[0], -1)
 
 
 class CountingExpert(torch.nn.Module):
     def __init__(self, value: float):
         super().__init__()
-        self.value = value
+        self.value = torch.nn.Parameter(torch.tensor(value))
         self.calls = 0
 
     def forward(self, image, forensic_image=None):
         assert forensic_image is not None
         self.calls += 1
-        return image.new_full((image.shape[0], 1, *image.shape[-2:]), self.value), None
+        mask = self.value * torch.ones(
+            image.shape[0], 1, *image.shape[-2:], device=image.device
+        )
+        cls = self.value.expand(image.shape[0], 1)
+        return mask, cls
 
 
-def test_routing_targets_have_clean_subtle_and_obvious_classes():
-    labels = torch.tensor([0.0, 1.0, 1.0])
-    areas = torch.tensor([0.0, 0.079, 0.08])
-    assert routing_targets(labels, areas).tolist() == [
-        ROUTE_CLEAN, ROUTE_SUBTLE, ROUTE_OBVIOUS,
-    ]
-
-
-def test_clean_route_is_a_real_early_exit():
-    subtle, obvious = CountingExpert(1.0), CountingExpert(2.0)
-    model = HardRoutedMoE(FixedRouter(ROUTE_CLEAN), subtle, obvious)
+def test_dense_training_is_probability_weighted():
+    experts = [CountingExpert(1.0), CountingExpert(2.0), CountingExpert(4.0)]
+    model = SoftToHardMoE(FixedRouter(), experts)
     image = torch.rand(2, 3, 8, 8)
-    masks, _, routes = model(image, forensic_image=image, return_route=True)
-    assert routes.tolist() == [ROUTE_CLEAN, ROUTE_CLEAN]
-    assert subtle.calls == obvious.calls == 0
-    assert torch.all(masks == model.clean_logit)
+    output = model.forward_dense(image, forensic_image=image)
+    assert all(expert.calls == 1 for expert in experts)
+    assert torch.allclose(output.probabilities, torch.full((2, 3), 1 / 3))
+    assert torch.allclose(output.mask_logits, torch.full((2, 1, 8, 8), 7 / 3))
+    output.mask_logits.mean().backward()
+    assert all(expert.value.grad is not None for expert in experts)
+    assert model.router.logits.grad is not None
 
 
-def test_only_selected_expert_runs():
-    subtle, obvious = CountingExpert(1.0), CountingExpert(2.0)
-    image = torch.rand(1, 3, 8, 8)
-    model = HardRoutedMoE(FixedRouter(ROUTE_SUBTLE), subtle, obvious)
-    masks, _ = model(image, forensic_image=image)
-    assert subtle.calls == 1 and obvious.calls == 0
-    assert torch.all(masks == 1.0)
-
-
-def test_expert_training_sets_overlap_around_route_boundary():
-    index = pd.DataFrame({
-        "label": [0, 1, 1, 1, 1],
-        "area_frac": [0.0, 0.02, 0.06, 0.10, 0.20],
-        "name": ["negative", "tiny", "overlap-low", "overlap-high", "large"],
-    })
-    subtle = filter_expert_training(index, "subtle")
-    obvious = filter_expert_training(index, "obvious")
-    assert subtle["name"].tolist() == ["negative", "tiny", "overlap-low", "overlap-high"]
-    assert obvious["name"].tolist() == ["negative", "overlap-low", "overlap-high", "large"]
-
-
-def test_router_sampler_balances_clean_against_both_fake_routes():
-    targets = torch.tensor([0] * 100 + [1] * 20 + [2] * 5)
-    sampled = list(_sampler(targets, 40_000, seed=42, clean_fraction=0.5))
-    classes = targets[sampled]
-    fractions = torch.bincount(classes, minlength=3).float() / len(classes)
-    assert torch.allclose(fractions, torch.tensor([0.5, 0.25, 0.25]), atol=0.015)
-
-
-def test_router_loss_separates_fake_detection_from_expert_choice():
-    targets = torch.tensor([0, 1, 2])
-    labels = torch.tensor([0.0, 1.0, 1.0])
-    logits = torch.tensor([
-        [3.0, -1.0, -1.0],
-        [-1.0, 3.0, -1.0],
-        [-1.0, -1.0, 3.0],
-    ], requires_grad=True)
-
-    loss, parts = _loss(logits, targets, labels, expert_weight=1.0)
-    loss.backward()
-
-    assert parts["fake_loss"] < 0.1
-    assert parts["expert_loss"] < 0.1
-    assert logits.grad is not None
-
-
-def test_router_threshold_scoring_executes_both_expert_routes():
-    probability = torch.tensor([
-        [0.90, 0.05, 0.05],
-        [0.10, 0.80, 0.10],
-        [0.10, 0.10, 0.80],
-    ])
-    truth = torch.tensor([ROUTE_CLEAN, ROUTE_SUBTLE, ROUTE_OBVIOUS])
-    official_negative = torch.tensor([True, False, False])
-
-    metrics, prediction = _routing_metrics(
-        probability, truth, official_negative,
-        fake_threshold=0.5, obvious_threshold=0.5,
+def test_deployment_runs_only_top1_expert():
+    experts = [CountingExpert(1.0), CountingExpert(2.0), CountingExpert(4.0)]
+    model = SoftToHardMoE(FixedRouter((0.0, 3.0, 1.0)), experts)
+    image = torch.rand(2, 3, 8, 8)
+    masks, classes, routes = model(
+        image, forensic_image=image, return_route=True
     )
+    assert routes.tolist() == [1, 1]
+    assert [expert.calls for expert in experts] == [0, 1, 0]
+    assert torch.all(masks == 2.0)
+    assert torch.all(classes == 2.0)
 
-    assert prediction.tolist() == truth.tolist()
-    assert metrics["router_score"] == 1.0
-    assert metrics["confusion"] == [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+
+def test_straight_through_final_mix_is_one_hot_but_router_has_gradient():
+    router = FixedRouter((0.0, 2.0, 1.0))
+    experts = [CountingExpert(1.0), CountingExpert(2.0), CountingExpert(4.0)]
+    output = SoftToHardMoE(router, experts).forward_dense(
+        torch.rand(1, 3, 4, 4), forensic_image=torch.rand(1, 3, 4, 4),
+        hard_mix=1.0,
+    )
+    assert output.mixture_weights.detach().tolist() == [[0.0, 1.0, 0.0]]
+    output.mask_logits.mean().backward()
+    assert router.logits.grad is not None and router.logits.grad.abs().sum() > 0
+
+
+def test_regularizers_have_opposite_correct_extrema():
+    uniform = torch.full((12, 3), 1 / 3)
+    diverse_hard = torch.eye(3).repeat(4, 1)
+    collapsed = torch.tensor([[1.0, 0.0, 0.0]]).repeat(12, 1)
+    uniform_uncertainty, uniform_death = routing_regularizers(uniform)
+    hard_uncertainty, diverse_death = routing_regularizers(diverse_hard)
+    _, collapsed_death = routing_regularizers(collapsed)
+    assert torch.isclose(uniform_uncertainty, torch.tensor(1.0), atol=1e-6)
+    assert torch.isclose(uniform_death, torch.tensor(0.0), atol=1e-6)
+    assert torch.isclose(hard_uncertainty, torch.tensor(0.0), atol=1e-6)
+    assert torch.isclose(diverse_death, torch.tensor(0.0), atol=1e-6)
+    assert torch.isclose(collapsed_death, torch.tensor(1.0), atol=1e-6)
+
+
+def test_schedule_starts_soft_and_finishes_hard():
+    config = RoutingScheduleConfig()
+    start, finish = schedule_at(0.0, config), schedule_at(1.0, config)
+    assert start.temperature == config.temperature_start
+    assert start.balance_weight == start.sharpness_weight == start.hard_mix == 0.0
+    assert finish.temperature == config.temperature_end
+    assert finish.balance_weight == config.balance_weight
+    assert finish.sharpness_weight == config.sharpness_weight
+    assert finish.hard_mix == 1.0
+
+
+def test_router_keeps_three_latent_classes():
+    router = ImageRouter(input_size=32, widths=(8, 16), depths=(1, 1))
+    assert router(torch.rand(2, 3, 32, 32)).shape == (2, 3)

@@ -93,6 +93,9 @@ def commands(config: dict) -> dict[str, list[str]]:
         "stage1_neg_val_ratio": data["stage1_neg_val_ratio"],
         "stage1_neg_holdout_ratio": data["stage1_neg_holdout_ratio"],
         "batch_size": config["deployment"]["batch_size"],
+        "num_workers": config["deployment"]["num_workers"],
+        "channels_last": config["deployment"]["channels_last"],
+        "use_ema": config["deployment"]["use_ema"],
     }
     calibration_out = Path(paths["calibration_out"])
     result["calibrate"] = [

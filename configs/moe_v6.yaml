@@ -30,6 +30,7 @@ router:
   lr: 0.0003
   weight_decay: 0.01
   aug_preset: mild_freq
+  channels_last: true
 
 experts:
   common:
@@ -60,16 +61,23 @@ experts:
     edge_weight: 0.2
     aug_preset: mild_freq
     channels_last: true
+    no_auto_data: true
+    no_comet: true
   subtle:
     expert_role: subtle
     subtle_max_area: 0.12
     obvious_min_area: 0.04
+    sampler_seed: 42
   obvious:
     expert_role: obvious
     subtle_max_area: 0.12
     obvious_min_area: 0.04
+    sampler_seed: 43
 
 deployment:
   strict_ceiling_gflops: 98.0
   competition_limit_gflops: 100.0
   batch_size: 1
+  num_workers: 8
+  channels_last: true
+  use_ema: true

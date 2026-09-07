@@ -1,0 +1,306 @@
+"""Train the standalone clean/subtle/obvious router for MoE v6."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, WeightedRandomSampler
+
+from .data import RouterDataset
+from .engine import cosine_scheduler_with_warmup, seed_worker, set_seed
+from .index import build_index, describe_split, split_by_generator, split_index
+from .model import ModelEma
+from .moe import (
+    EXPERT_SIZE,
+    ROUTER_SIZE,
+    ImageRouter,
+    decide_routes,
+    routing_targets,
+)
+from .sources import make_source
+
+ROUTER_ARCHITECTURE_VERSION = 6
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data", required=True)
+    parser.add_argument("--mask-data", required=True)
+    parser.add_argument("--index", required=True)
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--router-size", type=int, default=ROUTER_SIZE)
+    parser.add_argument("--image-size", type=int, default=EXPERT_SIZE,
+                        help="shared RGB view before the router's internal downsample")
+    parser.add_argument("--augmentation-size", type=int, default=1024)
+    parser.add_argument("--subtle-threshold", type=float, default=0.08)
+    parser.add_argument("--fake-threshold", type=float, default=0.5)
+    parser.add_argument("--obvious-threshold", type=float, default=0.5)
+    parser.add_argument("--positive-weight", type=float, default=1.5)
+    parser.add_argument("--hierarchical-weight", type=float, default=0.5)
+    parser.add_argument("--epochs", type=int, default=12)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--weight-decay", type=float, default=1e-2)
+    parser.add_argument("--warmup-ratio", type=float, default=0.05)
+    parser.add_argument("--num-workers", type=int, default=8)
+    parser.add_argument("--epoch-samples", type=int, default=60_000)
+    parser.add_argument("--val-ratio", type=float, default=0.06)
+    parser.add_argument("--holdout-generators", default=None)
+    parser.add_argument("--aug-preset", default="mild_freq")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--ema-decay", type=float, default=0.999)
+    parser.add_argument("--channels-last", action=argparse.BooleanOptionalAction,
+                        default=True)
+    parser.add_argument("--resume", default=None)
+    args = parser.parse_args()
+    if not 0 < args.subtle_threshold < 1:
+        parser.error("--subtle-threshold must be in (0, 1)")
+    if args.positive_weight < 1:
+        parser.error("--positive-weight must be at least one")
+    return args
+
+
+def _targets(index, subtle_threshold: float) -> torch.Tensor:
+    labels = torch.as_tensor(index["label"].to_numpy(np.float32))
+    areas = torch.as_tensor(pd.to_numeric(
+        index["area_frac"], errors="coerce"
+    ).fillna(0).to_numpy(np.float32))
+    return routing_targets(labels, areas, subtle_threshold)
+
+
+def _sampler(targets: torch.Tensor, samples: int, seed: int) -> WeightedRandomSampler:
+    counts = torch.bincount(targets, minlength=3).clamp_min(1).float()
+    weights = (1.0 / counts)[targets]
+    generator = torch.Generator().manual_seed(seed)
+    return WeightedRandomSampler(weights.double(), samples, replacement=True,
+                                 generator=generator)
+
+
+def _optimizer(model: torch.nn.Module, args: argparse.Namespace, device: str):
+    kwargs = dict(lr=args.lr, weight_decay=args.weight_decay)
+    if device == "cuda":
+        kwargs["fused"] = True
+    try:
+        return torch.optim.AdamW(model.parameters(), **kwargs)
+    except (TypeError, RuntimeError):
+        kwargs.pop("fused", None)
+        return torch.optim.AdamW(model.parameters(), **kwargs)
+
+
+def _loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    labels: torch.Tensor,
+    positive_weight: float,
+    hierarchical_weight: float,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    per_item = F.cross_entropy(logits, targets, reduction="none")
+    item_weight = torch.where(labels >= 0.5, positive_weight, 1.0)
+    route_loss = (per_item * item_weight).mean()
+    fake_logit = torch.logsumexp(logits[:, 1:], dim=1) - logits[:, 0]
+    fake_loss = F.binary_cross_entropy_with_logits(fake_logit, labels)
+    total = route_loss + hierarchical_weight * fake_loss
+    return total, {
+        "loss": float(total.detach()),
+        "route_loss": float(route_loss.detach()),
+        "fake_loss": float(fake_loss.detach()),
+    }
+
+
+@torch.no_grad()
+def _validate(model, loader, targets: torch.Tensor, kinds: np.ndarray,
+              args: argparse.Namespace, device: str, amp_dtype) -> dict[str, object]:
+    model.eval()
+    predictions = []
+    probabilities = []
+    for batch in loader:
+        image = batch["image"].to(device, non_blocking=True)
+        if args.channels_last:
+            image = image.to(memory_format=torch.channels_last)
+        with torch.autocast(device_type=device, dtype=amp_dtype, enabled=device == "cuda"):
+            logits = model(image)
+        decision = decide_routes(
+            logits, fake_threshold=args.fake_threshold,
+            obvious_threshold=args.obvious_threshold,
+        )
+        predictions.append(decision.route.cpu())
+        probabilities.append(decision.probability.cpu())
+    prediction = torch.cat(predictions)
+    probability = torch.cat(probabilities)
+    truth = targets.cpu()
+    positive = truth != 0
+    official_negative = torch.as_tensor(kinds == "stage1_neg")
+    fake_recall = float((prediction[positive] != 0).float().mean()) if positive.any() else 0.0
+    clean_specificity = float((prediction[official_negative] == 0).float().mean()) \
+        if official_negative.any() else 0.0
+    expert_accuracy = float((prediction[positive] == truth[positive]).float().mean()) \
+        if positive.any() else 0.0
+    values = (fake_recall, clean_specificity, expert_accuracy)
+    score = 3.0 / sum(1.0 / max(value, 1e-8) for value in values)
+    confusion = torch.zeros(3, 3, dtype=torch.long)
+    for actual, predicted in zip(truth, prediction):
+        confusion[actual, predicted] += 1
+    return {
+        "router_score": score,
+        "fake_recall": fake_recall,
+        "clean_specificity": clean_specificity,
+        "expert_accuracy": expert_accuracy,
+        "mean_p_clean": float(probability[:, 0].mean()),
+        "confusion": confusion.tolist(),
+    }
+
+
+def main() -> None:
+    args = parse_args()
+    set_seed(args.seed)
+    output = Path(args.out).expanduser().resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    (output / "config.json").write_text(
+        json.dumps(vars(args), indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+
+    full_index = build_index(args.index, seed=args.seed)
+    if args.holdout_generators:
+        names = [value.strip() for value in args.holdout_generators.split(",") if value.strip()]
+        train_index, val_index = split_by_generator(full_index, names, args.val_ratio, args.seed)
+    else:
+        train_index, val_index = split_index(full_index, args.val_ratio, args.seed)
+    print(describe_split(train_index, val_index), flush=True)
+    train_index.to_csv(output / "train_split.csv", index=False)
+    val_index.to_csv(output / "val_split.csv", index=False)
+
+    source = make_source(args.data)
+    mask_source = make_source(args.mask_data)
+    train_dataset = RouterDataset(
+        train_index, source, mask_source, size=args.image_size, train=True,
+        augmentation_size=args.augmentation_size, aug_preset=args.aug_preset,
+        seed=args.seed,
+    )
+    val_dataset = RouterDataset(
+        val_index, source, mask_source, size=args.image_size, train=False,
+        augmentation_size=None, seed=args.seed,
+    )
+    train_targets = _targets(train_index, args.subtle_threshold)
+    val_targets = _targets(val_index, args.subtle_threshold)
+    train_loader = DataLoader(
+        train_dataset, batch_size=args.batch_size,
+        sampler=_sampler(train_targets, args.epoch_samples, args.seed),
+        num_workers=args.num_workers, pin_memory=True, drop_last=True,
+        persistent_workers=args.num_workers > 0, worker_init_fn=seed_worker,
+    )
+    val_loader = DataLoader(
+        val_dataset, batch_size=args.batch_size, shuffle=False,
+        num_workers=args.num_workers, pin_memory=True,
+        persistent_workers=args.num_workers > 0, worker_init_fn=seed_worker,
+    )
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    amp_dtype = (torch.bfloat16 if device == "cuda" and
+                 torch.cuda.get_device_capability(0)[0] >= 8 else torch.float16)
+    model = ImageRouter(input_size=args.router_size).to(device)
+    if args.channels_last:
+        model = model.to(memory_format=torch.channels_last)
+    ema = ModelEma(model, args.ema_decay) if args.ema_decay else None
+    optimizer = _optimizer(model, args, device)
+    total_steps = len(train_loader) * args.epochs
+    scheduler = cosine_scheduler_with_warmup(
+        optimizer, total_steps, round(total_steps * args.warmup_ratio), kind="cosine"
+    )
+    scaler = torch.amp.GradScaler(device, enabled=device == "cuda" and amp_dtype == torch.float16)
+
+    history: list[dict[str, object]] = []
+    start_epoch, best_score = 1, -1.0
+    if args.resume:
+        checkpoint = torch.load(args.resume, map_location="cpu", weights_only=False)
+        if (checkpoint.get("architecture_version") != ROUTER_ARCHITECTURE_VERSION or
+                checkpoint.get("component") != "router"):
+            raise ValueError("incompatible router checkpoint")
+        saved = checkpoint.get("args", {})
+        for key in ("router_size", "image_size", "subtle_threshold"):
+            if saved.get(key) != getattr(args, key):
+                raise ValueError(f"router resume changes {key}")
+        model.load_state_dict(checkpoint["model"])
+        if ema is not None:
+            if not checkpoint.get("ema"):
+                raise ValueError("EMA-enabled router resume requires EMA state")
+            ema.module.load_state_dict(checkpoint["ema"])
+        optimizer.load_state_dict(checkpoint["optimizer"])
+        scheduler.load_state_dict(checkpoint["scheduler"])
+        scaler.load_state_dict(checkpoint["scaler"])
+        history = checkpoint.get("history", [])
+        start_epoch = int(checkpoint["epoch"]) + 1
+        best_score = max((float(row["router_score"]) for row in history), default=-1.0)
+
+    for epoch in range(start_epoch, args.epochs + 1):
+        model.train()
+        running = {"loss": 0.0, "route_loss": 0.0, "fake_loss": 0.0}
+        started = time.time()
+        for batch in train_loader:
+            image = batch["image"].to(device, non_blocking=True)
+            labels = batch["label"].to(device, non_blocking=True)
+            areas = batch["area_frac"].to(device, non_blocking=True)
+            if args.channels_last:
+                image = image.to(memory_format=torch.channels_last)
+            targets = routing_targets(labels, areas, args.subtle_threshold)
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(device_type=device, dtype=amp_dtype, enabled=device == "cuda"):
+                logits = model(image)
+                loss, parts = _loss(
+                    logits, targets, labels, args.positive_weight,
+                    args.hierarchical_weight,
+                )
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            scaler.step(optimizer)
+            scaler.update()
+            scheduler.step()
+            if ema is not None:
+                ema.update(model)
+            for key in running:
+                running[key] += parts[key]
+        for key in running:
+            running[key] /= max(1, len(train_loader))
+
+        metrics = _validate(
+            ema.module if ema is not None else model, val_loader, val_targets,
+            val_index["kind"].to_numpy(), args, device, amp_dtype,
+        )
+        record = {"epoch": epoch, **running, **metrics,
+                  "seconds": round(time.time() - started, 1)}
+        history.append(record)
+        print(json.dumps(record, ensure_ascii=False), flush=True)
+        state = {
+            "architecture_version": ROUTER_ARCHITECTURE_VERSION,
+            "component": "router",
+            "epoch": epoch,
+            "model": model.state_dict(),
+            "ema": ema.module.state_dict() if ema is not None else None,
+            "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "scaler": scaler.state_dict(),
+            "history": history,
+            "args": vars(args),
+            "best": metrics,
+        }
+        torch.save(state, output / "last.pth")
+        if float(metrics["router_score"]) > best_score:
+            best_score = float(metrics["router_score"])
+            torch.save(state, output / "best.pth")
+            (output / "best.json").write_text(
+                json.dumps(metrics, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+        (output / "history.json").write_text(
+            json.dumps(history, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+
+
+if __name__ == "__main__":
+    main()

@@ -351,6 +351,85 @@ class TestDataset(Dataset):
         }
 
 
+class RouterDataset(Dataset):
+    """Router data with mask-aware augmentation for a consistent area target."""
+
+    def __init__(
+        self,
+        index,
+        source: DataSource,
+        mask_source: DataSource | None = None,
+        *,
+        size: int = 352,
+        train: bool = True,
+        augmentation_size: int | None = 1024,
+        aug_preset: str = "mild_freq",
+        seed: int = 42,
+        interpolation: int = cv2.INTER_CUBIC,
+    ):
+        if size <= 0 or (augmentation_size is not None and augmentation_size < size):
+            raise ValueError("router sizes must be positive and canvas >= input")
+        self.paths = index["img_path"].tolist()
+        self.mask_paths = [
+            value if isinstance(value, str) else None for value in index["mask_path"]
+        ]
+        self.labels = index["label"].to_numpy(dtype=np.float32)
+        self.areas = pd.to_numeric(
+            index["area_frac"], errors="coerce"
+        ).fillna(0).to_numpy(dtype=np.float32)
+        self.recompress = index["recompress"].to_numpy(dtype=np.int16)
+        self.source = source
+        self.mask_source = mask_source or source
+        self.size = size
+        self.train = train
+        self.canvas_size = augmentation_size or size
+        self.interpolation = interpolation
+        self.augs = (build_train_augs(self.canvas_size, aug_preset, seed)
+                     if train else build_val_augs(size, seed))
+
+    def __len__(self) -> int:
+        return len(self.paths)
+
+    def __getitem__(self, idx: int) -> dict:
+        raw = self.source.read(self.paths[idx])
+        image = np.asarray(Image.open(io.BytesIO(raw)).convert("RGB"))
+        quality = int(self.recompress[idx])
+        if quality:
+            image = recompress(image, quality)
+        if self.train:
+            mask_path = self.mask_paths[idx]
+            if mask_path is None:
+                mask = np.zeros(image.shape[:2], dtype=np.uint8)
+            else:
+                mask_raw = self.mask_source.read(mask_path)
+                mask = np.asarray(Image.open(io.BytesIO(mask_raw)))
+                if mask.ndim == 3:
+                    mask = mask[..., 0]
+                if mask.shape != image.shape[:2]:
+                    mask = cv2.resize(
+                        mask, (image.shape[1], image.shape[0]),
+                        interpolation=cv2.INTER_NEAREST,
+                    )
+            image = cv2.resize(
+                image, (self.canvas_size, self.canvas_size), interpolation=self.interpolation
+            )
+            mask = cv2.resize(
+                mask, (self.canvas_size, self.canvas_size), interpolation=cv2.INTER_NEAREST
+            )
+            transformed = self.augs(image=image, mask=mask)
+            image, mask = transformed["image"], transformed["mask"]
+            area_fraction = float((mask > 128).mean())
+        else:
+            area_fraction = float(self.areas[idx])
+        tensor = rgb_views(image, self.size, None, self.interpolation)["image"]
+        return {
+            "image": tensor,
+            "label": torch.tensor(float(self.labels[idx])),
+            "area_frac": torch.tensor(area_fraction),
+            "index": idx,
+        }
+
+
 def make_balanced_sampler(index, neg_fraction: float = 0.3, seed: int = 42,
                           num_samples: int | None = None,
                           small_boost: float = 0.0):

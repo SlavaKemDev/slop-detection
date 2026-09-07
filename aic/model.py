@@ -129,17 +129,22 @@ class ManipulationSegmenter(nn.Module):
         classifier_mode: str = "encoder",
         mask_evidence_fraction: float = 0.005,
         forensic_input_size: int | None = None,
+        image_classifier: bool = True,
     ):
         super().__init__()
         if classifier_mode not in {"encoder", "detached_mask", "joint_mask"}:
             raise ValueError(f"неизвестный classifier_mode: {classifier_mode}")
         self.classifier_mode = classifier_mode
+        self.image_classifier = image_classifier
+        if not image_classifier and classifier_mode != "encoder":
+            raise ValueError("mask-aware classifier modes require image_classifier")
         self.mask_evidence_fraction = mask_evidence_fraction
         if forensic_input_size is not None:
             if forensic_input_size <= 0 or not use_forensic_stem:
                 raise ValueError("forensic_input_size requires a positive size and forensic branch")
         self.forensic_input_size = forensic_input_size
-        aux_params = {"classes": 1, "dropout": 0.2, "pooling": "avg"}
+        aux_params = ({"classes": 1, "dropout": 0.2, "pooling": "avg"}
+                      if image_classifier else None)
         common = dict(
             encoder_name=encoder,
             encoder_weights=encoder_weights,
@@ -253,7 +258,8 @@ class ManipulationSegmenter(nn.Module):
             decoded = decoded + self.forensic_fusion(noise)
 
         mask_logits = self.net.segmentation_head(decoded)
-        cls_logits = self.net.classification_head(features[-1])
+        cls_logits = (self.net.classification_head(features[-1])
+                      if self.image_classifier else None)
         if self.cls_fusion is not None:
             k = max(1, round(mask_logits.shape[-2] * mask_logits.shape[-1]
                              * self.mask_evidence_fraction))
@@ -274,10 +280,6 @@ class ManipulationSegmenter(nn.Module):
 def build_model(architecture: str = "combined", **kwargs) -> nn.Module:
     if architecture == "combined":
         return ManipulationSegmenter(**kwargs)
-    if architecture == "wavelet":
-        from .wavelet import WaveletMaxVitSegmenter
-
-        return WaveletMaxVitSegmenter(**kwargs)
     raise ValueError(f"неизвестная архитектура: {architecture}")
 
 

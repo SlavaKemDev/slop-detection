@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import time
-from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
@@ -15,7 +14,6 @@ from PIL import Image, ImageDraw
 from torch.utils.data import DataLoader
 
 from .bootstrap import ensure_dataset, find_train_root
-from .checkpoints import load_wavelet_fresh_init
 from .data import DatasetConfig, ManipulationDataset, encoder_preprocessing, make_balanced_sampler
 from .engine import (aic_from_stats, collect_val_stats, cosine_scheduler_with_warmup,
                      forward_batch, memory_report, preserved_rng,
@@ -24,6 +22,7 @@ from .index import (
     build_index,
     describe_split,
     filter_train_groups,
+    filter_expert_training,
     split_by_generator,
     split_index,
 )
@@ -38,55 +37,9 @@ ARCHITECTURE_VERSION = 3
 
 
 def _architecture_version(args: argparse.Namespace) -> int:
-    if args.architecture == "wavelet":
-        return 6 if args.wavelet_detail_skip else 4
+    if args.expert_role != "general":
+        return 6
     return 5 if args.forensic_size is not None else ARCHITECTURE_VERSION
-
-
-def _validate_wavelet_resume_checkpoint(
-    args: argparse.Namespace,
-    checkpoint: Mapping[str, object],
-    *,
-    ema_enabled: bool,
-) -> None:
-    """Reject incompatible Wavelet resume state before loading any tensors."""
-
-    expected_version = _architecture_version(args)
-    if checkpoint.get("architecture_version") != expected_version:
-        raise ValueError(
-            f"wavelet resume architecture_version must be {expected_version}"
-        )
-    saved = checkpoint.get("args")
-    if not isinstance(saved, Mapping):
-        raise ValueError("wavelet resume requires saved args metadata")
-    expected = {
-        "architecture": args.architecture,
-        "size": args.size,
-        "encoder": args.encoder,
-        "decoder_channels": tuple(args.decoder_channels),
-        "no_deep_supervision": bool(args.no_deep_supervision),
-        "wavelet_variant": args.wavelet_variant,
-        "wavelet_detail_skip": bool(args.wavelet_detail_skip),
-    }
-    defaults = {
-        "encoder": "tu-maxvit_tiny_tf_512.in1k",
-        "decoder_channels": (128, 64, 32, 16, 8),
-        "no_deep_supervision": False,
-        "wavelet_variant": "detail",
-        "wavelet_detail_skip": False,
-    }
-    for field, wanted in expected.items():
-        actual = saved.get(field, defaults.get(field))
-        if field == "decoder_channels" and actual is not None:
-            actual = tuple(actual)
-        if actual != wanted:
-            raise ValueError(
-                f"wavelet resume {field} mismatch: saved={actual!r}, target={wanted!r}"
-            )
-    if not isinstance(checkpoint.get("model"), Mapping):
-        raise ValueError("wavelet resume requires model state")
-    if ema_enabled and not isinstance(checkpoint.get("ema"), Mapping):
-        raise ValueError("wavelet resume with EMA enabled requires EMA state")
 
 
 def parse_args() -> argparse.Namespace:
@@ -109,11 +62,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-auto-data", action="store_true")
 
     parser.add_argument("--encoder", default="tu-maxvit_tiny_tf_512.in1k")
-    parser.add_argument("--architecture", choices=["combined", "wavelet"],
-                        default="combined")
-    parser.add_argument("--wavelet-variant", choices=["detail", "ll_only"],
-                        default="detail")
-    parser.add_argument("--wavelet-detail-skip", action="store_true")
+    parser.add_argument("--architecture", choices=["combined"], default="combined")
     parser.add_argument("--encoder-weights", default="imagenet")
     parser.add_argument("--decoder", default="unet")
     parser.add_argument("--decoder-channels", type=int, nargs="+",
@@ -139,12 +88,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--classifier-mode", default="encoder",
                         choices=["encoder", "detached_mask", "joint_mask"])
     parser.add_argument("--mask-evidence-fraction", type=float, default=0.005)
+    parser.add_argument("--image-classifier", action=argparse.BooleanOptionalAction,
+                        default=True,
+                        help="disable inside standalone MoE experts; router owns this decision")
+    parser.add_argument("--expert-role", choices=["general", "subtle", "obvious"],
+                        default="general")
+    parser.add_argument("--subtle-max-area", type=float, default=0.12)
+    parser.add_argument("--obvious-min-area", type=float, default=0.04)
+    parser.add_argument("--expert-route-area", type=float, default=0.08,
+                        help="deployed subtle/obvious boundary for checkpoint selection")
 
     parser.add_argument("--epochs", type=int, default=12)
     parser.add_argument("--batch-size", type=int, default=12)
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--encoder-lr-scale", type=float, default=0.2)
-    parser.add_argument("--detail-lr-scale", type=float, default=10.0)
     parser.add_argument("--weight-decay", type=float, default=1e-2)
     parser.add_argument("--warmup-ratio", type=float, default=0.05)
     parser.add_argument("--lr-schedule", default="cosine",
@@ -205,13 +162,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--comet-samples-per-class", type=int, default=1,
                         help="фиксированных positive/negative из train и val на эпоху")
     args = parser.parse_args()
-    if args.forensic_size is not None and (args.architecture != "combined" or args.no_forensic_stem):
+    if args.forensic_size is not None and args.no_forensic_stem:
         parser.error("--forensic-size requires combined architecture with forensic branch")
-    if args.wavelet_detail_skip and (
-            args.architecture != "wavelet" or args.wavelet_variant != "detail"):
-        parser.error("--wavelet-detail-skip requires wavelet architecture with detail variant")
-    if args.architecture == "wavelet" and args.resume and args.init_relaxed:
-        parser.error("--init-relaxed cannot bypass wavelet resume contracts")
+    if args.expert_role != "general" and args.image_classifier:
+        parser.error("standalone MoE experts require --no-image-classifier")
+    if args.expert_role != "general" and args.init_from:
+        parser.error("MoE experts are trained from pretrained encoder weights; use only --resume")
+    if not args.obvious_min_area < args.expert_route_area < args.subtle_max_area:
+        parser.error("expert route boundary must lie inside the train overlap")
     try:
         DatasetConfig(size=args.size, forensic_size=args.forensic_size,
                       augmentation_size=args.augmentation_size)
@@ -257,14 +215,11 @@ def _load_relaxed(model: torch.nn.Module, state: dict[str, torch.Tensor]) -> Non
 
 
 def _make_optimizer(model: torch.nn.Module, args: argparse.Namespace, device: str):
-    encoder, rest, detail = [], [], []
-    is_detail = getattr(model, "is_detail_parameter", lambda name: False)
+    encoder, rest = [], []
     for name, parameter in model.named_parameters():
         if not parameter.requires_grad:
             continue
-        if is_detail(name):
-            detail.append(parameter)
-        elif name.startswith("net.encoder"):
+        if name.startswith("net.encoder"):
             encoder.append(parameter)
         else:
             rest.append(parameter)
@@ -274,9 +229,6 @@ def _make_optimizer(model: torch.nn.Module, args: argparse.Namespace, device: st
                        "lr": args.lr * args.encoder_lr_scale})
     if rest:
         groups.append({"name": "rest", "params": rest, "lr": args.lr})
-    if detail:
-        groups.append({"name": "detail", "params": detail,
-                       "lr": args.lr * args.detail_lr_scale})
     print("optimizer groups: " + ", ".join(
         f"{group['name']}={group['lr']:.2e} ({len(group['params'])} tensors)"
         for group in groups
@@ -319,6 +271,50 @@ def _validation_slices(stats, best: dict, metadata: pd.DataFrame) -> dict[str, f
         result["diagnostics/complete_miss_rate"] = float((dice[positive] < 0.1).mean())
         result["diagnostics/median_dice"] = float(np.median(dice[positive]))
     return result
+
+
+def _expert_route_aic(stats, best: dict, metadata: pd.DataFrame, role: str,
+                      route_area: float) -> float:
+    """Checkpoint score on the positives that the deployed router sends here."""
+    if role == "general":
+        return float(best["aic"])
+    threshold_index = int(np.argmin(np.abs(stats.thresholds - best["threshold"])))
+    dice = stats.dice[:, threshold_index].copy()
+    area = stats.area[:, threshold_index].copy()
+    suppressed = area < best["min_area"]
+    dice[suppressed] = 0.0
+    area[suppressed] = 0.0
+    labels = stats.label > 0.5
+    gt_area = pd.to_numeric(metadata["area_frac"], errors="coerce").fillna(0).to_numpy()
+    routed_positive = labels & (
+        (gt_area < route_area) if role == "subtle" else (gt_area >= route_area)
+    )
+    if not routed_positive.any():
+        return 0.0
+    official_negative = ~labels
+    if stats.kind is not None:
+        official_negative &= stats.kind == "stage1_neg"
+    dice_pos = float(dice[routed_positive].mean())
+    fpr = float((area[official_negative] >= 0.01).mean()) if official_negative.any() else 0.0
+    specificity = 1.0 - fpr
+    return 2 * dice_pos * specificity / (dice_pos + specificity + 1e-12)
+
+
+def _tune_expert_route(stats, metadata: pd.DataFrame, role: str,
+                       route_area: float) -> dict[str, float]:
+    """Tune the standalone mask threshold on the expert's deployed slice."""
+    best = {"expert_route_aic": -1.0}
+    for threshold in stats.thresholds:
+        for min_area in (0.0, 0.001, 0.002, 0.003, 0.005, 0.0075, 0.01):
+            candidate = {"threshold": float(threshold), "min_area": min_area}
+            score = _expert_route_aic(stats, candidate, metadata, role, route_area)
+            if score > best["expert_route_aic"]:
+                best = {
+                    "expert_route_aic": score,
+                    "expert_route_threshold": float(threshold),
+                    "expert_route_min_area": float(min_area),
+                }
+    return best
 
 
 def _select_fixed_samples(
@@ -431,7 +427,11 @@ def _log_fixed_samples(
                         enabled=device.startswith("cuda")):
         mask_logits, cls_logits = forward_batch(model, sample_batch, device, channels_last)
     probabilities = torch.sigmoid(mask_logits.float()).cpu().numpy()[:, 0]
-    class_probabilities = torch.sigmoid(cls_logits.float().flatten()).cpu().numpy()
+    class_probabilities = (
+        np.ones(mask_logits.shape[0], dtype=np.float32)
+        if cls_logits is None else
+        torch.sigmoid(cls_logits.float().flatten()).cpu().numpy()
+    )
 
     metrics: dict[str, float] = {}
     for sample, item, probability, cls_probability in zip(
@@ -524,6 +524,11 @@ def main() -> None:
         train_index, val_index = split_by_generator(index, generators, args.val_ratio, args.seed)
     else:
         train_index, val_index = split_index(index, args.val_ratio, args.seed)
+    train_index = filter_expert_training(
+        train_index, args.expert_role,
+        subtle_max_area=args.subtle_max_area,
+        obvious_min_area=args.obvious_min_area,
+    )
     if args.train_groups_file:
         requested_groups = Path(args.train_groups_file).read_text(
             encoding="utf-8"
@@ -601,35 +606,22 @@ def main() -> None:
     encoder_weights = (None if (args.resume or args.init_from or
                                 args.encoder_weights.lower() == "none")
                        else args.encoder_weights)
-    if args.architecture == "wavelet":
-        if args.classifier_mode != "encoder":
-            raise ValueError("wavelet smoke supports only classifier-mode=encoder")
-        model = build_model(
-            architecture="wavelet",
-            encoder=args.encoder,
-            encoder_weights=encoder_weights,
-            decoder_channels=tuple(args.decoder_channels),
-            native_size=args.size,
-            deep_supervision=not args.no_deep_supervision,
-            detail_trainable=args.wavelet_variant == "detail",
-            detail_skip=args.wavelet_detail_skip,
-        ).to(device)
-    else:
-        model = build_model(
-            architecture="combined",
-            encoder=args.encoder, decoder=args.decoder,
-            encoder_weights=encoder_weights,
-            use_forensic_stem=not args.no_forensic_stem,
-            decoder_channels=tuple(args.decoder_channels),
-            decoder_attention=None if args.no_decoder_attention else "scse",
-            deep_supervision=not args.no_deep_supervision,
-            img_size=args.img_size or (args.size if args.encoder.startswith("tu-") else None),
-            drop_path_rate=args.drop_path,
-            forensic_activation=args.forensic_activation,
-            classifier_mode=args.classifier_mode,
-            mask_evidence_fraction=args.mask_evidence_fraction,
-            forensic_input_size=args.forensic_size,
-        ).to(device)
+    model = build_model(
+        architecture="combined",
+        encoder=args.encoder, decoder=args.decoder,
+        encoder_weights=encoder_weights,
+        use_forensic_stem=not args.no_forensic_stem,
+        decoder_channels=tuple(args.decoder_channels),
+        decoder_attention=None if args.no_decoder_attention else "scse",
+        deep_supervision=not args.no_deep_supervision,
+        img_size=args.img_size or (args.size if args.encoder.startswith("tu-") else None),
+        drop_path_rate=args.drop_path,
+        forensic_activation=args.forensic_activation,
+        classifier_mode=args.classifier_mode,
+        mask_evidence_fraction=args.mask_evidence_fraction,
+        forensic_input_size=args.forensic_size,
+        image_classifier=args.image_classifier,
+    ).to(device)
     if args.channels_last:
         model = model.to(memory_format=torch.channels_last)
     ema = ModelEma(model, args.ema_decay) if args.ema_decay else None
@@ -656,44 +648,13 @@ def main() -> None:
     best_aic = -1.0
     start_epoch = 1
     checkpoint_path = args.resume or args.init_from
-    if args.architecture == "wavelet" and not checkpoint_path:
-        raise ValueError("wavelet training requires --init-from or --resume")
     if checkpoint_path:
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
         if not isinstance(checkpoint, dict):
             raise TypeError(f"checkpoint должен быть словарём, получено {type(checkpoint).__name__}")
-        if args.architecture == "wavelet" and args.resume:
-            _validate_wavelet_resume_checkpoint(
-                args, checkpoint, ema_enabled=ema is not None
-            )
         state = (checkpoint.get("ema") or checkpoint.get("model") or
                  checkpoint.get("state_dict") or checkpoint)
-        if args.architecture == "wavelet" and args.init_from and not args.resume:
-            from .wavelet import (
-                adapt_combined_state,
-                assert_complete_adaptation,
-                compact_adaptation_report,
-            )
-
-            init_result = load_wavelet_fresh_init(
-                model, ema, checkpoint, wavelet_variant=args.wavelet_variant,
-                detail_skip=args.wavelet_detail_skip,
-                adapt_combined_state=adapt_combined_state,
-            )
-            if init_result.mode == "adapt-v3":
-                assert_complete_adaptation(model, init_result.adaptation_report)
-                compact_report = compact_adaptation_report(init_result.adaptation_report)
-                report_text = json.dumps(compact_report, indent=2, ensure_ascii=False)
-                (out_dir / "adaptation.json").write_text(report_text, encoding="utf-8")
-                (log_dir / "adaptation.json").write_text(report_text, encoding="utf-8")
-                if ema is not None:
-                    ema.module.load_state_dict(model.state_dict())
-                print("wavelet donor adaptation: " + json.dumps(
-                    compact_report, ensure_ascii=False
-                ), flush=True)
-            else:
-                print(f"wavelet donor {init_result.mode} initialization", flush=True)
-        elif args.init_relaxed:
+        if args.init_relaxed:
             _load_relaxed(model, state)
             if ema is not None:
                 _load_relaxed(ema.module, state)
@@ -704,14 +665,29 @@ def main() -> None:
                 allowed_versions.add(ARCHITECTURE_VERSION)
             if checkpoint.get("architecture_version") not in allowed_versions:
                 raise ValueError("несовместимый checkpoint; используйте --init-relaxed")
+            if args.resume and args.expert_role != "general":
+                saved = checkpoint.get("args", {})
+                if (checkpoint.get("component") != "expert" or
+                        checkpoint.get("expert_role") != args.expert_role):
+                    raise ValueError("expert resume role mismatch")
+                for key in ("size", "forensic_size", "augmentation_size",
+                            "decoder_channels", "expert_route_area"):
+                    actual, wanted = saved.get(key), getattr(args, key)
+                    if key == "decoder_channels" and actual is not None:
+                        actual, wanted = tuple(actual), tuple(wanted)
+                    if actual != wanted:
+                        raise ValueError(f"expert resume changes {key}")
             if args.resume and expected_version == 5:
                 saved = checkpoint.get("args", {})
                 if any(saved.get(key) != getattr(args, key) for key in
                        ("size", "forensic_size", "augmentation_size")):
                     raise ValueError("resume cannot change the paired-view contract")
             model.load_state_dict(checkpoint["model"])
-            if ema is not None and checkpoint.get("ema"):
-                ema.module.load_state_dict(checkpoint["ema"])
+            if ema is not None:
+                if args.resume and not checkpoint.get("ema"):
+                    raise ValueError("EMA-enabled resume requires EMA state")
+                if checkpoint.get("ema"):
+                    ema.module.load_state_dict(checkpoint["ema"])
         if args.resume:
             if "model" not in checkpoint:
                 raise ValueError("--resume требует полный checkpoint; raw state_dict годится только для --init-from")
@@ -720,7 +696,8 @@ def main() -> None:
                     obj.load_state_dict(checkpoint[key])
             start_epoch = int(checkpoint.get("epoch", 0)) + 1
             history = checkpoint.get("history", []) or []
-            best_aic = max((row.get("aic", -1.0) for row in history), default=-1.0)
+            score_key = "expert_route_aic" if args.expert_role != "general" else "aic"
+            best_aic = max((row.get(score_key, -1.0) for row in history), default=-1.0)
         print(f"загружен checkpoint {checkpoint_path}; старт с эпохи {start_epoch}", flush=True)
 
     thresholds = np.round(np.arange(0.05, 0.951, 0.01), 3)
@@ -765,6 +742,10 @@ def main() -> None:
         )
         best = tune_thresholds(stats)
         best.update(_validation_slices(stats, best, val_index))
+        if args.expert_role != "general":
+            best.update(_tune_expert_route(
+                stats, val_index, args.expert_role, args.expert_route_area
+            ))
         _log_fixed_samples(
             eval_model, sample_datasets, fixed_samples, tracker,
             device=device, amp_dtype=amp_dtype, channels_last=args.channels_last,
@@ -780,11 +761,14 @@ def main() -> None:
         history.append(record)
         tracker.log_metrics({f"epoch/{key}": value for key, value in record.items()
                              if isinstance(value, (int, float))}, epoch=epoch)
+        route_metric = (f" route_AIC={best['expert_route_aic']:.5f}"
+                        if "expert_route_aic" in best else "")
         print(
             f"эпоха {epoch}/{args.epochs} loss={losses['total']:.4f} "
             f"AIC={best['aic']:.5f} dice={best['dice_pos']:.5f} "
             f"FPR={best['fpr_neg']:.5f} threshold={best['threshold']:.2f} "
-            f"cls={best['cls_threshold']:.2f} area={best['min_area']:.3f}",
+            f"cls={best['cls_threshold']:.2f} area={best['min_area']:.3f}"
+            f"{route_metric}",
             flush=True,
         )
         (out_dir / "history.json").write_text(
@@ -792,6 +776,8 @@ def main() -> None:
         )
         state = {
             "architecture_version": _architecture_version(args),
+            "component": ("expert" if args.expert_role != "general" else "segmenter"),
+            "expert_role": args.expert_role,
             "epoch": epoch,
             "model": model.state_dict(),
             "ema": ema.module.state_dict() if ema is not None else None,
@@ -803,8 +789,9 @@ def main() -> None:
             "best": best,
         }
         torch.save(state, out_dir / "last.pth")
-        if best["aic"] > best_aic:
-            best_aic = best["aic"]
+        selection_score = best.get("expert_route_aic", best["aic"])
+        if selection_score > best_aic:
+            best_aic = selection_score
             torch.save(state, out_dir / "best.pth")
             (out_dir / "best.json").write_text(
                 json.dumps(best, indent=2, ensure_ascii=False), encoding="utf-8"

@@ -1,137 +1,75 @@
-# Решение v5 combined native
+# Решение v6: hard-routed Mixture of Experts
 
-Этот документ относится только к run `v5_combined_ep12_native_4x50k` из ветки
-`tiom4eg-v5-combined`. Это самостоятельный experiment bundle, а не продолжение
-истории ветки `slava-fix1`.
+## Наследование v5
 
-## Идея
+Сохраняются доказавшие полезность части лучшего v5:
 
-Модель решает две связанные задачи:
+- native RGB без предварительного JPEG cache;
+- augmentation canvas 1024;
+- MaxViT-T при 576×576;
+- отдельный ненормализованный forensic view 576×576;
+- SRM + Bayar признаки с fusion в последний decoder stage;
+- soft masks, BCE + Dice + Lovász, deep supervision и boundary loss;
+- group-disjoint split и FPR только по official `stage1_neg`;
+- EMA и точный resize вероятностей до native resolution перед threshold.
 
-1. строит пиксельную маску изменения;
-2. отдельной классификационной головой определяет, есть ли изменение на кадре.
+Полный v5 checkpoint перенести нельзя: decoder channels изменены с
+`(128,64,32,16,8)` на `(64,32,16,8,8)`, image-classification head удалена из
+экспертов, а решение теперь содержит отдельный router. Энкодеры можно
+инициализировать стандартными ImageNet weights, но все task-specific веса
+обучаются заново.
 
-Вторая голова нужна непосредственно для AIC Score: на чистых изображениях она
-может полностью обнулить маску и тем самым уменьшить FPR, не заставляя
-сегментатор подавлять каждый слабый пиксельный отклик.
+## Router
 
-Основная архитектура — `combined`:
+Router — компактная ConvNeXt-подобная CNN:
 
-- encoder `tu-maxvit_tiny_tf_512.in1k`;
-- облегчённый UNet decoder с каналами `128, 64, 32, 16, 8`;
-- RGB-вход и отдельный ненормализованный forensic-вход, оба `576×576`;
-- фиксированные SRM-фильтры и обучаемая Bayar-свёртка для high-frequency
-  признаков;
-- fusion forensic-признаков в последнюю карту декодера;
-- train-only deep supervision и edge head;
-- EMA весов с decay `0.999`.
+- входной RGB tensor 576 уменьшается внутри модели до 352;
+- widths `(64,128,256,384)`;
+- depths `(2,2,3,3)`;
+- depthwise 7×7 и expanded pointwise blocks;
+- три logits: `clean`, `subtle`, `obvious`.
 
-Decoder attention отключён. Классификатор работает по признакам encoder
-(`classifier_mode=encoder`). Wavelet-код входит в immutable bundle как
-контрольный arm, но не является частью обученного combined-run и не участвует в
-его инференсе.
+GT route строится по image label и площади GT:
 
-## Данные и разбиение
+- negative → `clean`;
+- positive с площадью `<8%` → `subtle`;
+- positive с площадью `>=8%` → `obvious`.
 
-Обучение читает native RGB из `/scratch/ws/aaturevich-aic/data_native`, маски —
-из `/scratch/ws/aaturevich-aic/data`, а индекс — из
-`/scratch/ws/aaturevich-aic/work/meta/train_full.csv`. Автоматическая подготовка
-данных отключена.
+Loss состоит из weighted three-class CE и дополнительного hierarchical BCE для
+`clean` против `fake`. Положительные примеры получают повышенный вес, потому что
+ошибка `positive -> clean` полностью обнуляет Dice изображения.
 
-Split строится целыми связанными группами, чтобы варианты одной сцены не
-попадали одновременно в train и validation. Зафиксировано:
+## Эксперты
 
-- train: `136778` примеров;
-- validation: `9451` примеров;
-- official validation: `6953`, из них `6158` positive и `795` official negative;
-- дополнительные source-negative в validation: `2498`.
+Оба эксперта имеют одинаковый вычислительный граф и разные независимо обученные
+веса. Каждый — v5-derived MaxViT-T + slim UNet + forensic branch без встроенного
+image classifier.
 
-Глобальный seed для split и аугментаций — `42`, отдельный seed sampler — `43`.
-Balanced sampler получает `10%` negative; один epoch ограничен `50000`
-сэмплами.
+- subtle train: все negative и positive с площадью до 12%;
+- obvious train: все negative и positive с площадью от 4%;
+- validation для каждого эксперта остаётся полным и не фильтруется;
+- перекрытие 4–12% защищает от неточной маршрутизации около 8%.
 
-## Обучение
+## Инференс
 
-Run инициализирован выбранными EMA-весами donor checkpoint epoch 12. Из donor
-создан fresh-init checkpoint: в `model` и `ema` записано одно и то же выбранное
-EMA-состояние, а optimizer, scaler и scheduler начаты заново. SHA256 donor:
-`f558395a4a45d65172df76a714d23eb592bf1a09b4674e9e1164936d00b94478`.
+Router всегда исполняется первым. Если `P(fake)` ниже `fake_threshold`, сразу
+возвращается пустая mask logit map. Иначе нормированные вероятности `subtle` и
+`obvious` выбирают ровно один эксперт. Второй эксперт не исполняется.
 
-Основные параметры продолжения:
+Для resource validation предусмотрен `forced_route`, но submission predictor его
+не использует. Validation через `aic.eval_moe` проходит тот же hard-routed graph,
+что и submission, и не добавляет скрытый второй classifier gate.
 
-- 4 эпохи по 50 000 сэмплов;
-- batch size `12`;
-- AdamW, learning rate `1.5e-5`, weight decay `0.01`;
-- constant schedule без warmup;
-- augmentation canvas `1024`, preset `mild_freq`;
-- soft masks и channels-last.
+## Ресурсный контракт
 
-Loss согласован с двумя частями метрики: BCE + Dice + Lovasz на positive,
-классификационный BCE, штраф за площадь маски на negative, auxiliary loss и
-boundary loss. Точные веса находятся в
-[`config.json`](run_metadata/v5_combined_ep12_native_4x50k/config.json).
+Ветка использует внутренний лимит 98 strict GFLOPs. Текущие измерения:
 
-## Результат
+- router: 5.001294336;
+- expert: 92.706726464;
+- любой expert route: 97.708020800;
+- запас до 100: 2.291979200 GFLOPs.
 
-Лучший результат получен после четвёртой эпохи:
-
-| Показатель | Значение |
-|---|---:|
-| AIC | `0.9521260799322314` |
-| Dice positive | `0.9107135720935572` |
-| FPR official negative | `0.0025157232704402514` |
-| FPR source-negative | `0.009207365892714172` |
-| Pixel threshold | `0.49` |
-| Classification threshold | `0.80` |
-
-Начальная native validation выбранного EMA до optimizer step дала AIC
-`0.9484401497599121`; итоговый прирост составил `0.0036859301723193294`.
-
-## Ограничения ресурсов
-
-Preflight выполнен на `Tesla V100-SXM2-32GB`, job `4305126`:
-
-- строгие FLOPs: `98.630919744 GFLOPs`;
-- FP16 forward batch 1: `30.1678 ms`;
-- peak memory для finite batch-12 step: `13986.09 MiB`.
-
-Latency измеряет только forward на заранее загруженных GPU tensors. Это не
-end-to-end замер на H100: decode, transfer, resize, sigmoid и PNG исключены.
-
-## Воспроизведение и инференс
-
-Точная команда формируется без запуска так:
-
-```bash
-python continuation_experiment.py combined --print-command
-```
-
-На исходном HSE workspace запускался Slurm launcher:
-
-```bash
-sbatch --export=ALL,CONTINUATION_ARM=combined run_continuation_train.sbatch
-```
-
-После получения `best.pth` submission создаётся командой:
-
-```bash
-python -m aic.predict \
-  --data /path/to/test_stage1 \
-  --test-csv /path/to/test_stage1/test.csv \
-  --checkpoint /path/to/best.pth \
-  --out submission \
-  --path-prefix '' \
-  --batch-size 16 \
-  --num-workers 8 \
-  --zip
-```
-
-Вероятность маски сначала растягивается до исходного размера изображения, затем
-бинаризуется. При вероятности класса ниже `0.80` маска становится пустой. Пороги
-по умолчанию читаются из checkpoint.
-
-Веса, датасеты и runtime-артефакты в Git не входят. Проверка кода bundle:
-
-```bash
-sha256sum --check code_manifest.sha256
-```
+Проверяется каждый путь отдельно, batch=1. Изменение размеров, depths, decoder
+channels или forensic graph должно сопровождаться повторным запуском
+`python -m aic.moe_flops`; тест падает при выходе за диапазон эксперта 90–95,
+router 4.9–10 или общего маршрута 98 GFLOPs.

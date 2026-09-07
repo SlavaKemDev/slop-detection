@@ -1,106 +1,92 @@
-# v5 combined native continuation
+# slava-moe-v6
 
-Независимый исходный пакет решения, создавшего run
-`v5_combined_ep12_native_4x50k` на HSE cHARISMa. Ветка намеренно не наследует
-`slava-fix1`: её история начинается с этого experiment bundle.
+Hard-routed image-level Mixture of Experts для локализации сгенерированных
+областей. Ветка наследует лучший pipeline `tiom4eg-v5-combined`, но обучает все
+три компонента заново: старые веса несовместимы с уменьшёнными экспертами и
+отдельным router.
 
-## Документация
+## Архитектура
 
-- [`STATEMENT.md`](STATEMENT.md) — условие задачи, метрика и ограничения;
-- [`SOLUTION.md`](SOLUTION.md) — устройство именно этого v5-решения;
-- [`EDA_FINDINGS.md`](EDA_FINDINGS.md) — состав валидации и разрезы качества;
-- [`FINDINGS.md`](FINDINGS.md) — подтверждённые выводы по run;
-- [`FIXES.md`](FIXES.md) — изменения, сделанные в v5 pipeline;
-- [`IMPROVEMENT_RECOMMENDATIONS.md`](IMPROVEMENT_RECOMMENDATIONS.md) — следующие
-  эксперименты без подмены текущего результата;
-- [`REVIEW_PACKAGE.md`](REVIEW_PACKAGE.md) — аудит состава immutable bundle.
-
-`AGENTS.md` содержит рабочие правила репозитория и не является описанием модели.
-
-## Результат
-
-- validation AIC: `0.9521260799322314`;
-- Dice positive: `0.9107135720935572`;
-- FPR official negative: `0.0025157232704402514`;
-- лучший pixel threshold: `0.49`;
-- лучший classification threshold: `0.80`;
-- строгие FLOPs: `98.630919744 GFLOPs`;
-- V100 FP16 forward, batch 1: `30.17 ms` в зафиксированном benchmark scope.
-
-Полные конфигурация, история, preflight и provenance находятся в
-[`run_metadata/v5_combined_ep12_native_4x50k`](run_metadata/v5_combined_ep12_native_4x50k).
-
-## Что именно сохранено
-
-`code_manifest.sha256` перечисляет побитово неизменный код experiment bundle
-`/scratch/ws/aaturevich-aic/work/v5_day_continuations_20260905_r1`. SHA256 самого
-manifest — `2221fce27f83e069325961bb62bafcd5c2cdeda90566a3bb2961a71954b8b3ed`;
-он совпадает с `launch_provenance.json` обученного run.
-
-Основной arm — `combined`: MaxViT-T + облегчённый UNet при 576×576, отдельный
-forensic input, augmentation canvas 1024, soft masks, BCE/Dice/Lovasz,
-classification/auxiliary/edge/negative-area losses и EMA.
-
-В manifest также сохранены контрольные wavelet-arm и тесты, поскольку они были
-частью неизменяемого проверенного bundle. Они не означают, что итоговый run был
-ансамблем: `v5_combined_ep12_native_4x50k` обучался только с arm `combined`.
-
-Проверка целостности:
-
-```bash
-sha256sum --check code_manifest.sha256
+```text
+native image -> RGB 576 -> router 352
+                            |-- clean   -> empty mask
+                            |-- subtle  -> subtle MaxViT expert
+                            `-- obvious -> obvious MaxViT expert
 ```
 
-## Воспроизведение на исходном HSE workspace
+Router выдаёт три класса. Для любого изображения запускается не более одного
+эксперта. `subtle` специализируется на небольших/слабых правках, `obvious` — на
+крупных. Между их train-диапазонами оставлено перекрытие 4–12%, чтобы ошибка
+router около рабочей границы 8% не была катастрофической. Все negative входят в
+обучение обоих экспертов.
 
-Код фиксирует абсолютный workspace `/scratch/ws/aaturevich-aic` и намеренно
-работает fail-closed. Нужны:
+Native-изображения и augmentation canvas остаются 1024×1024, как в лучшем v5.
+Tensor MaxViT и forensic view имеют размер 576×576; router уменьшает этот же RGB
+до 352×352 внутри своего `forward`, поэтому train и submission пути совпадают.
 
-- `data_native` и маски в `data`;
-- индекс `work/meta/train_full.csv`;
-- donor `slop-detection/checkpoints/maxvit576-combined/base/last.pth`;
-- donor SHA256 `f558395a4a45d65172df76a714d23eb592bf1a09b4674e9e1164936d00b94478`;
-- donor epoch 12, combined architecture version 3;
-- checkout этого bundle по пути
-  `/scratch/ws/aaturevich-aic/work/v5_day_continuations_20260905_r1`.
+## Строгий бюджет
 
-Показать точную команду без запуска обучения:
+Замер `torch.utils.flop_counter.FlopCounterMode` в `.venv`:
 
-```bash
-python continuation_experiment.py combined --print-command
-```
+| Компонент/маршрут | strict GFLOPs |
+|---|---:|
+| Router | 5.001294336 |
+| Subtle expert | 92.706726464 |
+| Obvious expert | 92.706726464 |
+| Clean route | 5.001294336 |
+| Router + subtle | 97.708020800 |
+| Router + obvious | 97.708020800 |
 
-Запуск с preflight на одной V100:
+Внутренний потолок — 98 GFLOPs, конкурсный — 100 GFLOPs. Фактический запас
+тяжёлого маршрута равен 2.2919792 GFLOPs. Средние FLOPs по clean-изображениям не
+используются для оправдания бюджета: оба expert route обязаны проходить отдельно.
 
-```bash
-sbatch --export=ALL,CONTINUATION_ARM=combined run_continuation_train.sbatch
-```
-
-Preflight проверяет SHA кода и donor, data provenance, отсутствие group leakage,
-равенство выбранного EMA до первого шага, finite forward/backward, строгие FLOPs
-и latency. Существующий run/output он не перезаписывает.
-
-## Инференс
-
-Веса намеренно не входят в Git. После получения `best.pth`:
+Проверка:
 
 ```bash
-python -m aic.predict \
-  --data /path/to/test_stage1 \
-  --test-csv /path/to/test_stage1/test.csv \
-  --checkpoint /path/to/best.pth \
-  --out submission \
-  --path-prefix '' \
-  --batch-size 16 \
-  --num-workers 8 \
-  --zip
+.venv/bin/python -m aic.moe_flops --json
 ```
 
-Пороги берутся из checkpoint. Для зафиксированного run они также записаны в
-`run_metadata/v5_combined_ep12_native_4x50k/best.json`.
+## Структура
 
-## Веса и артефакты
+- `aic/moe.py` — router, hard routing и сборка двух экспертов;
+- `aic/train_router.py` — независимое обучение router;
+- `aic/train.py` — обучение одного `subtle` или `obvious` эксперта;
+- `aic/eval_moe.py` — validation полного реально исполняемого маршрута;
+- `aic/predict_moe.py` — submission inference;
+- `aic/moe_flops.py` — fail-fast resource gate;
+- `configs/moe_v6.yaml` — единый зафиксированный контракт;
+- `scripts/` — короткие команды для HSE-кластера.
 
-Ветка не содержит checkpoint, validation arrays, датасеты, логи или submission
-archives. `.gitignore` запрещает `*.pth`, `*.pt`, `*.ckpt`, `*.safetensors`,
-`*.onnx`, `*.npz`, `*.npy` и каталоги с runtime-артефактами.
+## Порядок запуска
+
+Сначала fail-fast проверка бюджета:
+
+```bash
+scripts/check_moe_budget.sh
+```
+
+После этого три независимых обучения можно запускать параллельно:
+
+```bash
+scripts/train_router.sh
+scripts/train_expert.sh subtle
+scripts/train_expert.sh obvious
+```
+
+Затем полный validation и submission:
+
+```bash
+scripts/eval_moe.sh
+TEST_DATA=/path/to/test TEST_CSV=/path/to/test.csv scripts/predict_moe.sh
+```
+
+Ни обучение, ни скачивание данных автоматически не запускаются при импорте или
+resource check. Конкурсный test читается только `predict_moe.py`.
+
+## Текущий статус
+
+Код и FLOPs-contract реализованы, но модели в этой ветке ещё не обучены. Поэтому
+ветке не приписывается validation или leaderboard score до фактического cluster
+run. Проверка latency на H100 также обязательна отдельно; CPU FLOPs smoke не
+является доказательством соблюдения лимита 50 ms.

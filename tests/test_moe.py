@@ -1,0 +1,75 @@
+from __future__ import annotations
+
+import pandas as pd
+import torch
+
+from aic.index import filter_expert_training
+from aic.moe import (
+    ROUTE_CLEAN,
+    ROUTE_OBVIOUS,
+    ROUTE_SUBTLE,
+    HardRoutedMoE,
+    routing_targets,
+)
+
+
+class FixedRouter(torch.nn.Module):
+    def __init__(self, route: int):
+        super().__init__()
+        self.route = route
+
+    def forward(self, image):
+        logits = image.new_full((image.shape[0], 3), -10.0)
+        logits[:, self.route] = 10.0
+        return logits
+
+
+class CountingExpert(torch.nn.Module):
+    def __init__(self, value: float):
+        super().__init__()
+        self.value = value
+        self.calls = 0
+
+    def forward(self, image, forensic_image=None):
+        assert forensic_image is not None
+        self.calls += 1
+        return image.new_full((image.shape[0], 1, *image.shape[-2:]), self.value), None
+
+
+def test_routing_targets_have_clean_subtle_and_obvious_classes():
+    labels = torch.tensor([0.0, 1.0, 1.0])
+    areas = torch.tensor([0.0, 0.079, 0.08])
+    assert routing_targets(labels, areas).tolist() == [
+        ROUTE_CLEAN, ROUTE_SUBTLE, ROUTE_OBVIOUS,
+    ]
+
+
+def test_clean_route_is_a_real_early_exit():
+    subtle, obvious = CountingExpert(1.0), CountingExpert(2.0)
+    model = HardRoutedMoE(FixedRouter(ROUTE_CLEAN), subtle, obvious)
+    image = torch.rand(2, 3, 8, 8)
+    masks, _, routes = model(image, forensic_image=image, return_route=True)
+    assert routes.tolist() == [ROUTE_CLEAN, ROUTE_CLEAN]
+    assert subtle.calls == obvious.calls == 0
+    assert torch.all(masks == model.clean_logit)
+
+
+def test_only_selected_expert_runs():
+    subtle, obvious = CountingExpert(1.0), CountingExpert(2.0)
+    image = torch.rand(1, 3, 8, 8)
+    model = HardRoutedMoE(FixedRouter(ROUTE_SUBTLE), subtle, obvious)
+    masks, _ = model(image, forensic_image=image)
+    assert subtle.calls == 1 and obvious.calls == 0
+    assert torch.all(masks == 1.0)
+
+
+def test_expert_training_sets_overlap_around_route_boundary():
+    index = pd.DataFrame({
+        "label": [0, 1, 1, 1, 1],
+        "area_frac": [0.0, 0.02, 0.06, 0.10, 0.20],
+        "name": ["negative", "tiny", "overlap-low", "overlap-high", "large"],
+    })
+    subtle = filter_expert_training(index, "subtle")
+    obvious = filter_expert_training(index, "obvious")
+    assert subtle["name"].tolist() == ["negative", "tiny", "overlap-low", "overlap-high"]
+    assert obvious["name"].tolist() == ["negative", "overlap-low", "overlap-high", "large"]

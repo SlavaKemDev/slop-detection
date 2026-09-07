@@ -228,3 +228,34 @@ def describe_split(train: pd.DataFrame, val: pd.DataFrame) -> str:
     overlap = set(train["group"]) & set(val["group"])
     lines.append(f"пересечение групп: {len(overlap)}")
     return "\n".join(lines)
+
+
+def filter_expert_training(
+    index: pd.DataFrame,
+    role: str,
+    *,
+    subtle_max_area: float = 0.12,
+    obvious_min_area: float = 0.04,
+) -> pd.DataFrame:
+    """Select the train rows for one MoE expert while retaining all negatives.
+
+    The overlap between 4% and 12% is intentional: routing close to the 8%
+    boundary must not send an image to an expert that has never seen its scale.
+    Validation is never filtered and therefore still measures full-distribution
+    behaviour of each standalone expert.
+    """
+    if role == "general":
+        return index.reset_index(drop=True)
+    if role not in {"subtle", "obvious"}:
+        raise ValueError(f"unknown expert role: {role}")
+    if not 0 <= obvious_min_area < subtle_max_area <= 1:
+        raise ValueError("expected 0 <= obvious_min_area < subtle_max_area <= 1")
+
+    labels = pd.to_numeric(index["label"], errors="coerce").fillna(0).to_numpy()
+    areas = pd.to_numeric(index["area_frac"], errors="coerce").fillna(0).to_numpy()
+    negative = labels < 0.5
+    if role == "subtle":
+        selected = negative | ((labels >= 0.5) & (areas <= subtle_max_area))
+    else:
+        selected = negative | ((labels >= 0.5) & (areas >= obvious_min_area))
+    return index.loc[selected].reset_index(drop=True)

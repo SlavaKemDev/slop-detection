@@ -174,7 +174,13 @@ def collect_val_stats(
         dice_rows.append(np.asarray(batch_dice))
         area_rows.append(np.asarray(batch_area))
         labels.append(batch["label"].numpy())
-        cls_probs.append(torch.sigmoid(cls_logits.float().flatten()).cpu().numpy())
+        if cls_logits is None:
+            # Standalone MoE experts deliberately have no image-level head: the
+            # external router owns the clean/fake decision.  Treat an expert as
+            # always enabled when it is evaluated outside the assembled MoE.
+            cls_probs.append(np.ones(mask_logits.shape[0], dtype=np.float32))
+        else:
+            cls_probs.append(torch.sigmoid(cls_logits.float().flatten()).cpu().numpy())
 
     return ValStats(
         thresholds=thresholds,

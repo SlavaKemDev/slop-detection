@@ -1,0 +1,72 @@
+run_name: slava-moe-v6
+
+paths:
+  run_root: /scratch/ws/aaturevich-aic/runs/slava-moe-v6
+  validation_out: /scratch/ws/aaturevich-aic/runs/slava-moe-v6/validation
+
+# Native files and augmentations stay at 1024, matching the best v5 protocol.
+data:
+  image_root: /scratch/ws/aaturevich-aic/data_native
+  mask_root: /scratch/ws/aaturevich-aic/data
+  index: /scratch/ws/aaturevich-aic/work/meta/train_full.csv
+  augmentation_size: 1024
+  val_ratio: 0.06
+
+router:
+  image_size: 576
+  router_size: 352
+  subtle_threshold: 0.08
+  fake_threshold: 0.50
+  obvious_threshold: 0.50
+  positive_weight: 1.50
+  hierarchical_weight: 0.50
+  epochs: 12
+  batch_size: 64
+  epoch_samples: 60000
+  lr: 0.0003
+  weight_decay: 0.01
+  aug_preset: mild_freq
+
+experts:
+  common:
+    encoder: tu-maxvit_tiny_tf_512.in1k
+    encoder_weights: imagenet
+    decoder: unet
+    decoder_channels: [64, 32, 16, 8, 8]
+    size: 576
+    forensic_size: 576
+    augmentation_size: 1024
+    no_decoder_attention: true
+    no_image_classifier: true
+    cls_weight: 0.0
+    expert_route_area: 0.08
+    epochs: 12
+    batch_size: 12
+    epoch_samples: 50000
+    lr: 0.0002
+    encoder_lr_scale: 0.2
+    weight_decay: 0.01
+    warmup_ratio: 0.05
+    lr_schedule: cosine
+    neg_fraction: 0.10
+    soft_mask: true
+    lovasz_weight: 0.5
+    aux_weight: 0.25
+    edge_weight: 0.2
+    aug_preset: mild_freq
+    channels_last: true
+  subtle:
+    expert_role: subtle
+    subtle_max_area: 0.12
+    obvious_min_area: 0.04
+  obvious:
+    expert_role: obvious
+    subtle_max_area: 0.12
+    obvious_min_area: 0.04
+
+deployment:
+  strict_ceiling_gflops: 98.0
+  competition_limit_gflops: 100.0
+  pixel_threshold: 0.50
+  min_area: 0.0
+  batch_size: 1

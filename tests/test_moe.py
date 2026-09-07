@@ -60,6 +60,20 @@ def test_deployment_runs_only_top1_expert():
     assert torch.all(classes == 2.0)
 
 
+def test_deployment_buffers_follow_autocast_expert_dtype():
+    class BFloat16Expert(CountingExpert):
+        def forward(self, image, forensic_image=None):
+            mask, cls = super().forward(image, forensic_image)
+            return mask.to(torch.bfloat16), cls.to(torch.bfloat16)
+
+    experts = [BFloat16Expert(1.0), BFloat16Expert(2.0), BFloat16Expert(4.0)]
+    model = SoftToHardMoE(FixedRouter((0.0, 3.0, 1.0)), experts)
+    masks, classes = model(torch.rand(2, 3, 8, 8))
+    assert masks.dtype == torch.bfloat16
+    assert classes.dtype == torch.bfloat16
+    assert torch.all(masks == 2.0)
+
+
 def test_straight_through_final_mix_is_one_hot_but_router_has_gradient():
     router = FixedRouter((0.0, 2.0, 1.0))
     experts = [CountingExpert(1.0), CountingExpert(2.0), CountingExpert(4.0)]

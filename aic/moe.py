@@ -252,10 +252,11 @@ class SoftToHardMoE(nn.Module):
                 raise ValueError(f"invalid forced route: {forced_route}")
             route = torch.full_like(route, forced_route)
 
-        mask_logits = image.new_empty(
-            (image.shape[0], 1, image.shape[-2], image.shape[-1])
-        )
-        cls_logits = image.new_empty((image.shape[0], 1))
+        # Under autocast the input stays FP32 while expert outputs may be BF16
+        # or FP16. Allocate the routing buffers from the first expert output so
+        # index_copy_ always receives identical device and dtype tensors.
+        mask_logits = None
+        cls_logits = None
         forensic = image if forensic_image is None else forensic_image
         for route_id, expert in enumerate(self.experts):
             indices = torch.nonzero(route == route_id, as_tuple=False).flatten()
@@ -266,8 +267,18 @@ class SoftToHardMoE(nn.Module):
                 forensic_image=forensic.index_select(0, indices),
             )
             selected_mask, selected_cls = output[:2]
+            if mask_logits is None:
+                mask_logits = selected_mask.new_empty(
+                    (image.shape[0], *selected_mask.shape[1:])
+                )
+                cls_logits = selected_cls.new_empty(
+                    (image.shape[0], *selected_cls.shape[1:])
+                )
             mask_logits.index_copy_(0, indices, selected_mask)
+            assert cls_logits is not None
             cls_logits.index_copy_(0, indices, selected_cls)
+        if mask_logits is None or cls_logits is None:
+            raise RuntimeError("cannot route an empty batch")
         if return_route:
             return mask_logits, cls_logits, route
         return mask_logits, cls_logits

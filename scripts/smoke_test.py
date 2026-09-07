@@ -190,6 +190,17 @@ def main() -> None:
     assert [expert.calls for expert in experts] == [0, 1, 0]
     assert torch.all(masks == 2) and torch.all(classes == 2)
 
+    class BFloat16Expert(CountingExpert):
+        def forward(self, image, forensic_image=None):
+            mask, cls = super().forward(image, forensic_image)
+            return mask.to(torch.bfloat16), cls.to(torch.bfloat16)
+
+    typed = SoftToHardMoE(
+        FixedRouter(), [BFloat16Expert(1.0) for _ in range(3)]
+    ).eval()
+    typed_masks, typed_classes = typed(image, forensic_image=image)
+    assert typed_masks.dtype == typed_classes.dtype == torch.bfloat16
+
     uncertainty, death = routing_regularizers(torch.eye(3))
     assert uncertainty < 1e-6 and death < 1e-6
     assert schedule_at(0.0, RoutingScheduleConfig()).hard_mix == 0.0

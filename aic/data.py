@@ -378,6 +378,10 @@ class RouterDataset(Dataset):
             index["area_frac"], errors="coerce"
         ).fillna(0).to_numpy(dtype=np.float32)
         self.recompress = index["recompress"].to_numpy(dtype=np.int16)
+        self.official_negative = (
+            index["kind"].to_numpy() == "stage1_neg"
+            if "kind" in index else np.zeros(len(index), dtype=bool)
+        )
         self.source = source
         self.mask_source = mask_source or source
         self.size = size
@@ -386,30 +390,53 @@ class RouterDataset(Dataset):
         self.interpolation = interpolation
         self.augs = (build_train_augs(self.canvas_size, aug_preset, seed)
                      if train else build_val_augs(size, seed))
+        self._n_failed = 0
 
     def __len__(self) -> int:
         return len(self.paths)
 
     def __getitem__(self, idx: int) -> dict:
-        raw = self.source.read(self.paths[idx])
-        image = np.asarray(Image.open(io.BytesIO(raw)).convert("RGB"))
-        quality = int(self.recompress[idx])
-        if quality:
-            image = recompress(image, quality)
+        try:
+            raw = self.source.read(self.paths[idx])
+            image = np.asarray(Image.open(io.BytesIO(raw)).convert("RGB"))
+            quality = int(self.recompress[idx])
+            if quality:
+                image = recompress(image, quality)
+            if self.train:
+                mask_path = self.mask_paths[idx]
+                if mask_path is None:
+                    mask = np.zeros(image.shape[:2], dtype=np.uint8)
+                else:
+                    mask_raw = self.mask_source.read(mask_path)
+                    mask = np.asarray(Image.open(io.BytesIO(mask_raw)))
+                    if mask.ndim == 3:
+                        mask = mask[..., 0]
+                    if mask.shape != image.shape[:2]:
+                        mask = cv2.resize(
+                            mask, (image.shape[1], image.shape[0]),
+                            interpolation=cv2.INTER_NEAREST,
+                        )
+        except (OSError, ValueError) as exc:
+            # DataLoader cannot omit an item during collation. Return a marked
+            # placeholder; train/validation loops remove it before inference.
+            self._n_failed += 1
+            if self._n_failed <= 10:
+                print(f"пропуск {self.paths[idx]}: {type(exc).__name__}: {exc}",
+                      flush=True)
+            if self._n_failed > max(100, len(self) // 100):
+                raise RuntimeError(
+                    f"слишком много нечитаемых router-файлов ({self._n_failed}), "
+                    f"данные повреждены"
+                ) from exc
+            return {
+                "image": torch.zeros(3, self.size, self.size),
+                "label": torch.tensor(float(self.labels[idx])),
+                "area_frac": torch.tensor(float(self.areas[idx])),
+                "index": idx,
+                "official_negative": torch.tensor(bool(self.official_negative[idx])),
+                "valid": torch.tensor(False),
+            }
         if self.train:
-            mask_path = self.mask_paths[idx]
-            if mask_path is None:
-                mask = np.zeros(image.shape[:2], dtype=np.uint8)
-            else:
-                mask_raw = self.mask_source.read(mask_path)
-                mask = np.asarray(Image.open(io.BytesIO(mask_raw)))
-                if mask.ndim == 3:
-                    mask = mask[..., 0]
-                if mask.shape != image.shape[:2]:
-                    mask = cv2.resize(
-                        mask, (image.shape[1], image.shape[0]),
-                        interpolation=cv2.INTER_NEAREST,
-                    )
             image = cv2.resize(
                 image, (self.canvas_size, self.canvas_size), interpolation=self.interpolation
             )
@@ -427,6 +454,8 @@ class RouterDataset(Dataset):
             "label": torch.tensor(float(self.labels[idx])),
             "area_frac": torch.tensor(area_fraction),
             "index": idx,
+            "official_negative": torch.tensor(bool(self.official_negative[idx])),
+            "valid": torch.tensor(True),
         }
 
 

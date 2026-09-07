@@ -118,14 +118,19 @@ def _loss(
 
 
 @torch.no_grad()
-def _validate(model, loader, targets: torch.Tensor, kinds: np.ndarray,
-              args: argparse.Namespace, device: str, amp_dtype
-              ) -> tuple[dict[str, object], torch.Tensor, torch.Tensor]:
+def _validate(model, loader, args: argparse.Namespace, device: str, amp_dtype
+              ) -> tuple[dict[str, object], torch.Tensor, torch.Tensor, torch.Tensor]:
     model.eval()
     predictions = []
     probabilities = []
+    targets = []
+    official_negatives = []
+    sample_indices = []
     for batch in loader:
-        image = batch["image"].to(device, non_blocking=True)
+        valid = batch["valid"].bool()
+        if not valid.any():
+            continue
+        image = batch["image"][valid].to(device, non_blocking=True)
         if args.channels_last:
             image = image.to(memory_format=torch.channels_last)
         with torch.autocast(device_type=device, dtype=amp_dtype, enabled=device == "cuda"):
@@ -136,11 +141,18 @@ def _validate(model, loader, targets: torch.Tensor, kinds: np.ndarray,
         )
         predictions.append(decision.route.cpu())
         probabilities.append(decision.probability.cpu())
+        targets.append(routing_targets(
+            batch["label"][valid], batch["area_frac"][valid], args.subtle_threshold
+        ))
+        official_negatives.append(batch["official_negative"][valid].bool())
+        sample_indices.append(batch["index"][valid].long())
+    if not predictions:
+        raise RuntimeError("router validation has no readable images")
     prediction = torch.cat(predictions)
     probability = torch.cat(probabilities)
-    truth = targets.cpu()
+    truth = torch.cat(targets).cpu()
     positive = truth != 0
-    official_negative = torch.as_tensor(kinds == "stage1_neg")
+    official_negative = torch.cat(official_negatives)
     fake_recall = float((prediction[positive] != 0).float().mean()) if positive.any() else 0.0
     clean_specificity = float((prediction[official_negative] == 0).float().mean()) \
         if official_negative.any() else 0.0
@@ -159,7 +171,7 @@ def _validate(model, loader, targets: torch.Tensor, kinds: np.ndarray,
         "mean_p_clean": float(probability[:, 0].mean()),
         "confusion": confusion.tolist(),
     }
-    return metrics, prediction, probability
+    return metrics, prediction, probability, torch.cat(sample_indices)
 
 
 def main() -> None:
@@ -199,7 +211,6 @@ def main() -> None:
         augmentation_size=None, seed=args.seed,
     )
     train_targets = _targets(train_index, args.subtle_threshold)
-    val_targets = _targets(val_index, args.subtle_threshold)
     train_loader = DataLoader(
         train_dataset, batch_size=args.batch_size,
         sampler=_sampler(train_targets, args.epoch_samples, args.seed),
@@ -256,10 +267,14 @@ def main() -> None:
         model.train()
         running = {"loss": 0.0, "route_loss": 0.0, "fake_loss": 0.0}
         started = time.time()
+        processed_batches = 0
         for batch in train_loader:
-            image = batch["image"].to(device, non_blocking=True)
-            labels = batch["label"].to(device, non_blocking=True)
-            areas = batch["area_frac"].to(device, non_blocking=True)
+            valid = batch["valid"].bool()
+            if not valid.any():
+                continue
+            image = batch["image"][valid].to(device, non_blocking=True)
+            labels = batch["label"][valid].to(device, non_blocking=True)
+            areas = batch["area_frac"][valid].to(device, non_blocking=True)
             if args.channels_last:
                 image = image.to(memory_format=torch.channels_last)
             targets = routing_targets(labels, areas, args.subtle_threshold)
@@ -280,12 +295,12 @@ def main() -> None:
                 ema.update(model)
             for key in running:
                 running[key] += parts[key]
+            processed_batches += 1
         for key in running:
-            running[key] /= max(1, len(train_loader))
+            running[key] /= max(1, processed_batches)
 
-        metrics, route_prediction, route_probability = _validate(
-            ema.module if ema is not None else model, val_loader, val_targets,
-            val_index["kind"].to_numpy(), args, device, amp_dtype,
+        metrics, route_prediction, route_probability, route_indices = _validate(
+            ema.module if ema is not None else model, val_loader, args, device, amp_dtype,
         )
         record = {"epoch": epoch, **running, **metrics,
                   "seconds": round(time.time() - started, 1)}
@@ -308,7 +323,9 @@ def main() -> None:
         if float(metrics["router_score"]) > best_score:
             best_score = float(metrics["router_score"])
             torch.save(state, output / "best.pth")
-            route_manifest = val_index[["img_path", "group", "label", "kind"]].copy()
+            route_manifest = val_index.iloc[route_indices.numpy()][
+                ["img_path", "group", "label", "kind"]
+            ].reset_index(drop=True)
             route_manifest["predicted_route"] = route_prediction.numpy()
             probabilities = route_probability.numpy()
             route_manifest["p_clean"] = probabilities[:, 0]

@@ -20,6 +20,8 @@ from .model import ModelEma
 from .moe import (
     EXPERT_SIZE,
     ROUTER_SIZE,
+    ROUTE_OBVIOUS,
+    ROUTE_SUBTLE,
     ImageRouter,
     routing_targets,
 )

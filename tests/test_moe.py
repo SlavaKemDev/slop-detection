@@ -11,7 +11,7 @@ from aic.moe import (
     HardRoutedMoE,
     routing_targets,
 )
-from aic.train_router import _loss, _sampler
+from aic.train_router import _loss, _routing_metrics, _sampler
 
 
 class FixedRouter(torch.nn.Module):
@@ -99,3 +99,22 @@ def test_router_loss_separates_fake_detection_from_expert_choice():
     assert parts["fake_loss"] < 0.1
     assert parts["expert_loss"] < 0.1
     assert logits.grad is not None
+
+
+def test_router_threshold_scoring_executes_both_expert_routes():
+    probability = torch.tensor([
+        [0.90, 0.05, 0.05],
+        [0.10, 0.80, 0.10],
+        [0.10, 0.10, 0.80],
+    ])
+    truth = torch.tensor([ROUTE_CLEAN, ROUTE_SUBTLE, ROUTE_OBVIOUS])
+    official_negative = torch.tensor([True, False, False])
+
+    metrics, prediction = _routing_metrics(
+        probability, truth, official_negative,
+        fake_threshold=0.5, obvious_threshold=0.5,
+    )
+
+    assert prediction.tolist() == truth.tolist()
+    assert metrics["router_score"] == 1.0
+    assert metrics["confusion"] == [[1, 0, 0], [0, 1, 0], [0, 0, 1]]

@@ -38,9 +38,41 @@ possible routes independently and enforces the internal 98-GFLOP ceiling.
 scripts/check_moe_budget.sh
 ```
 
-## Pipeline
+## Vast.ai / portable online run
 
-All experiment parameters live in `configs/moe_v6.yaml`.
+All experiment parameters live in `configs/moe_v6.yaml`; the shell command only
+selects a pipeline stage.  The portable config leaves dataset paths empty.  On
+the first train/calibration/holdout invocation the existing `slava-fix1`
+bootstrap code therefore downloads `train_stage1`, extracts it under `data/raw`
+and creates the metadata-only index under `data/index`.  All three operations
+are resumable/idempotent.  Allow roughly 90 GB of free disk during download and
+extraction.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+
+# Optional: without this variable training simply runs without Comet.
+export COMET_API_KEY='...'
+# export COMET_WORKSPACE='...'
+
+python -m aic.launch --config configs/moe_v6.yaml --stage budget
+python -m aic.launch --config configs/moe_v6.yaml --stage train
+python -m aic.launch --config configs/moe_v6.yaml --stage calibrate
+python -m aic.launch --config configs/moe_v6.yaml --stage holdout
+```
+
+The train stage records batch/epoch losses, learning rates, routing entropy,
+expert usage/death diagnostics, hard-top-1 validation metrics, area-bucket
+Dice, and the same fixed train/calibration images every epoch.  A resumed run
+reuses the Comet experiment key stored in `logs/slava-moe-v6/comet.json`.
+Checkpoint upload is opt-in: set `publishing.hf_repo` in YAML and provide
+`HF_WRITE_TOKEN`.  Large checkpoints are not uploaded to Comet unless
+`comet.comet_log_checkpoints` is enabled.
+
+The complete sequence may also be run with the convenience scripts:
 
 ```bash
 scripts/train_moe.sh
@@ -49,8 +81,19 @@ scripts/eval_moe.sh
 TEST_DATA=/path/to/test TEST_CSV=/path/to/test.csv scripts/predict_moe.sh
 ```
 
+## Existing HSE offline data
+
+`configs/moe_v6_hse.yaml` retains the explicit `/scratch/ws/aaturevich-aic`
+paths.  The SLURM scripts use that config and explicitly disable network-backed
+tracking.  This keeps compute nodes from attempting a dataset or pretrained
+weight download.
+
+```bash
+sbatch scripts/slurm/moe_v6_train.sbatch
+```
+
 The split is group-disjoint: train is used for gradient updates, calibration for
 checkpoint and threshold selection, and sealed holdout for one-shot evaluation.
 The same `deployment.json` is consumed by holdout and competition inference.
 
-No data download or training is triggered by imports or smoke tests.
+No data download or training is triggered by imports, dry runs, or smoke tests.

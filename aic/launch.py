@@ -11,10 +11,23 @@ from pathlib import Path
 import yaml
 
 
+BOOLEAN_OPTIONAL_ARGUMENTS = {
+    "channels_last",
+    "comet",
+    "positive_only_mask_loss",
+    "soft_mask",
+    "use_ema",
+}
+
+
 def _arguments(values: dict) -> list[str]:
     result: list[str] = []
     for key, value in values.items():
-        if value is None or value is False:
+        if value is None:
+            continue
+        if value is False:
+            if key in BOOLEAN_OPTIONAL_ARGUMENTS:
+                result.append("--no-" + key.replace("_", "-"))
             continue
         result.append("--" + key.replace("_", "-"))
         if value is True:
@@ -40,27 +53,44 @@ def parse_args() -> argparse.Namespace:
 def commands(config: dict) -> dict[str, list[str]]:
     data, paths = config["data"], config["paths"]
     run_root = Path(paths["run_root"])
-    common_data = {
-        "data": data["image_root"],
-        "mask_data": data["mask_root"],
-        "index": data["index"],
+    data_runtime = {
+        "project_root": paths.get("project_root", "."),
+        "data_root": paths.get("data_root", "data"),
+        "data": data.get("image_root"),
+        "mask_data": data.get("mask_root"),
+        "index": data.get("index"),
+        "no_auto_data": data.get("no_auto_data", False),
+        "download_workers": data.get("download_workers", 12),
+        "extract_workers": data.get("extract_workers", 8),
+        "prepare_workers": data.get("prepare_workers", 8),
+        "keep_archives": data.get("keep_archives", False),
+    }
+    split = {
         "augmentation_size": data["augmentation_size"],
         "val_ratio": data["val_ratio"],
         "holdout_ratio": data["holdout_ratio"],
         "stage1_neg_val_ratio": data["stage1_neg_val_ratio"],
         "stage1_neg_holdout_ratio": data["stage1_neg_holdout_ratio"],
+        "holdout_generators": data.get("holdout_generators"),
+        "no_src_negatives": data.get("no_src_negatives", False),
+        "src_negative_limit": data.get("src_negative_limit"),
     }
     train = {
-        **common_data,
+        **data_runtime,
+        **split,
         "out": str(run_root),
+        "log_dir": paths.get("log_dir"),
         "run_name": config["run_name"],
         **config["model"],
         **config["training"],
         **config["loss"],
         **config["routing"],
+        **config.get("comet", {}),
+        **config.get("publishing", {}),
     }
     frozen = {
-        **{key: value for key, value in common_data.items() if key != "augmentation_size"},
+        **data_runtime,
+        **{key: value for key, value in split.items() if key != "augmentation_size"},
         "checkpoint": str(run_root / "best.pth"),
         "batch_size": config["deployment"]["batch_size"],
         "num_workers": config["deployment"]["num_workers"],

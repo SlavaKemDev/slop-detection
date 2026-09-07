@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import torch
 from torch.utils.data import DataLoader
 
@@ -20,16 +21,30 @@ from .losses import SegmentationLoss
 from .model import ModelEma
 from .moe import (EXPERT_SIZE, MOE_ARCHITECTURE_VERSION, MOE_OBJECTIVE_VERSION,
                   NUM_EXPERTS, ROUTER_SIZE, SoftToHardMoE, build_moe)
+from .moe_monitoring import (log_fixed_samples, save_fixed_samples,
+                             select_fixed_samples, validation_slices)
 from .moe_training import RoutingScheduleConfig, moe_loss, schedule_at
+from .run_data import resolve_train_data
 from .sources import make_source
+from .tracking import CometTracker
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data", required=True)
-    parser.add_argument("--mask-data", required=True)
-    parser.add_argument("--index", required=True)
-    parser.add_argument("--out", required=True)
+    parser.add_argument("--project-root", default=".")
+    parser.add_argument("--data-root", default="data")
+    parser.add_argument("--data", default=None,
+                        help="explicit image root; omitted means auto-download")
+    parser.add_argument("--mask-data", default=None)
+    parser.add_argument("--index", default=None,
+                        help="explicit prepared index; omitted means auto-prepare")
+    parser.add_argument("--out", default=None)
+    parser.add_argument("--log-dir", default=None)
     parser.add_argument("--run-name", default="slava-moe-v6")
+    parser.add_argument("--download-workers", type=int, default=12)
+    parser.add_argument("--extract-workers", type=int, default=8)
+    parser.add_argument("--prepare-workers", type=int, default=8)
+    parser.add_argument("--keep-archives", action="store_true")
+    parser.add_argument("--no-auto-data", action="store_true")
     parser.add_argument("--num-experts", type=int, default=NUM_EXPERTS)
     parser.add_argument("--size", type=int, default=EXPERT_SIZE)
     parser.add_argument("--forensic-size", type=int, default=EXPERT_SIZE)
@@ -52,6 +67,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=8)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--neg-fraction", type=float, default=0.10)
+    parser.add_argument("--no-src-negatives", action="store_true")
+    parser.add_argument("--src-negative-limit", type=int, default=None)
     parser.add_argument("--small-boost", type=float, default=0.0)
     parser.add_argument("--aug-preset", default="mild_freq")
     parser.add_argument("--soft-mask", action=argparse.BooleanOptionalAction, default=True)
@@ -94,6 +111,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--hard-start-fraction", type=float, default=0.70)
     parser.add_argument("--hard-end-fraction", type=float, default=0.95)
     parser.add_argument("--resume", default=None)
+    parser.add_argument("--hf-repo", default=None)
+
+    parser.add_argument("--comet", action=argparse.BooleanOptionalAction, default=None,
+                        help="auto-enable when COMET_API_KEY is present")
+    parser.add_argument("--comet-project", default="aic-digital-detective")
+    parser.add_argument("--comet-workspace", default=None)
+    parser.add_argument("--comet-name", default=None)
+    parser.add_argument("--comet-mode", default="auto",
+                        choices=["auto", "online", "offline", "disabled"])
+    parser.add_argument("--comet-tags", nargs="*", default=[])
+    parser.add_argument("--comet-log-checkpoints", action="store_true")
+    parser.add_argument("--comet-samples-per-class", type=int, default=1)
     args = parser.parse_args()
 
     if args.num_experts != NUM_EXPERTS:
@@ -182,7 +211,8 @@ def _train_epoch(
     model, loader, criterion, optimizer, scheduler, scaler, device: str, amp_dtype,
     args: argparse.Namespace, schedule_config: RoutingScheduleConfig,
     total_optimizer_steps: int, optimizer_step: int,
-    running_usage: torch.Tensor, ema=None,
+    running_usage: torch.Tensor, ema=None, tracker: CometTracker | None = None,
+    epoch: int = 0,
 ) -> tuple[dict[str, float], int, torch.Tensor]:
     model.train()
     optimizer.zero_grad(set_to_none=True)
@@ -242,6 +272,20 @@ def _train_epoch(
             if ema is not None:
                 ema.update(model)
             local_step = math.ceil((batch_index + 1) / args.grad_accumulation)
+            if tracker is not None and (
+                    local_step % args.log_every == 0
+                    or local_step == min(4, steps_in_epoch)):
+                tracker.log_metrics(
+                    {f"train/{key}": value / batches for key, value in metrics.items()}
+                    | {
+                        "train/lr_router": optimizer.param_groups[0]["lr"],
+                        "train/lr_expert_encoder": optimizer.param_groups[1]["lr"],
+                        "train/lr_expert_rest": optimizer.param_groups[2]["lr"],
+                        "train/optimizer_progress": progress,
+                    },
+                    step=optimizer_step,
+                    epoch=epoch,
+                )
             if local_step % args.log_every == 0 or local_step == min(4, steps_in_epoch):
                 elapsed = time.time() - started
                 eta = elapsed / local_step * (steps_in_epoch - local_step)
@@ -264,13 +308,47 @@ def main() -> None:
     args = parse_args()
     set_seed(args.seed)
     torch.multiprocessing.set_sharing_strategy("file_system")
-    output = Path(args.out).expanduser().resolve()
-    output.mkdir(parents=True, exist_ok=True)
-    (output / "config.json").write_text(
-        json.dumps(vars(args), indent=2, ensure_ascii=False), encoding="utf-8"
+    resolved = resolve_train_data(
+        project_root=args.project_root,
+        data_root=args.data_root,
+        image_root=args.data,
+        mask_root=args.mask_data,
+        index_path=args.index,
+        no_auto_data=args.no_auto_data,
+        download_workers=args.download_workers,
+        extract_workers=args.extract_workers,
+        prepare_workers=args.prepare_workers,
+        keep_archives=args.keep_archives,
     )
+    args.data = str(resolved.image_root)
+    args.mask_data = str(resolved.mask_root)
+    args.index = str(resolved.index_path)
+    out_dir = (Path(args.out).expanduser().resolve() if args.out else
+               resolved.paths.checkpoints / args.run_name)
+    log_dir = (Path(args.log_dir).expanduser().resolve() if args.log_dir else
+               resolved.paths.logs / args.run_name)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    config_text = json.dumps(vars(args), indent=2, ensure_ascii=False)
+    (out_dir / "config.json").write_text(config_text, encoding="utf-8")
+    (log_dir / "config.json").write_text(config_text, encoding="utf-8")
 
-    index = build_index(args.index, seed=args.seed)
+    comet_mode = "online" if args.comet_mode == "auto" else args.comet_mode
+    tracker = CometTracker(
+        enabled=args.comet,
+        project_name=args.comet_project,
+        workspace=args.comet_workspace,
+        experiment_name=args.comet_name or args.run_name,
+        mode=comet_mode,
+        run_dir=log_dir,
+        tags=["moe", "soft-to-hard", "top1", "maxvit-576", *args.comet_tags],
+    )
+    tracker.log_parameters(vars(args))
+
+    index = build_index(
+        args.index, use_src_negatives=not args.no_src_negatives,
+        src_negative_limit=args.src_negative_limit, seed=args.seed,
+    )
     generators = ([item.strip() for item in args.holdout_generators.split(",") if item.strip()]
                   if args.holdout_generators else None)
     train_index, validation_index, holdout_index = make_three_way_split(
@@ -282,16 +360,15 @@ def main() -> None:
     if args.limit_train and len(train_index) > args.limit_train:
         train_index = train_index.sample(args.limit_train, random_state=args.seed).reset_index(drop=True)
     if args.limit_val and len(validation_index) > args.limit_val:
-        import pandas as pd
         per_kind = max(1, args.limit_val // validation_index["kind"].nunique())
         validation_index = pd.concat([
             part.sample(min(len(part), per_kind), random_state=args.seed)
             for _, part in validation_index.groupby("kind")
         ]).reset_index(drop=True)
-    train_index.to_csv(output / "train_split.csv", index=False)
-    validation_index.to_csv(output / "validation_split.csv", index=False)
+    train_index.to_csv(log_dir / "train_split.csv", index=False)
+    validation_index.to_csv(log_dir / "validation_split.csv", index=False)
     holdout_index[["group"]].drop_duplicates().to_csv(
-        output / "sealed_holdout_groups.csv", index=False
+        log_dir / "sealed_holdout_groups.csv", index=False
     )
     print(describe_three_way_split(train_index, validation_index, holdout_index), flush=True)
 
@@ -313,6 +390,22 @@ def main() -> None:
             interpolation=preprocessing["interpolation"], seed=args.seed,
         ),
     )
+    fixed_samples = select_fixed_samples(
+        train_index, validation_index, args.comet_samples_per_class, args.seed
+    )
+    save_fixed_samples(fixed_samples, log_dir)
+    sample_datasets: dict[str, ManipulationDataset] = {}
+    if tracker.enabled and fixed_samples:
+        sample_datasets = {
+            "train": ManipulationDataset(
+                train_index, image_source, mask_source,
+                DatasetConfig(
+                    size=args.size, forensic_size=args.forensic_size, train=False,
+                    interpolation=preprocessing["interpolation"], seed=args.seed,
+                ),
+            ),
+            "calibration": validation_dataset,
+        }
     sampler = make_balanced_sampler(
         train_index, args.neg_fraction, args.seed, args.epoch_samples,
         small_boost=args.small_boost,
@@ -393,7 +486,11 @@ def main() -> None:
         running_usage = checkpoint.get("running_usage", running_usage.cpu()).to(device)
         best_aic = max((float(row["aic"]) for row in history), default=-1.0)
 
-    print(f"device={device}, amp={amp_dtype}, {memory_report('после MoE')}", flush=True)
+    print(
+        f"device={device}, amp={amp_dtype}, checkpoints={out_dir}, logs={log_dir}, "
+        f"{memory_report('после MoE')}",
+        flush=True,
+    )
     thresholds = np.round(np.arange(0.05, 0.951, 0.01), 3)
     for epoch in range(start_epoch, args.epochs + 1):
         started = time.time()
@@ -401,6 +498,7 @@ def main() -> None:
             model, train_loader, criterion, optimizer, scheduler, scaler,
             device, amp_dtype, args, schedule_config,
             total_optimizer_steps, optimizer_step, running_usage, ema,
+            tracker=tracker, epoch=epoch,
         )
         evaluation_model = ema.module if ema is not None else model
         stats = collect_val_stats(
@@ -408,14 +506,25 @@ def main() -> None:
             kind=validation_index["kind"].to_numpy(), channels_last=args.channels_last,
         )
         best = tune_thresholds(stats)
+        best.update(validation_slices(stats, best, validation_index))
         routes = _router_metrics(
             evaluation_model, validation_loader, device, amp_dtype, args.channels_last
+        )
+        log_fixed_samples(
+            evaluation_model, sample_datasets, fixed_samples, tracker,
+            device=device, amp_dtype=amp_dtype, channels_last=args.channels_last,
+            epoch=epoch, best=best,
         )
         record = {
             "epoch": epoch, **losses, **best, **routes,
             "seconds": round(time.time() - started, 1),
         }
         history.append(record)
+        tracker.log_metrics(
+            {f"epoch/{key}": value for key, value in record.items()
+             if isinstance(value, (int, float))},
+            epoch=epoch,
+        )
         print(json.dumps(record, ensure_ascii=False), flush=True)
         state = {
             "architecture_version": MOE_ARCHITECTURE_VERSION,
@@ -434,18 +543,54 @@ def main() -> None:
             "args": vars(args),
             "best": best,
         }
-        torch.save(state, output / "last.pth")
+        torch.save(state, out_dir / "last.pth")
         if float(best["aic"]) > best_aic:
             best_aic = float(best["aic"])
-            torch.save(state, output / "best.pth")
-            (output / "best.json").write_text(
+            torch.save(state, out_dir / "best.pth")
+            (out_dir / "best.json").write_text(
                 json.dumps({**best, **routes}, indent=2, ensure_ascii=False),
                 encoding="utf-8",
             )
-        (output / "history.json").write_text(
+            np.savez_compressed(
+                out_dir / "validation_stats.npz",
+                thresholds=stats.thresholds, dice=stats.dice, area=stats.area,
+                label=stats.label, cls_prob=stats.cls_prob, kind=stats.kind,
+            )
+        (out_dir / "history.json").write_text(
             json.dumps(history, indent=2, ensure_ascii=False), encoding="utf-8"
         )
-    print(f"лучший hard top-1 validation AIC: {best_aic:.5f}", flush=True)
+    if (out_dir / "best.json").is_file():
+        tracker.log_asset(out_dir / "best.json")
+        tracker.log_asset(out_dir / "history.json")
+        tracker.log_asset(out_dir / "validation_stats.npz")
+    if args.comet_log_checkpoints and (out_dir / "best.pth").is_file():
+        tracker.log_asset(out_dir / "best.pth", name=f"{args.run_name}-best.pth")
+    tracker.end()
+    print(
+        f"лучший hard top-1 validation AIC: {best_aic:.5f}; "
+        f"checkpoint: {out_dir / 'best.pth'}",
+        flush=True,
+    )
+    if args.hf_repo:
+        _upload(out_dir, args.hf_repo)
+
+
+def _upload(out_dir: Path, repository: str) -> None:
+    import os
+
+    token = os.environ.get("HF_WRITE_TOKEN")
+    if not token:
+        print("HF_WRITE_TOKEN not found; checkpoint upload skipped", flush=True)
+        return
+    try:
+        from huggingface_hub import HfApi
+        api = HfApi(token=token)
+        api.create_repo(repository, private=True, exist_ok=True)
+        api.upload_folder(
+            folder_path=str(out_dir), repo_id=repository, path_in_repo=out_dir.name
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"HuggingFace upload failed: {type(exc).__name__}: {exc}", flush=True)
 
 
 if __name__ == "__main__":

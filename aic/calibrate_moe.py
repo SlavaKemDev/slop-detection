@@ -16,14 +16,24 @@ from .index import build_index, describe_three_way_split, make_three_way_split
 from .moe import EXPERT_NAMES, EXPERT_SIZE
 from .moe_policy import DeploymentPolicy
 from .predict_moe import load_model
+from .run_data import resolve_train_data
 from .sources import make_source
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data", required=True)
-    parser.add_argument("--mask-data", required=True)
-    parser.add_argument("--index", required=True)
+    parser.add_argument("--project-root", default=".")
+    parser.add_argument("--data-root", default="data")
+    parser.add_argument("--data", default=None)
+    parser.add_argument("--mask-data", default=None)
+    parser.add_argument("--index", default=None)
+    parser.add_argument("--download-workers", type=int, default=12)
+    parser.add_argument("--extract-workers", type=int, default=8)
+    parser.add_argument("--prepare-workers", type=int, default=8)
+    parser.add_argument("--keep-archives", action="store_true")
+    parser.add_argument("--no-auto-data", action="store_true")
+    parser.add_argument("--no-src-negatives", action="store_true")
+    parser.add_argument("--src-negative-limit", type=int, default=None)
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--val-ratio", type=float, default=0.06)
@@ -56,9 +66,27 @@ def _route_counts(model, loader, device: str, amp_dtype, channels_last: bool) ->
 def main() -> None:
     args = parse_args()
     set_seed(args.seed)
+    resolved = resolve_train_data(
+        project_root=args.project_root,
+        data_root=args.data_root,
+        image_root=args.data,
+        mask_root=args.mask_data,
+        index_path=args.index,
+        no_auto_data=args.no_auto_data,
+        download_workers=args.download_workers,
+        extract_workers=args.extract_workers,
+        prepare_workers=args.prepare_workers,
+        keep_archives=args.keep_archives,
+    )
+    args.data = str(resolved.image_root)
+    args.mask_data = str(resolved.mask_root)
+    args.index = str(resolved.index_path)
     output = Path(args.out).expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
-    index = build_index(args.index, seed=args.seed)
+    index = build_index(
+        args.index, use_src_negatives=not args.no_src_negatives,
+        src_negative_limit=args.src_negative_limit, seed=args.seed,
+    )
     generators = ([item.strip() for item in args.holdout_generators.split(",") if item.strip()]
                   if args.holdout_generators else None)
     train, calibration, holdout = make_three_way_split(

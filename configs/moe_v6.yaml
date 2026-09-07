@@ -1,14 +1,26 @@
 run_name: slava-moe-v6
 
 paths:
-  run_root: /scratch/ws/aaturevich-aic/runs/slava-moe-v6
-  calibration_out: /scratch/ws/aaturevich-aic/runs/slava-moe-v6/calibration
-  holdout_out: /scratch/ws/aaturevich-aic/runs/slava-moe-v6/holdout
+  project_root: .
+  data_root: data
+  run_root: checkpoints/slava-moe-v6
+  log_dir: logs/slava-moe-v6
+  calibration_out: checkpoints/slava-moe-v6/calibration
+  holdout_out: checkpoints/slava-moe-v6/holdout
 
 data:
-  image_root: /scratch/ws/aaturevich-aic/data_native
-  mask_root: /scratch/ws/aaturevich-aic/data
-  index: /scratch/ws/aaturevich-aic/work/meta/train_full.csv
+  # Leave these null for the portable online recipe. The first stage downloads
+  # and extracts train_stage1, then creates the metadata-only index idempotently.
+  image_root: null
+  mask_root: null
+  index: null
+  no_auto_data: false
+  download_workers: 12
+  extract_workers: 8
+  prepare_workers: 8
+  keep_archives: false
+  no_src_negatives: false
+  src_negative_limit: null
   augmentation_size: 1024
   val_ratio: 0.06
   holdout_ratio: 0.06
@@ -74,6 +86,21 @@ routing:
   sharpness_end_fraction: 0.85
   hard_start_fraction: 0.70
   hard_end_fraction: 0.95
+
+comet:
+  # null means auto-enable only when COMET_API_KEY is set.
+  comet: null
+  comet_project: aic-digital-detective
+  comet_workspace: null
+  comet_name: slava-moe-v6
+  comet_mode: auto
+  comet_tags: [vast-ai, rtx-4090, moe-v6]
+  comet_log_checkpoints: false
+  comet_samples_per_class: 1
+
+publishing:
+  # Set both this value and HF_WRITE_TOKEN to upload run artifacts after train.
+  hf_repo: null
 
 deployment:
   strict_ceiling_gflops: 98.0

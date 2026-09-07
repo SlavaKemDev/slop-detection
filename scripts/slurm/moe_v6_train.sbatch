@@ -28,4 +28,4 @@ test -d "$workspace/data_native/stage1/train/img"
 test -d "$workspace/data/stage1/train/mask"
 
 srun --ntasks=1 --cpus-per-task="${SLURM_CPUS_PER_TASK:-8}" \
-  "$python_bin" -m aic.launch --config configs/moe_v6.yaml --stage train
+  "$python_bin" -m aic.launch --config configs/moe_v6_hse.yaml --stage train

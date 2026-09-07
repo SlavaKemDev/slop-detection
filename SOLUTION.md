@@ -69,3 +69,20 @@ calibration. Holdout uses the identical hard graph and policy, without tuning.
 Dense training FLOPs are reported for transparency but are not used to claim
 inference compliance. Every possible top-1 route must independently pass the
 strict counter.
+
+## Portable data and experiment tracking
+
+The portable `configs/moe_v6.yaml` uses the proven `slava-fix1` bootstrap path:
+it downloads and extracts the official train archive only when the prepared
+dataset is absent, then builds a metadata index without resaving image pixels.
+Explicit image, mask and index paths remain supported by
+`configs/moe_v6_hse.yaml` for the offline cluster copy.  Training, calibration
+and holdout all resolve the same data contract and rebuild the same
+group-disjoint split with the same source-negative settings.
+
+Comet ML is optional and auto-enabled by `COMET_API_KEY`.  It receives the full
+resolved configuration, optimizer-step training losses and learning rates,
+epoch metrics for the actual hard-top-1 validation graph, route probabilities
+and shares, expert-death/uncertainty diagnostics, Dice by GT-area bucket, and
+fixed qualitative train/calibration examples.  Local JSON/CSV/NPZ/checkpoint
+artifacts remain the source of truth if tracking is disabled or unavailable.

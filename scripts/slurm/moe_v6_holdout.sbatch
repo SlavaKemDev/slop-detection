@@ -25,4 +25,4 @@ ulimit -n 65536 2>/dev/null || true
 test -f "$workspace/runs/slava-moe-v6/calibration/deployment.json"
 
 srun --ntasks=1 --cpus-per-task="${SLURM_CPUS_PER_TASK:-8}" \
-  "$python_bin" -m aic.launch --config configs/moe_v6.yaml --stage holdout
+  "$python_bin" -m aic.launch --config configs/moe_v6_hse.yaml --stage holdout

@@ -19,6 +19,7 @@ class CometTracker:
         mode: str,
         run_dir: Path,
         tags: list[str] | None = None,
+        resume_existing: bool = False,
     ) -> None:
         self.experiment: Any | None = None
         self.run_dir = run_dir
@@ -37,7 +38,7 @@ class CometTracker:
 
         state_path = run_dir / "comet.json"
         previous_key = None
-        if state_path.is_file():
+        if resume_existing and state_path.is_file():
             previous_key = json.loads(state_path.read_text(encoding="utf-8")).get("experiment_key")
         online = mode != "offline"
         if not online:

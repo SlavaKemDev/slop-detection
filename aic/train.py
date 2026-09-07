@@ -531,6 +531,7 @@ def main() -> None:
         mode=comet_mode,
         run_dir=log_dir,
         tags=["maxvit-576", "combined", *args.comet_tags],
+        resume_existing=bool(args.resume),
     )
     tracker.log_parameters(vars(args))
 

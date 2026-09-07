@@ -6,6 +6,7 @@ import json
 import sys
 import tempfile
 import threading
+import types
 from pathlib import Path
 from unittest.mock import patch
 
@@ -28,6 +29,7 @@ from aic.moe_policy import DeploymentPolicy, postprocess_probability
 from aic.moe_training import (RoutingScheduleConfig, moe_loss,
                               routing_regularizers, schedule_at)
 from aic.run_data import resolve_train_data
+from aic.tracking import CometTracker
 from aic.train_moe import parse_args as parse_training_args
 
 
@@ -171,6 +173,60 @@ def main() -> None:
         assert part.read_bytes() == b"abcdefghij"
         assert requested_ranges == ["bytes=0-9", "bytes=3-9"]
         assert progress.total == 10
+
+        class FakeExperiment:
+            def set_name(self, _):
+                pass
+
+            def add_tag(self, _):
+                pass
+
+            def get_key(self):
+                return "new-key"
+
+            def end(self):
+                pass
+
+        starts = []
+
+        def fake_start(**kwargs):
+            starts.append(kwargs)
+            return FakeExperiment()
+
+        comet_dir = root / "comet-fresh"
+        comet_dir.mkdir()
+        (comet_dir / "comet.json").write_text(
+            json.dumps({"experiment_key": "stale-key"}), encoding="utf-8"
+        )
+        fake_comet = types.SimpleNamespace(start=fake_start)
+        with (
+            patch.dict(sys.modules, {"comet_ml": fake_comet}),
+            patch.dict("os.environ", {"COMET_API_KEY": "fake"}),
+        ):
+            tracker = CometTracker(
+                enabled=True, project_name="test", workspace=None,
+                experiment_name="fresh", mode="online", run_dir=comet_dir,
+                resume_existing=False,
+            )
+            tracker.end()
+        assert "experiment_key" not in starts[-1]
+
+        resume_dir = root / "comet-resume"
+        resume_dir.mkdir()
+        (resume_dir / "comet.json").write_text(
+            json.dumps({"experiment_key": "resume-key"}), encoding="utf-8"
+        )
+        with (
+            patch.dict(sys.modules, {"comet_ml": fake_comet}),
+            patch.dict("os.environ", {"COMET_API_KEY": "fake"}),
+        ):
+            tracker = CometTracker(
+                enabled=True, project_name="test", workspace=None,
+                experiment_name="resume", mode="online", run_dir=resume_dir,
+                resume_existing=True,
+            )
+            tracker.end()
+        assert starts[-1]["experiment_key"] == "resume-key"
 
     image = torch.rand(2, 3, 8, 8)
     experts = [CountingExpert(1.0), CountingExpert(2.0), CountingExpert(3.0)]

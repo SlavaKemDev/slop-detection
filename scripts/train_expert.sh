@@ -19,6 +19,7 @@ python -m aic.train \
   --no-decoder-attention --no-image-classifier --cls-weight 0 \
   --expert-role "$role" --subtle-max-area 0.12 --obvious-min-area 0.04 \
   --expert-route-area 0.08 \
+  --val-route-manifest /scratch/ws/aaturevich-aic/runs/slava-moe-v6/router/calibration_routes.csv \
   --epochs 12 --batch-size 12 --epoch-samples 50000 \
   --lr 2e-4 --encoder-lr-scale 0.2 --weight-decay 0.01 \
   --warmup-ratio 0.05 --lr-schedule cosine --neg-fraction 0.10 \

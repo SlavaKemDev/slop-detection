@@ -10,7 +10,7 @@
 - отдельный ненормализованный forensic view 576×576;
 - SRM + Bayar признаки с fusion в последний decoder stage;
 - soft masks, BCE + Dice + Lovász, deep supervision и boundary loss;
-- group-disjoint split и FPR только по official `stage1_neg`;
+- group-disjoint train/calibration/holdout и FPR только по official `stage1_neg`;
 - EMA и точный resize вероятностей до native resolution перед threshold.
 
 Полный v5 checkpoint перенести нельзя: decoder channels изменены с
@@ -47,8 +47,25 @@ image classifier.
 
 - subtle train: все negative и positive с площадью до 12%;
 - obvious train: все negative и positive с площадью от 4%;
-- validation для каждого эксперта остаётся полным и не фильтруется;
+- calibration для каждого эксперта остаётся полным и не фильтруется;
 - перекрытие 4–12% защищает от неточной маршрутизации около 8%.
+
+Router обучается первым и сохраняет свои решения на calibration split. При
+выборе checkpoint эксперта используются только positive, которые frozen router
+фактически отправил этому эксперту. GT-area route остаётся обучающим prior для
+специализации, но больше не изображает идеальный router при model selection.
+
+## Calibration и holdout
+
+После фиксации трёх моделей `aic.calibrate_moe` один раз считает на calibration
+counterfactual outputs обоих экспертов. Это допустимый offline dense pass: он не
+является deployed inference. Coordinate search максимизирует полный AIC по шести
+параметрам: двум router thresholds, двум pixel thresholds и двум min-area.
+
+Выбранная policy сохраняется в `deployment.json`. `aic.eval_moe` не подбирает на
+holdout ни одного значения и исполняет реальный top-1 route. Predictor обязан
+читать тот же `deployment.json`; resize, route-specific threshold и min-area
+реализованы одной общей функцией.
 
 ## Инференс
 
@@ -57,8 +74,8 @@ Router всегда исполняется первым. Если `P(fake)` ни
 `obvious` выбирают ровно один эксперт. Второй эксперт не исполняется.
 
 Для resource validation предусмотрен `forced_route`, но submission predictor его
-не использует. Validation через `aic.eval_moe` проходит тот же hard-routed graph,
-что и submission, и не добавляет скрытый второй classifier gate.
+не использует. Holdout через `aic.eval_moe` проходит тот же hard-routed graph и
+тот же native-resolution postprocessing, что и submission.
 
 ## Ресурсный контракт
 

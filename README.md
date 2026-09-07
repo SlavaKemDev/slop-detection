@@ -52,7 +52,9 @@ Tensor MaxViT и forensic view имеют размер 576×576; router умен
 - `aic/moe.py` — router, hard routing и сборка двух экспертов;
 - `aic/train_router.py` — независимое обучение router;
 - `aic/train.py` — обучение одного `subtle` или `obvious` эксперта;
-- `aic/eval_moe.py` — validation полного реально исполняемого маршрута;
+- `aic/calibrate_moe.py` — совместная калибровка frozen router и экспертов;
+- `aic/eval_moe.py` — одноразовая оценка frozen policy на holdout;
+- `aic/moe_policy.py` — единый validation/test postprocessing contract;
 - `aic/predict_moe.py` — submission inference;
 - `aic/moe_flops.py` — fail-fast resource gate;
 - `configs/moe_v6.yaml` — единый зафиксированный контракт;
@@ -66,20 +68,33 @@ Tensor MaxViT и forensic view имеют размер 576×576; router умен
 scripts/check_moe_budget.sh
 ```
 
-После этого три независимых обучения можно запускать параллельно:
+Затем обучается router. Он сохраняет реальные решения на calibration split:
 
 ```bash
 scripts/train_router.sh
+```
+
+После фиксации router два эксперта можно обучать параллельно. Для выбора их
+checkpoint используются предсказанные, а не GT-маршруты:
+
+```bash
 scripts/train_expert.sh subtle
 scripts/train_expert.sh obvious
 ```
 
-Затем полный validation и submission:
+Далее policy калибруется на calibration, один раз проверяется на нетронутом
+holdout и без изменений применяется к competition test:
 
 ```bash
+scripts/calibrate_moe.sh
 scripts/eval_moe.sh
 TEST_DATA=/path/to/test TEST_CSV=/path/to/test.csv scripts/predict_moe.sh
 ```
+
+Разбиение строго group-disjoint: `train` используется для gradient updates,
+`calibration` — для checkpoint/threshold selection, `holdout` — только для
+финальной оценки. `deployment.json` является обязательным входом и holdout, и
+submission; ручных test defaults для порогов больше нет.
 
 Ни обучение, ни скачивание данных автоматически не запускаются при импорте или
 resource check. Конкурсный test читается только `predict_moe.py`.

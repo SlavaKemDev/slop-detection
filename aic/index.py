@@ -159,6 +159,67 @@ def split_index(
     return index[~is_val].reset_index(drop=True), index[is_val].reset_index(drop=True)
 
 
+def split_index_three_way(
+    index: pd.DataFrame,
+    val_ratio: float = 0.06,
+    holdout_ratio: float = 0.06,
+    seed: int = 42,
+    stage1_neg_val_ratio: float = 0.20,
+    stage1_neg_holdout_ratio: float = 0.20,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Group-disjoint train/calibration/holdout split.
+
+    ``calibration`` may be used for checkpoint and deployment-policy selection.
+    ``holdout`` must remain untouched until every weight and threshold is frozen.
+    Ratios are fractions of the original group pool, not of the remainder.
+    """
+    for name, value in (
+        ("val_ratio", val_ratio),
+        ("holdout_ratio", holdout_ratio),
+        ("stage1_neg_val_ratio", stage1_neg_val_ratio),
+        ("stage1_neg_holdout_ratio", stage1_neg_holdout_ratio),
+    ):
+        if not 0 <= value < 1:
+            raise ValueError(f"{name} must be in [0, 1)")
+    if val_ratio + holdout_ratio >= 1:
+        raise ValueError("val_ratio + holdout_ratio must be below one")
+    if stage1_neg_val_ratio + stage1_neg_holdout_ratio >= 1:
+        raise ValueError("stage1 negative calibration + holdout ratios must be below one")
+
+    rng = np.random.default_rng(seed)
+    negative_groups = set(index.loc[index["kind"] == "stage1_neg", "group"].unique())
+    all_groups = np.asarray(index["group"].unique(), dtype=object)
+    pools = (
+        (np.asarray([g for g in all_groups if g in negative_groups], dtype=object),
+         stage1_neg_val_ratio, stage1_neg_holdout_ratio),
+        (np.asarray([g for g in all_groups if g not in negative_groups], dtype=object),
+         val_ratio, holdout_ratio),
+    )
+
+    calibration_groups: set[str] = set()
+    holdout_groups: set[str] = set()
+    for pool, calibration_ratio, final_ratio in pools:
+        if len(pool) == 0:
+            continue
+        shuffled = pool[rng.permutation(len(pool))]
+        n_calibration = max(1, int(len(pool) * calibration_ratio)) \
+            if calibration_ratio > 0 else 0
+        n_holdout = max(1, int(len(pool) * final_ratio)) if final_ratio > 0 else 0
+        if n_calibration + n_holdout >= len(pool):
+            raise ValueError("split ratios leave no training group in a stratum")
+        holdout_groups.update(shuffled[:n_holdout].tolist())
+        calibration_groups.update(
+            shuffled[n_holdout:n_holdout + n_calibration].tolist()
+        )
+
+    is_calibration = index["group"].isin(calibration_groups)
+    is_holdout = index["group"].isin(holdout_groups)
+    train = index[~is_calibration & ~is_holdout].reset_index(drop=True)
+    calibration = index[is_calibration].reset_index(drop=True)
+    holdout = index[is_holdout].reset_index(drop=True)
+    return train, calibration, holdout
+
+
 def filter_train_groups(
     train: pd.DataFrame, requested_groups: list[str]
 ) -> pd.DataFrame:
@@ -216,6 +277,32 @@ def split_by_generator(
     return train, validation
 
 
+def make_three_way_split(
+    index: pd.DataFrame,
+    *,
+    val_ratio: float = 0.06,
+    holdout_ratio: float = 0.06,
+    seed: int = 42,
+    stage1_neg_val_ratio: float = 0.20,
+    stage1_neg_holdout_ratio: float = 0.20,
+    holdout_generators: list[str] | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Create the one canonical split used by every MoE component."""
+    if not holdout_generators:
+        return split_index_three_way(
+            index, val_ratio, holdout_ratio, seed,
+            stage1_neg_val_ratio, stage1_neg_holdout_ratio,
+        )
+    remaining, holdout = split_by_generator(
+        index, holdout_generators, holdout_ratio, seed,
+        stage1_neg_holdout_ratio,
+    )
+    train, calibration = split_index(
+        remaining, val_ratio, seed + 1, stage1_neg_val_ratio
+    )
+    return train, calibration, holdout
+
+
 def describe_split(train: pd.DataFrame, val: pd.DataFrame) -> str:
     lines = []
     for name, part in (("train", train), ("val", val)):
@@ -227,6 +314,30 @@ def describe_split(train: pd.DataFrame, val: pd.DataFrame) -> str:
         )
     overlap = set(train["group"]) & set(val["group"])
     lines.append(f"пересечение групп: {len(overlap)}")
+    return "\n".join(lines)
+
+
+def describe_three_way_split(
+    train: pd.DataFrame, calibration: pd.DataFrame, holdout: pd.DataFrame
+) -> str:
+    """Describe sizes and assert that no related group crosses a boundary."""
+    lines = []
+    parts = (("train", train), ("calibration", calibration), ("holdout", holdout))
+    for name, part in parts:
+        counts = part["kind"].value_counts().to_dict()
+        lines.append(
+            f"{name}: всего={len(part)} "
+            f"positive={int((part['label'] == 1).sum())} "
+            f"negative={int((part['label'] == 0).sum())} {counts}"
+        )
+    overlaps = {
+        "train/calibration": set(train["group"]) & set(calibration["group"]),
+        "train/holdout": set(train["group"]) & set(holdout["group"]),
+        "calibration/holdout": set(calibration["group"]) & set(holdout["group"]),
+    }
+    lines.extend(f"пересечение {name}: {len(groups)}" for name, groups in overlaps.items())
+    if any(overlaps.values()):
+        raise ValueError("three-way split contains overlapping groups")
     return "\n".join(lines)
 
 

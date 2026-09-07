@@ -15,7 +15,7 @@ from torch.utils.data import DataLoader, WeightedRandomSampler
 
 from .data import RouterDataset
 from .engine import cosine_scheduler_with_warmup, seed_worker, set_seed
-from .index import build_index, describe_split, split_by_generator, split_index
+from .index import build_index, describe_three_way_split, make_three_way_split
 from .model import ModelEma
 from .moe import (
     EXPERT_SIZE,
@@ -52,6 +52,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=8)
     parser.add_argument("--epoch-samples", type=int, default=60_000)
     parser.add_argument("--val-ratio", type=float, default=0.06)
+    parser.add_argument("--holdout-ratio", type=float, default=0.06)
+    parser.add_argument("--stage1-neg-val-ratio", type=float, default=0.20)
+    parser.add_argument("--stage1-neg-holdout-ratio", type=float, default=0.20)
     parser.add_argument("--holdout-generators", default=None)
     parser.add_argument("--aug-preset", default="mild_freq")
     parser.add_argument("--seed", type=int, default=42)
@@ -116,7 +119,8 @@ def _loss(
 
 @torch.no_grad()
 def _validate(model, loader, targets: torch.Tensor, kinds: np.ndarray,
-              args: argparse.Namespace, device: str, amp_dtype) -> dict[str, object]:
+              args: argparse.Namespace, device: str, amp_dtype
+              ) -> tuple[dict[str, object], torch.Tensor, torch.Tensor]:
     model.eval()
     predictions = []
     probabilities = []
@@ -147,7 +151,7 @@ def _validate(model, loader, targets: torch.Tensor, kinds: np.ndarray,
     confusion = torch.zeros(3, 3, dtype=torch.long)
     for actual, predicted in zip(truth, prediction):
         confusion[actual, predicted] += 1
-    return {
+    metrics = {
         "router_score": score,
         "fake_recall": fake_recall,
         "clean_specificity": clean_specificity,
@@ -155,6 +159,7 @@ def _validate(model, loader, targets: torch.Tensor, kinds: np.ndarray,
         "mean_p_clean": float(probability[:, 0].mean()),
         "confusion": confusion.tolist(),
     }
+    return metrics, prediction, probability
 
 
 def main() -> None:
@@ -167,14 +172,20 @@ def main() -> None:
     )
 
     full_index = build_index(args.index, seed=args.seed)
-    if args.holdout_generators:
-        names = [value.strip() for value in args.holdout_generators.split(",") if value.strip()]
-        train_index, val_index = split_by_generator(full_index, names, args.val_ratio, args.seed)
-    else:
-        train_index, val_index = split_index(full_index, args.val_ratio, args.seed)
-    print(describe_split(train_index, val_index), flush=True)
+    names = ([value.strip() for value in args.holdout_generators.split(",") if value.strip()]
+             if args.holdout_generators else None)
+    train_index, val_index, holdout_index = make_three_way_split(
+        full_index, val_ratio=args.val_ratio, holdout_ratio=args.holdout_ratio,
+        seed=args.seed, stage1_neg_val_ratio=args.stage1_neg_val_ratio,
+        stage1_neg_holdout_ratio=args.stage1_neg_holdout_ratio,
+        holdout_generators=names,
+    )
+    print(describe_three_way_split(train_index, val_index, holdout_index), flush=True)
     train_index.to_csv(output / "train_split.csv", index=False)
     val_index.to_csv(output / "val_split.csv", index=False)
+    holdout_index[["group"]].drop_duplicates().to_csv(
+        output / "sealed_holdout_groups.csv", index=False
+    )
 
     source = make_source(args.data)
     mask_source = make_source(args.mask_data)
@@ -223,7 +234,10 @@ def main() -> None:
                 checkpoint.get("component") != "router"):
             raise ValueError("incompatible router checkpoint")
         saved = checkpoint.get("args", {})
-        for key in ("router_size", "image_size", "subtle_threshold"):
+        for key in (
+            "router_size", "image_size", "subtle_threshold", "val_ratio",
+            "holdout_ratio", "stage1_neg_val_ratio", "stage1_neg_holdout_ratio",
+        ):
             if saved.get(key) != getattr(args, key):
                 raise ValueError(f"router resume changes {key}")
         model.load_state_dict(checkpoint["model"])
@@ -269,7 +283,7 @@ def main() -> None:
         for key in running:
             running[key] /= max(1, len(train_loader))
 
-        metrics = _validate(
+        metrics, route_prediction, route_probability = _validate(
             ema.module if ema is not None else model, val_loader, val_targets,
             val_index["kind"].to_numpy(), args, device, amp_dtype,
         )
@@ -294,6 +308,13 @@ def main() -> None:
         if float(metrics["router_score"]) > best_score:
             best_score = float(metrics["router_score"])
             torch.save(state, output / "best.pth")
+            route_manifest = val_index[["img_path", "group", "label", "kind"]].copy()
+            route_manifest["predicted_route"] = route_prediction.numpy()
+            probabilities = route_probability.numpy()
+            route_manifest["p_clean"] = probabilities[:, 0]
+            route_manifest["p_subtle"] = probabilities[:, 1]
+            route_manifest["p_obvious"] = probabilities[:, 2]
+            route_manifest.to_csv(output / "calibration_routes.csv", index=False)
             (output / "best.json").write_text(
                 json.dumps(metrics, indent=2, ensure_ascii=False), encoding="utf-8"
             )

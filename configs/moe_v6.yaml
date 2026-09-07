@@ -2,7 +2,8 @@ run_name: slava-moe-v6
 
 paths:
   run_root: /scratch/ws/aaturevich-aic/runs/slava-moe-v6
-  validation_out: /scratch/ws/aaturevich-aic/runs/slava-moe-v6/validation
+  calibration_out: /scratch/ws/aaturevich-aic/runs/slava-moe-v6/calibration
+  holdout_out: /scratch/ws/aaturevich-aic/runs/slava-moe-v6/holdout
 
 # Native files and augmentations stay at 1024, matching the best v5 protocol.
 data:
@@ -11,6 +12,9 @@ data:
   index: /scratch/ws/aaturevich-aic/work/meta/train_full.csv
   augmentation_size: 1024
   val_ratio: 0.06
+  holdout_ratio: 0.06
+  stage1_neg_val_ratio: 0.20
+  stage1_neg_holdout_ratio: 0.20
 
 router:
   image_size: 576
@@ -40,6 +44,7 @@ experts:
     no_image_classifier: true
     cls_weight: 0.0
     expert_route_area: 0.08
+    val_route_manifest: /scratch/ws/aaturevich-aic/runs/slava-moe-v6/router/calibration_routes.csv
     epochs: 12
     batch_size: 12
     epoch_samples: 50000
@@ -67,6 +72,4 @@ experts:
 deployment:
   strict_ceiling_gflops: 98.0
   competition_limit_gflops: 100.0
-  pixel_threshold: 0.50
-  min_area: 0.0
   batch_size: 1

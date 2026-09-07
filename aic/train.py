@@ -20,14 +20,14 @@ from .engine import (aic_from_stats, collect_val_stats, cosine_scheduler_with_wa
                      seed_worker, set_seed, train_one_epoch, tune_thresholds)
 from .index import (
     build_index,
-    describe_split,
+    describe_three_way_split,
     filter_train_groups,
     filter_expert_training,
-    split_by_generator,
-    split_index,
+    make_three_way_split,
 )
 from .losses import SegmentationLoss
 from .model import ModelEma, build_model
+from .moe import ROUTE_OBVIOUS, ROUTE_SUBTLE
 from .paths import ProjectPaths
 from .prepare import prepare_index
 from .sources import make_source
@@ -97,6 +97,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--obvious-min-area", type=float, default=0.04)
     parser.add_argument("--expert-route-area", type=float, default=0.08,
                         help="deployed subtle/obvious boundary for checkpoint selection")
+    parser.add_argument("--val-route-manifest", default=None,
+                        help="router predictions on calibration; required for MoE experts")
 
     parser.add_argument("--epochs", type=int, default=12)
     parser.add_argument("--batch-size", type=int, default=12)
@@ -116,6 +118,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--src-negative-limit", type=int, default=None)
     parser.add_argument("--small-boost", type=float, default=0.0)
     parser.add_argument("--val-ratio", type=float, default=0.06)
+    parser.add_argument("--holdout-ratio", type=float, default=0.06)
+    parser.add_argument("--stage1-neg-val-ratio", type=float, default=0.20)
+    parser.add_argument("--stage1-neg-holdout-ratio", type=float, default=0.20)
     parser.add_argument("--holdout-generators", default=None)
 
     parser.add_argument("--cls-weight", type=float, default=0.5)
@@ -168,6 +173,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("standalone MoE experts require --no-image-classifier")
     if args.expert_role != "general" and args.init_from:
         parser.error("MoE experts are trained from pretrained encoder weights; use only --resume")
+    if args.expert_role != "general" and not args.val_route_manifest:
+        parser.error("MoE experts require --val-route-manifest from the frozen router")
     if not args.obvious_min_area < args.expert_route_area < args.subtle_max_area:
         parser.error("expert route boundary must lie inside the train overlap")
     try:
@@ -274,8 +281,8 @@ def _validation_slices(stats, best: dict, metadata: pd.DataFrame) -> dict[str, f
 
 
 def _expert_route_aic(stats, best: dict, metadata: pd.DataFrame, role: str,
-                      route_area: float) -> float:
-    """Checkpoint score on the positives that the deployed router sends here."""
+                      predicted_routes: np.ndarray) -> float:
+    """Checkpoint score on positives actually sent here by the frozen router."""
     if role == "general":
         return float(best["aic"])
     threshold_index = int(np.argmin(np.abs(stats.thresholds - best["threshold"])))
@@ -285,13 +292,11 @@ def _expert_route_aic(stats, best: dict, metadata: pd.DataFrame, role: str,
     dice[suppressed] = 0.0
     area[suppressed] = 0.0
     labels = stats.label > 0.5
-    gt_area = pd.to_numeric(metadata["area_frac"], errors="coerce").fillna(0).to_numpy()
-    routed_positive = labels & (
-        (gt_area < route_area) if role == "subtle" else (gt_area >= route_area)
-    )
+    expected_route = ROUTE_SUBTLE if role == "subtle" else ROUTE_OBVIOUS
+    routed_positive = labels & (predicted_routes == expected_route)
     if not routed_positive.any():
         return 0.0
-    official_negative = ~labels
+    official_negative = (~labels) & (predicted_routes == expected_route)
     if stats.kind is not None:
         official_negative &= stats.kind == "stage1_neg"
     dice_pos = float(dice[routed_positive].mean())
@@ -301,13 +306,13 @@ def _expert_route_aic(stats, best: dict, metadata: pd.DataFrame, role: str,
 
 
 def _tune_expert_route(stats, metadata: pd.DataFrame, role: str,
-                       route_area: float) -> dict[str, float]:
-    """Tune the standalone mask threshold on the expert's deployed slice."""
+                       predicted_routes: np.ndarray) -> dict[str, float]:
+    """Tune diagnostics on the frozen router's actual calibration slice."""
     best = {"expert_route_aic": -1.0}
     for threshold in stats.thresholds:
         for min_area in (0.0, 0.001, 0.002, 0.003, 0.005, 0.0075, 0.01):
             candidate = {"threshold": float(threshold), "min_area": min_area}
-            score = _expert_route_aic(stats, candidate, metadata, role, route_area)
+            score = _expert_route_aic(stats, candidate, metadata, role, predicted_routes)
             if score > best["expert_route_aic"]:
                 best = {
                     "expert_route_aic": score,
@@ -315,6 +320,25 @@ def _tune_expert_route(stats, metadata: pd.DataFrame, role: str,
                     "expert_route_min_area": float(min_area),
                 }
     return best
+
+
+def _load_validation_routes(path: str, validation: pd.DataFrame) -> np.ndarray:
+    """Load router decisions and fail closed if the split/order has drifted."""
+    manifest = pd.read_csv(path, low_memory=False)
+    required = {"img_path", "group", "predicted_route"}
+    if not required.issubset(manifest.columns):
+        raise ValueError(f"route manifest is missing {sorted(required - set(manifest.columns))}")
+    if len(manifest) != len(validation):
+        raise ValueError("route manifest and calibration split have different lengths")
+    for key in ("img_path", "group"):
+        if not np.array_equal(
+            manifest[key].astype(str).to_numpy(), validation[key].astype(str).to_numpy()
+        ):
+            raise ValueError(f"route manifest does not match calibration order: {key}")
+    routes = pd.to_numeric(manifest["predicted_route"], errors="raise").to_numpy(np.int64)
+    if not np.isin(routes, (0, ROUTE_SUBTLE, ROUTE_OBVIOUS)).all():
+        raise ValueError("route manifest contains an invalid route")
+    return routes
 
 
 def _select_fixed_samples(
@@ -519,11 +543,16 @@ def main() -> None:
         index_path, use_src_negatives=not args.no_src_negatives,
         src_negative_limit=args.src_negative_limit, seed=args.seed,
     )
-    if args.holdout_generators:
-        generators = [item.strip() for item in args.holdout_generators.split(",") if item.strip()]
-        train_index, val_index = split_by_generator(index, generators, args.val_ratio, args.seed)
-    else:
-        train_index, val_index = split_index(index, args.val_ratio, args.seed)
+    generators = ([item.strip() for item in args.holdout_generators.split(",") if item.strip()]
+                  if args.holdout_generators else None)
+    train_index, val_index, holdout_index = make_three_way_split(
+        index, val_ratio=args.val_ratio, holdout_ratio=args.holdout_ratio,
+        seed=args.seed, stage1_neg_val_ratio=args.stage1_neg_val_ratio,
+        stage1_neg_holdout_ratio=args.stage1_neg_holdout_ratio,
+        holdout_generators=generators,
+    )
+    validation_routes = (_load_validation_routes(args.val_route_manifest, val_index)
+                         if args.expert_role != "general" else None)
     train_index = filter_expert_training(
         train_index, args.expert_role,
         subtle_max_area=args.subtle_max_area,
@@ -546,7 +575,10 @@ def main() -> None:
         ]).reset_index(drop=True)
     train_index.to_csv(log_dir / "train_split.csv", index=False)
     val_index.to_csv(log_dir / "val_split.csv", index=False)
-    print(describe_split(train_index, val_index), flush=True)
+    holdout_index[["group"]].drop_duplicates().to_csv(
+        log_dir / "sealed_holdout_groups.csv", index=False
+    )
+    print(describe_three_way_split(train_index, val_index, holdout_index), flush=True)
     print(memory_report("после индекса"), flush=True)
 
     preprocessing = encoder_preprocessing(args.encoder)
@@ -671,7 +703,9 @@ def main() -> None:
                         checkpoint.get("expert_role") != args.expert_role):
                     raise ValueError("expert resume role mismatch")
                 for key in ("size", "forensic_size", "augmentation_size",
-                            "decoder_channels", "expert_route_area"):
+                            "decoder_channels", "expert_route_area", "val_ratio",
+                            "holdout_ratio", "stage1_neg_val_ratio",
+                            "stage1_neg_holdout_ratio"):
                     actual, wanted = saved.get(key), getattr(args, key)
                     if key == "decoder_channels" and actual is not None:
                         actual, wanted = tuple(actual), tuple(wanted)
@@ -743,8 +777,9 @@ def main() -> None:
         best = tune_thresholds(stats)
         best.update(_validation_slices(stats, best, val_index))
         if args.expert_role != "general":
+            assert validation_routes is not None
             best.update(_tune_expert_route(
-                stats, val_index, args.expert_role, args.expert_route_area
+                stats, val_index, args.expert_role, validation_routes
             ))
         _log_fixed_samples(
             eval_model, sample_datasets, fixed_samples, tracker,

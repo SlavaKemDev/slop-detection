@@ -9,7 +9,6 @@ import zipfile
 from collections import Counter
 from pathlib import Path
 
-import cv2
 import numpy as np
 import torch
 from PIL import Image
@@ -27,6 +26,7 @@ from .moe import (
     build_expert,
     checkpoint_state,
 )
+from .moe_policy import DeploymentPolicy, postprocess_probability
 from .sources import make_source
 
 
@@ -37,14 +37,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--router-checkpoint", required=True)
     parser.add_argument("--subtle-checkpoint", required=True)
     parser.add_argument("--obvious-checkpoint", required=True)
+    parser.add_argument("--deployment-config", required=True,
+                        help="frozen policy produced by aic.calibrate_moe")
     parser.add_argument("--out", default="submission-moe-v6")
     parser.add_argument("--path-prefix", default="test_stage1/")
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--num-workers", type=int, default=4)
-    parser.add_argument("--threshold", type=float, default=0.5)
-    parser.add_argument("--fake-threshold", type=float, default=0.5)
-    parser.add_argument("--obvious-threshold", type=float, default=0.5)
-    parser.add_argument("--min-area", type=float, default=0.0)
     parser.add_argument("--use-ema", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--zip", action="store_true")
     return parser.parse_args()
@@ -93,7 +91,7 @@ def _validate_expert(checkpoint: dict, role: str) -> None:
         raise ValueError(f"{role} expert requires the 576 forensic view")
 
 
-def build_from_checkpoints(args: argparse.Namespace) -> HardRoutedMoE:
+def load_components(args: argparse.Namespace):
     router_checkpoint = _load(args.router_checkpoint)
     subtle_checkpoint = _load(args.subtle_checkpoint)
     obvious_checkpoint = _load(args.obvious_checkpoint)
@@ -113,24 +111,23 @@ def build_from_checkpoints(args: argparse.Namespace) -> HardRoutedMoE:
     router.load_state_dict(_state(router_checkpoint, args.use_ema))
     subtle.load_state_dict(_state(subtle_checkpoint, args.use_ema))
     obvious.load_state_dict(_state(obvious_checkpoint, args.use_ema))
-    subtle_mask_threshold = float(subtle_checkpoint.get("best", {}).get(
-        "expert_route_threshold", subtle_checkpoint.get("best", {}).get("threshold", 0.5)
-    ))
-    obvious_mask_threshold = float(obvious_checkpoint.get("best", {}).get(
-        "expert_route_threshold", obvious_checkpoint.get("best", {}).get("threshold", 0.5)
-    ))
+    return router, subtle, obvious
+
+
+def build_from_checkpoints(args: argparse.Namespace) -> HardRoutedMoE:
+    router, subtle, obvious = load_components(args)
+    policy = DeploymentPolicy.load(args.deployment_config)
     return HardRoutedMoE(
         router, subtle, obvious,
-        fake_threshold=args.fake_threshold,
-        obvious_threshold=args.obvious_threshold,
-        subtle_mask_threshold=subtle_mask_threshold,
-        obvious_mask_threshold=obvious_mask_threshold,
+        fake_threshold=policy.fake_threshold,
+        obvious_threshold=policy.obvious_threshold,
     )
 
 
 @torch.no_grad()
 def main() -> None:
     args = parse_args()
+    policy = DeploymentPolicy.load(args.deployment_config)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = build_from_checkpoints(args).to(device).eval()
     model = model.to(memory_format=torch.channels_last)
@@ -171,12 +168,9 @@ def main() -> None:
         for local_index, (probability, route) in enumerate(zip(probabilities, routes)):
             height, width = int(batch["orig_h"][local_index]), \
                 int(batch["orig_w"][local_index])
-            full_probability = cv2.resize(
-                probability, (width, height), interpolation=cv2.INTER_LINEAR
+            mask = postprocess_probability(
+                probability, route, height, width, policy
             )
-            mask = full_probability >= args.threshold
-            if mask.mean() < args.min_area:
-                mask = np.zeros_like(mask)
             relative = rows[row_index]
             name = Path(relative).stem + "_pred.png"
             Image.fromarray(mask.astype(np.uint8) * 255).save(
@@ -195,8 +189,7 @@ def main() -> None:
         writer.writeheader()
         writer.writerows(submission_rows)
     report = {"images": len(rows), "routes": dict(route_counts),
-              "threshold": args.threshold, "fake_threshold": args.fake_threshold,
-              "obvious_threshold": args.obvious_threshold, "min_area": args.min_area}
+              "deployment_policy": vars(policy)}
     (output / "routing_report.json").write_text(
         json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
     )

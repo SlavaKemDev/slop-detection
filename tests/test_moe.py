@@ -11,6 +11,7 @@ from aic.moe import (
     HardRoutedMoE,
     routing_targets,
 )
+from aic.train_router import _loss, _sampler
 
 
 class FixedRouter(torch.nn.Module):
@@ -73,3 +74,28 @@ def test_expert_training_sets_overlap_around_route_boundary():
     obvious = filter_expert_training(index, "obvious")
     assert subtle["name"].tolist() == ["negative", "tiny", "overlap-low", "overlap-high"]
     assert obvious["name"].tolist() == ["negative", "overlap-low", "overlap-high", "large"]
+
+
+def test_router_sampler_balances_clean_against_both_fake_routes():
+    targets = torch.tensor([0] * 100 + [1] * 20 + [2] * 5)
+    sampled = list(_sampler(targets, 40_000, seed=42, clean_fraction=0.5))
+    classes = targets[sampled]
+    fractions = torch.bincount(classes, minlength=3).float() / len(classes)
+    assert torch.allclose(fractions, torch.tensor([0.5, 0.25, 0.25]), atol=0.015)
+
+
+def test_router_loss_separates_fake_detection_from_expert_choice():
+    targets = torch.tensor([0, 1, 2])
+    labels = torch.tensor([0.0, 1.0, 1.0])
+    logits = torch.tensor([
+        [3.0, -1.0, -1.0],
+        [-1.0, 3.0, -1.0],
+        [-1.0, -1.0, 3.0],
+    ], requires_grad=True)
+
+    loss, parts = _loss(logits, targets, labels, expert_weight=1.0)
+    loss.backward()
+
+    assert parts["fake_loss"] < 0.1
+    assert parts["expert_loss"] < 0.1
+    assert logits.grad is not None

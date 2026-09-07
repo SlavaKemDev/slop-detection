@@ -21,12 +21,12 @@ from .moe import (
     EXPERT_SIZE,
     ROUTER_SIZE,
     ImageRouter,
-    decide_routes,
     routing_targets,
 )
 from .sources import make_source
 
 ROUTER_ARCHITECTURE_VERSION = 6
+ROUTER_OBJECTIVE_VERSION = 2
 
 
 def parse_args() -> argparse.Namespace:
@@ -40,10 +40,11 @@ def parse_args() -> argparse.Namespace:
                         help="shared RGB view before the router's internal downsample")
     parser.add_argument("--augmentation-size", type=int, default=1024)
     parser.add_argument("--subtle-threshold", type=float, default=0.08)
-    parser.add_argument("--fake-threshold", type=float, default=0.5)
-    parser.add_argument("--obvious-threshold", type=float, default=0.5)
-    parser.add_argument("--positive-weight", type=float, default=1.5)
-    parser.add_argument("--hierarchical-weight", type=float, default=0.5)
+    parser.add_argument("--expert-weight", type=float, default=1.0)
+    parser.add_argument("--clean-sample-fraction", type=float, default=0.5)
+    parser.add_argument("--threshold-grid-min", type=float, default=0.05)
+    parser.add_argument("--threshold-grid-max", type=float, default=0.95)
+    parser.add_argument("--threshold-grid-step", type=float, default=0.025)
     parser.add_argument("--epochs", type=int, default=12)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=3e-4)
@@ -65,8 +66,14 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if not 0 < args.subtle_threshold < 1:
         parser.error("--subtle-threshold must be in (0, 1)")
-    if args.positive_weight < 1:
-        parser.error("--positive-weight must be at least one")
+    if args.expert_weight < 0:
+        parser.error("--expert-weight must be non-negative")
+    if not 0 < args.clean_sample_fraction < 1:
+        parser.error("--clean-sample-fraction must be in (0, 1)")
+    if not (0 <= args.threshold_grid_min < args.threshold_grid_max <= 1):
+        parser.error("router threshold grid must lie inside [0, 1]")
+    if args.threshold_grid_step <= 0:
+        parser.error("--threshold-grid-step must be positive")
     return args
 
 
@@ -78,9 +85,18 @@ def _targets(index, subtle_threshold: float) -> torch.Tensor:
     return routing_targets(labels, areas, subtle_threshold)
 
 
-def _sampler(targets: torch.Tensor, samples: int, seed: int) -> WeightedRandomSampler:
+def _sampler(
+    targets: torch.Tensor,
+    samples: int,
+    seed: int,
+    clean_fraction: float,
+) -> WeightedRandomSampler:
     counts = torch.bincount(targets, minlength=3).clamp_min(1).float()
-    weights = (1.0 / counts)[targets]
+    fake_fraction = 1.0 - clean_fraction
+    target_mass = torch.tensor(
+        [clean_fraction, fake_fraction / 2, fake_fraction / 2], dtype=torch.float32
+    )
+    weights = (target_mass / counts)[targets]
     generator = torch.Generator().manual_seed(seed)
     return WeightedRandomSampler(weights.double(), samples, replacement=True,
                                  generator=generator)
@@ -101,27 +117,99 @@ def _loss(
     logits: torch.Tensor,
     targets: torch.Tensor,
     labels: torch.Tensor,
-    positive_weight: float,
-    hierarchical_weight: float,
+    expert_weight: float,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    per_item = F.cross_entropy(logits, targets, reduction="none")
-    item_weight = torch.where(labels >= 0.5, positive_weight, 1.0)
-    route_loss = (per_item * item_weight).mean()
+    """Hierarchical objective: balanced clean/fake, then conditional expert."""
     fake_logit = torch.logsumexp(logits[:, 1:], dim=1) - logits[:, 0]
     fake_loss = F.binary_cross_entropy_with_logits(fake_logit, labels)
-    total = route_loss + hierarchical_weight * fake_loss
+    positive = labels >= 0.5
+    if positive.any():
+        expert_loss = F.cross_entropy(logits[positive, 1:], targets[positive] - 1)
+    else:
+        expert_loss = logits[:, 1:].sum() * 0.0
+    total = fake_loss + expert_weight * expert_loss
     return total, {
         "loss": float(total.detach()),
-        "route_loss": float(route_loss.detach()),
         "fake_loss": float(fake_loss.detach()),
+        "expert_loss": float(expert_loss.detach()),
     }
+
+
+def _routing_metrics(
+    probability: torch.Tensor,
+    truth: torch.Tensor,
+    official_negative: torch.Tensor,
+    fake_threshold: float,
+    obvious_threshold: float,
+    *,
+    include_confusion: bool = True,
+) -> tuple[dict[str, object], torch.Tensor]:
+    fake_probability = probability[:, 1:].sum(dim=1)
+    conditional_obvious = probability[:, 2] / fake_probability.clamp_min(1e-12)
+    prediction = torch.zeros(len(probability), dtype=torch.long)
+    fake = fake_probability >= fake_threshold
+    prediction[fake & (conditional_obvious < obvious_threshold)] = ROUTE_SUBTLE
+    prediction[fake & (conditional_obvious >= obvious_threshold)] = ROUTE_OBVIOUS
+    positive = truth != 0
+    fake_recall = float((prediction[positive] != 0).float().mean()) if positive.any() else 0.0
+    clean_specificity = float((prediction[official_negative] == 0).float().mean()) \
+        if official_negative.any() else 0.0
+    expert_accuracy = float((prediction[positive] == truth[positive]).float().mean()) \
+        if positive.any() else 0.0
+    values = (fake_recall, clean_specificity, expert_accuracy)
+    score = 3.0 / sum(1.0 / max(value, 1e-8) for value in values)
+    metrics: dict[str, object] = {
+        "router_score": score,
+        "fake_recall": fake_recall,
+        "clean_specificity": clean_specificity,
+        "expert_accuracy": expert_accuracy,
+        "fake_threshold": fake_threshold,
+        "obvious_threshold": obvious_threshold,
+        "mean_p_clean": float(probability[:, 0].mean()),
+    }
+    if include_confusion:
+        confusion = torch.zeros(3, 3, dtype=torch.long)
+        for actual, predicted in zip(truth, prediction):
+            confusion[actual, predicted] += 1
+        metrics["confusion"] = confusion.tolist()
+    return metrics, prediction
+
+
+def _tune_router_thresholds(
+    probability: torch.Tensor,
+    truth: torch.Tensor,
+    official_negative: torch.Tensor,
+    args: argparse.Namespace,
+) -> tuple[dict[str, object], torch.Tensor]:
+    values = np.arange(
+        args.threshold_grid_min,
+        args.threshold_grid_max + args.threshold_grid_step / 2,
+        args.threshold_grid_step,
+    )
+    best_metrics: dict[str, object] | None = None
+    best_prediction: torch.Tensor | None = None
+    for fake_threshold in values:
+        for obvious_threshold in values:
+            metrics, prediction = _routing_metrics(
+                probability, truth, official_negative,
+                float(fake_threshold), float(obvious_threshold),
+                include_confusion=False,
+            )
+            if (best_metrics is None or
+                    float(metrics["router_score"]) > float(best_metrics["router_score"])):
+                best_metrics, best_prediction = metrics, prediction
+    assert best_metrics is not None and best_prediction is not None
+    return _routing_metrics(
+        probability, truth, official_negative,
+        float(best_metrics["fake_threshold"]),
+        float(best_metrics["obvious_threshold"]),
+    )
 
 
 @torch.no_grad()
 def _validate(model, loader, args: argparse.Namespace, device: str, amp_dtype
               ) -> tuple[dict[str, object], torch.Tensor, torch.Tensor, torch.Tensor]:
     model.eval()
-    predictions = []
     probabilities = []
     targets = []
     official_negatives = []
@@ -135,42 +223,20 @@ def _validate(model, loader, args: argparse.Namespace, device: str, amp_dtype
             image = image.to(memory_format=torch.channels_last)
         with torch.autocast(device_type=device, dtype=amp_dtype, enabled=device == "cuda"):
             logits = model(image)
-        decision = decide_routes(
-            logits, fake_threshold=args.fake_threshold,
-            obvious_threshold=args.obvious_threshold,
-        )
-        predictions.append(decision.route.cpu())
-        probabilities.append(decision.probability.cpu())
+        probabilities.append(torch.softmax(logits.float(), dim=1).cpu())
         targets.append(routing_targets(
             batch["label"][valid], batch["area_frac"][valid], args.subtle_threshold
         ))
         official_negatives.append(batch["official_negative"][valid].bool())
         sample_indices.append(batch["index"][valid].long())
-    if not predictions:
+    if not probabilities:
         raise RuntimeError("router validation has no readable images")
-    prediction = torch.cat(predictions)
     probability = torch.cat(probabilities)
     truth = torch.cat(targets).cpu()
-    positive = truth != 0
     official_negative = torch.cat(official_negatives)
-    fake_recall = float((prediction[positive] != 0).float().mean()) if positive.any() else 0.0
-    clean_specificity = float((prediction[official_negative] == 0).float().mean()) \
-        if official_negative.any() else 0.0
-    expert_accuracy = float((prediction[positive] == truth[positive]).float().mean()) \
-        if positive.any() else 0.0
-    values = (fake_recall, clean_specificity, expert_accuracy)
-    score = 3.0 / sum(1.0 / max(value, 1e-8) for value in values)
-    confusion = torch.zeros(3, 3, dtype=torch.long)
-    for actual, predicted in zip(truth, prediction):
-        confusion[actual, predicted] += 1
-    metrics = {
-        "router_score": score,
-        "fake_recall": fake_recall,
-        "clean_specificity": clean_specificity,
-        "expert_accuracy": expert_accuracy,
-        "mean_p_clean": float(probability[:, 0].mean()),
-        "confusion": confusion.tolist(),
-    }
+    metrics, prediction = _tune_router_thresholds(
+        probability, truth, official_negative, args
+    )
     return metrics, prediction, probability, torch.cat(sample_indices)
 
 
@@ -213,7 +279,9 @@ def main() -> None:
     train_targets = _targets(train_index, args.subtle_threshold)
     train_loader = DataLoader(
         train_dataset, batch_size=args.batch_size,
-        sampler=_sampler(train_targets, args.epoch_samples, args.seed),
+        sampler=_sampler(
+            train_targets, args.epoch_samples, args.seed, args.clean_sample_fraction
+        ),
         num_workers=args.num_workers, pin_memory=True, drop_last=True,
         persistent_workers=args.num_workers > 0, worker_init_fn=seed_worker,
     )
@@ -242,12 +310,15 @@ def main() -> None:
     if args.resume:
         checkpoint = torch.load(args.resume, map_location="cpu", weights_only=False)
         if (checkpoint.get("architecture_version") != ROUTER_ARCHITECTURE_VERSION or
+                checkpoint.get("objective_version") != ROUTER_OBJECTIVE_VERSION or
                 checkpoint.get("component") != "router"):
             raise ValueError("incompatible router checkpoint")
         saved = checkpoint.get("args", {})
         for key in (
             "router_size", "image_size", "subtle_threshold", "val_ratio",
             "holdout_ratio", "stage1_neg_val_ratio", "stage1_neg_holdout_ratio",
+            "expert_weight", "clean_sample_fraction", "threshold_grid_min",
+            "threshold_grid_max", "threshold_grid_step",
         ):
             if saved.get(key) != getattr(args, key):
                 raise ValueError(f"router resume changes {key}")
@@ -265,7 +336,7 @@ def main() -> None:
 
     for epoch in range(start_epoch, args.epochs + 1):
         model.train()
-        running = {"loss": 0.0, "route_loss": 0.0, "fake_loss": 0.0}
+        running = {"loss": 0.0, "fake_loss": 0.0, "expert_loss": 0.0}
         started = time.time()
         processed_batches = 0
         for batch in train_loader:
@@ -281,10 +352,7 @@ def main() -> None:
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device_type=device, dtype=amp_dtype, enabled=device == "cuda"):
                 logits = model(image)
-                loss, parts = _loss(
-                    logits, targets, labels, args.positive_weight,
-                    args.hierarchical_weight,
-                )
+                loss, parts = _loss(logits, targets, labels, args.expert_weight)
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -308,6 +376,7 @@ def main() -> None:
         print(json.dumps(record, ensure_ascii=False), flush=True)
         state = {
             "architecture_version": ROUTER_ARCHITECTURE_VERSION,
+            "objective_version": ROUTER_OBJECTIVE_VERSION,
             "component": "router",
             "epoch": epoch,
             "model": model.state_dict(),

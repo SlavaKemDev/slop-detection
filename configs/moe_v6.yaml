@@ -20,10 +20,11 @@ router:
   image_size: 576
   router_size: 352
   subtle_threshold: 0.08
-  fake_threshold: 0.50
-  obvious_threshold: 0.50
-  positive_weight: 1.50
-  hierarchical_weight: 0.50
+  expert_weight: 1.0
+  clean_sample_fraction: 0.50
+  threshold_grid_min: 0.05
+  threshold_grid_max: 0.95
+  threshold_grid_step: 0.025
   epochs: 12
   batch_size: 64
   epoch_samples: 60000

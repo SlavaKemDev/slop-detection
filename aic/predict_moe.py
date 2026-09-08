@@ -63,6 +63,7 @@ def load_model(checkpoint_path: str, *, use_ema: bool = False) -> SoftToHardMoE:
         raise ValueError("checkpoint expert decoder violates the v6 FLOPs contract")
     model = build_moe(encoder_weights=None, deep_supervision=True)
     model.load_state_dict(checkpoint_state(checkpoint, use_ema=use_ema))
+    model.set_active_experts(saved.get("active_experts"))
     return model
 
 

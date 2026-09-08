@@ -22,6 +22,7 @@ from aic import bootstrap
 from aic.launch import commands
 from aic.calibrate_moe import parse_args as parse_calibration_args
 from aic.eval_moe import parse_args as parse_holdout_args
+from aic.finetune_moe import parse_args as parse_finetune_args
 from aic.losses import SegmentationLoss
 from aic.moe import SoftToHardMoE
 from aic.moe_flops import measure
@@ -111,6 +112,21 @@ def main() -> None:
     assert generated["train"][generated["train"].index("--data-root") + 1] == "data"
     assert "--comet-project" in generated["train"]
     assert "--comet-tags" in generated["train"]
+    finetune_config = yaml.safe_load(
+        (ROOT / "configs/moe_v6_finetune.yaml").read_text(encoding="utf-8")
+    )
+    finetune_generated = commands(finetune_config)
+    assert finetune_generated["finetune"][2] == "aic.finetune_moe"
+    assert finetune_generated["train"] == finetune_generated["finetune"]
+    assert "--init-checkpoint" in finetune_generated["finetune"]
+    assert "--active-experts" in finetune_generated["finetune"]
+    with patch.object(
+        sys, "argv", [finetune_generated["finetune"][2],
+                      *finetune_generated["finetune"][3:]],
+    ):
+        finetune_args = parse_finetune_args()
+    assert finetune_args.active_experts == [0, 2]
+    assert finetune_args.route_loss_reduction == "balanced"
     hse_config = yaml.safe_load(
         (ROOT / "configs/moe_v6_hse.yaml").read_text(encoding="utf-8")
     )
@@ -245,6 +261,14 @@ def main() -> None:
     assert routes.tolist() == [1, 1]
     assert [expert.calls for expert in experts] == [0, 1, 0]
     assert torch.all(masks == 2) and torch.all(classes == 2)
+
+    experts = [CountingExpert(1.0), CountingExpert(2.0), CountingExpert(3.0)]
+    moe = SoftToHardMoE(FixedRouter(), experts)
+    moe.set_active_experts([0, 2])
+    masks, _, routes = moe(image, forensic_image=image, return_route=True)
+    assert routes.tolist() == [2, 2]
+    assert [expert.calls for expert in experts] == [0, 0, 1]
+    assert torch.all(masks == 3)
 
     class BFloat16Expert(CountingExpert):
         def forward(self, image, forensic_image=None):

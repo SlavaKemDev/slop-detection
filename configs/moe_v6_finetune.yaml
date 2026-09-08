@@ -1,0 +1,99 @@
+run_name: slava-moe-v6-finetune
+
+paths:
+  project_root: .
+  data_root: data
+  run_root: checkpoints/slava-moe-v6-finetune
+  log_dir: logs/slava-moe-v6-finetune
+  calibration_out: checkpoints/slava-moe-v6-finetune/calibration
+  holdout_out: checkpoints/slava-moe-v6-finetune/holdout
+
+data:
+  image_root: null
+  mask_root: null
+  index: null
+  no_auto_data: false
+  download_workers: 12
+  extract_workers: 8
+  prepare_workers: 8
+  keep_archives: false
+  no_src_negatives: false
+  src_negative_limit: null
+  augmentation_size: 1024
+  val_ratio: 0.06
+  holdout_ratio: 0.06
+  stage1_neg_val_ratio: 0.20
+  stage1_neg_holdout_ratio: 0.20
+
+model:
+  num_experts: 3
+  size: 576
+  forensic_size: 576
+  router_size: 352
+
+# Four new finetune epochs. The epoch-16 optimizer and exhausted scheduler are
+# deliberately not restored from the source checkpoint.
+training:
+  epochs: 4
+  batch_size: 4
+  grad_accumulation: 3
+  epoch_samples: 50000
+  expert_lr: 0.000015
+  encoder_lr: 0.000003
+  weight_decay: 0.01
+  warmup_ratio: 0.03
+  lr_schedule: cosine
+  grad_clip: 1.0
+  num_workers: 8
+  seed: 42
+  neg_fraction: 0.10
+  small_boost: 0.0
+  aug_preset: mild_freq
+  soft_mask: true
+  channels_last: true
+  ema_decay: 0.999
+  log_every: 20
+
+loss:
+  cls_weight: 0.5
+  dice_weight: 1.0
+  bce_weight: 1.0
+  lovasz_weight: 0.5
+  aux_weight: 0.25
+  edge_weight: 0.2
+  positive_only_mask_loss: true
+  negative_area_weight: 0.1
+  negative_area_target: 0.005
+  boundary_radius: 2
+
+finetune:
+  # Source stays untouched; all new files go to paths.run_root.
+  init_checkpoint: checkpoints/slava-moe-v6/last.pth
+  init_use_ema: false
+  resume: null
+  active_experts: [0, 2]
+  route_sampling: true
+  route_batch_size: 64
+  route_loss_reduction: balanced
+  evaluate_initial: true
+
+comet:
+  comet: null
+  comet_project: aic-digital-detective
+  comet_workspace: null
+  comet_name: slava-moe-v6-finetune
+  comet_mode: auto
+  comet_tags: [vast-ai, rtx-4090, moe-v6, finetune]
+  comet_log_checkpoints: false
+  comet_samples_per_class: 1
+
+publishing:
+  hf_repo: null
+
+deployment:
+  strict_ceiling_gflops: 98.0
+  competition_limit_gflops: 100.0
+  batch_size: 1
+  num_workers: 8
+  channels_last: true
+  use_ema: true

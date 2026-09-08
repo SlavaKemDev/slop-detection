@@ -97,3 +97,28 @@ checkpoint and threshold selection, and sealed holdout for one-shot evaluation.
 The same `deployment.json` is consumed by holdout and competition inference.
 
 No data download or training is triggered by imports, dry runs, or smoke tests.
+
+## MoE v6 hard-route finetune
+
+`configs/moe_v6_finetune.yaml` starts a new run from
+`checkpoints/slava-moe-v6/last.pth`. It restores model weights only, freezes the
+router and expert 1, masks expert 1 out of top-1 routing, and trains experts 0
+and 2 with a fresh low-learning-rate optimizer. Before training, the frozen
+router assigns every unaugmented train image to a cached hard route. The sampler
+then balances routes 0/2 while preserving the configured positive/negative mix;
+the balanced loss also gives both represented routes equal weight inside a
+batch. Inference remains sparse: the router and exactly one of the two active
+experts are evaluated.
+
+```bash
+# Prints the full YAML-derived command and does not load data/checkpoints.
+python -m aic.launch --config configs/moe_v6_finetune.yaml --stage finetune --dry-run
+
+# Four finetune epochs, then frozen calibration and one-shot holdout evaluation.
+python -m aic.launch --config configs/moe_v6_finetune.yaml --stage all
+```
+
+The source checkpoint directory is never overwritten. Finetune checkpoints,
+logs, calibration policy, and holdout report are written under the separate
+`slava-moe-v6-finetune` paths. To continue an interrupted finetune, set
+`finetune.resume` to its `last.pth`; this restores its optimizer and scheduler.

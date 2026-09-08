@@ -178,10 +178,40 @@ class SoftToHardMoE(nn.Module):
             raise ValueError("router width and number of experts must match")
         self.router = router
         self.experts = nn.ModuleList(experts)
+        # Runtime policy rather than a persistent buffer: old v6 checkpoints
+        # remain strict-load compatible, while a finetuned checkpoint restores
+        # the policy from its saved args in ``predict_moe.load_model``.
+        self._active_experts = tuple(range(len(experts)))
 
     @property
     def num_experts(self) -> int:
         return len(self.experts)
+
+    @property
+    def active_experts(self) -> tuple[int, ...]:
+        return self._active_experts
+
+    def set_active_experts(self, active_experts: Sequence[int] | None) -> None:
+        """Restrict top-1 routing without changing the checkpoint state_dict."""
+        active = (tuple(range(self.num_experts)) if active_experts is None else
+                  tuple(dict.fromkeys(int(index) for index in active_experts)))
+        if not active:
+            raise ValueError("at least one expert must remain active")
+        if any(index < 0 or index >= self.num_experts for index in active):
+            raise ValueError(f"invalid active experts: {active}")
+        self._active_experts = active
+
+    def route_logits(self, image: torch.Tensor) -> torch.Tensor:
+        """Return router logits with inactive experts impossible to select."""
+        logits = self.router(image)
+        if len(self._active_experts) == self.num_experts:
+            return logits
+        active = torch.zeros(self.num_experts, dtype=torch.bool, device=logits.device)
+        active[list(self._active_experts)] = True
+        return logits.masked_fill(~active.unsqueeze(0), torch.finfo(logits.dtype).min)
+
+    def route(self, image: torch.Tensor) -> torch.Tensor:
+        return self.route_logits(image).argmax(dim=1)
 
     def forward_dense(
         self,
@@ -196,7 +226,7 @@ class SoftToHardMoE(nn.Module):
             raise ValueError("temperature must be positive")
         if not 0 <= hard_mix <= 1:
             raise ValueError("hard_mix must be in [0, 1]")
-        router_logits = self.router(image)
+        router_logits = self.route_logits(image)
         probability = torch.softmax(router_logits / temperature, dim=1)
         hard = F.one_hot(
             probability.argmax(dim=1), num_classes=self.num_experts
@@ -245,7 +275,7 @@ class SoftToHardMoE(nn.Module):
         return_route: bool = False,
     ):
         """Run the router and only the top-1 expert for each image."""
-        router_logits = self.router(image)
+        router_logits = self.route_logits(image)
         route = router_logits.argmax(dim=1)
         if forced_route is not None:
             if not 0 <= forced_route < self.num_experts:

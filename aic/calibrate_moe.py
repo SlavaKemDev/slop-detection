@@ -58,7 +58,7 @@ def _route_counts(model, loader, device: str, amp_dtype, channels_last: bool) ->
         if channels_last:
             image = image.to(memory_format=torch.channels_last)
         with torch.autocast(device_type=device, dtype=amp_dtype, enabled=device == "cuda"):
-            route = model.router(image).argmax(dim=1).cpu()
+            route = model.route(image).cpu()
         counts += torch.bincount(route, minlength=model.num_experts)
     return {name: int(counts[index]) for index, name in enumerate(EXPERT_NAMES)}
 

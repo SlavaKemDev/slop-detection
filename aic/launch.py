@@ -1,4 +1,4 @@
-"""YAML-only launcher for the joint soft-to-hard MoE v6 pipeline."""
+"""YAML-only launcher for MoE v6 training and hard-route finetuning."""
 
 from __future__ import annotations
 
@@ -14,7 +14,10 @@ import yaml
 BOOLEAN_OPTIONAL_ARGUMENTS = {
     "channels_last",
     "comet",
+    "evaluate_initial",
+    "init_use_ema",
     "positive_only_mask_loss",
+    "route_sampling",
     "soft_mask",
     "use_ema",
 }
@@ -43,7 +46,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/moe_v6.yaml")
     parser.add_argument(
-        "--stage", choices=["budget", "train", "calibrate", "holdout", "all"],
+        "--stage", choices=["budget", "train", "finetune", "calibrate", "holdout", "all"],
         default="all",
     )
     parser.add_argument("--dry-run", action="store_true")
@@ -75,6 +78,7 @@ def commands(config: dict) -> dict[str, list[str]]:
         "no_src_negatives": data.get("no_src_negatives", False),
         "src_negative_limit": data.get("src_negative_limit"),
     }
+    is_finetune = "finetune" in config
     train = {
         **data_runtime,
         **split,
@@ -84,7 +88,8 @@ def commands(config: dict) -> dict[str, list[str]]:
         **config["model"],
         **config["training"],
         **config["loss"],
-        **config["routing"],
+        **({} if is_finetune else config["routing"]),
+        **config.get("finetune", {}),
         **config.get("comet", {}),
         **config.get("publishing", {}),
     }
@@ -98,9 +103,14 @@ def commands(config: dict) -> dict[str, list[str]]:
         "use_ema": config["deployment"]["use_ema"],
     }
     calibration_out = Path(paths["calibration_out"])
-    return {
+    training_command = [
+        sys.executable, "-m",
+        "aic.finetune_moe" if is_finetune else "aic.train_moe",
+        *_arguments(train),
+    ]
+    result = {
         "budget": [sys.executable, "-m", "aic.moe_flops", "--json"],
-        "train": [sys.executable, "-m", "aic.train_moe", *_arguments(train)],
+        "train": training_command,
         "calibrate": [
             sys.executable, "-m", "aic.calibrate_moe",
             *_arguments({**frozen, "out": str(calibration_out)}),
@@ -114,14 +124,20 @@ def commands(config: dict) -> dict[str, list[str]]:
             }),
         ],
     }
+    if is_finetune:
+        result["finetune"] = training_command
+    return result
 
 
 def main() -> None:
     args = parse_args()
     config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
-    selected = ("budget", "train", "calibrate", "holdout") \
-        if args.stage == "all" else (args.stage,)
     available = commands(config)
+    training_stage = "finetune" if "finetune" in available else "train"
+    selected = ("budget", training_stage, "calibrate", "holdout") \
+        if args.stage == "all" else (args.stage,)
+    if any(stage not in available for stage in selected):
+        raise ValueError(f"stage {args.stage!r} is not configured by {args.config}")
     for stage in selected:
         command = available[stage]
         print(f"[{stage}] {shlex.join(command)}", flush=True)

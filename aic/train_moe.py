@@ -191,7 +191,7 @@ def _router_metrics(model, loader, device: str, amp_dtype, channels_last: bool) 
         if channels_last:
             image = image.to(memory_format=torch.channels_last)
         with torch.autocast(device_type=device, dtype=amp_dtype, enabled=device == "cuda"):
-            probability_rows.append(torch.softmax(model.router(image).float(), dim=1).cpu())
+            probability_rows.append(torch.softmax(model.route_logits(image).float(), dim=1).cpu())
     probability = torch.cat(probability_rows)
     route = probability.argmax(dim=1)
     entropy = -(probability * probability.clamp_min(1e-8).log()).sum(dim=1) / math.log(

@@ -122,3 +122,6 @@ The source checkpoint directory is never overwritten. Finetune checkpoints,
 logs, calibration policy, and holdout report are written under the separate
 `slava-moe-v6-finetune` paths. To continue an interrupted finetune, set
 `finetune.resume` to its `last.pth`; this restores its optimizer and scheduler.
+Route caching and both validation passes print forced `tqdm` progress even when
+stdout/stderr are redirected to a log. Set `training.validation_progress: false`
+to suppress them.

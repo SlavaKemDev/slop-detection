@@ -15,7 +15,7 @@ from torch.utils.data import DataLoader
 
 from .data import DatasetConfig, ManipulationDataset, encoder_preprocessing, make_balanced_sampler
 from .engine import (collect_val_stats, cosine_scheduler_with_warmup, memory_report,
-                     seed_worker, set_seed, tune_thresholds)
+                     seed_worker, set_seed, tqdm, tune_thresholds)
 from .index import build_index, describe_three_way_split, make_three_way_split
 from .losses import SegmentationLoss
 from .model import ModelEma
@@ -183,10 +183,15 @@ def _optimizer(model: SoftToHardMoE, args: argparse.Namespace, device: str):
 
 
 @torch.no_grad()
-def _router_metrics(model, loader, device: str, amp_dtype, channels_last: bool) -> dict:
+def _router_metrics(
+    model, loader, device: str, amp_dtype, channels_last: bool,
+    *, show_progress: bool | None = None, desc: str = "router metrics",
+) -> dict:
     model.eval()
     probability_rows = []
-    for batch in loader:
+    progress_options = ({"disable": not show_progress}
+                        if show_progress is not None else {})
+    for batch in tqdm(loader, desc=desc, leave=False, **progress_options):
         image = batch["image"].to(device, non_blocking=True)
         if channels_last:
             image = image.to(memory_format=torch.channels_last)

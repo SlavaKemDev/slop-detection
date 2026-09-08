@@ -53,6 +53,7 @@ training:
   channels_last: true
   ema_decay: 0.999
   log_every: 20
+  validation_progress: true
 
 loss:
   cls_weight: 0.5

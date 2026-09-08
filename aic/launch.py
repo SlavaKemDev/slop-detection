@@ -20,6 +20,7 @@ BOOLEAN_OPTIONAL_ARGUMENTS = {
     "route_sampling",
     "soft_mask",
     "use_ema",
+    "validation_progress",
 }
 
 

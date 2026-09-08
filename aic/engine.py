@@ -141,11 +141,14 @@ def collect_val_stats(
     desc: str = "val",
     kind: np.ndarray | None = None,
     channels_last: bool = False,
+    show_progress: bool | None = None,
 ) -> ValStats:
     """Один проход по валидации со сбором статистик по сетке порогов."""
     model.eval()
     dice_rows, area_rows, labels, cls_probs = [], [], [], []
-    for batch in tqdm(loader, desc=desc, leave=False):
+    progress_options = ({"disable": not show_progress}
+                        if show_progress is not None else {})
+    for batch in tqdm(loader, desc=desc, leave=False, **progress_options):
         with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype,
                             enabled=device.startswith("cuda")):
             mask_logits, cls_logits = forward_batch(model, batch, device, channels_last)

@@ -17,7 +17,7 @@ from torch.utils.data import DataLoader
 from .data import (DatasetConfig, ManipulationDataset, RouterDataset,
                    encoder_preprocessing, make_balanced_sampler)
 from .engine import (collect_val_stats, cosine_scheduler_with_warmup, memory_report,
-                     seed_worker, set_seed, tune_thresholds)
+                     seed_worker, set_seed, tqdm, tune_thresholds)
 from .index import build_index, describe_three_way_split, make_three_way_split
 from .losses import SegmentationLoss
 from .model import ModelEma
@@ -87,6 +87,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--channels-last", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--ema-decay", type=float, default=0.999)
     parser.add_argument("--log-every", type=int, default=20)
+    parser.add_argument("--validation-progress", action=argparse.BooleanOptionalAction,
+                        default=True)
 
     parser.add_argument("--val-ratio", type=float, default=0.06)
     parser.add_argument("--holdout-ratio", type=float, default=0.06)
@@ -243,7 +245,10 @@ def _cached_routes(
     )
     routes = torch.full((len(index),), -1, dtype=torch.long)
     model.eval()
-    for batch in loader:
+    for batch in tqdm(
+        loader, desc="cache train routes", leave=False,
+        disable=not args.validation_progress,
+    ):
         image = batch["image"].to(device, non_blocking=True)
         if args.channels_last:
             image = image.to(memory_format=torch.channels_last)
@@ -685,11 +690,15 @@ def main() -> None:
         stats = collect_val_stats(
             evaluation_model, validation_loader, device, thresholds, amp_dtype,
             kind=validation_index["kind"].to_numpy(), channels_last=args.channels_last,
+            desc=f"calibration epoch {epoch}",
+            show_progress=args.validation_progress,
         )
         best = tune_thresholds(stats)
         best.update(validation_slices(stats, best, validation_index))
         routes = _router_metrics(
-            evaluation_model, validation_loader, device, amp_dtype, args.channels_last
+            evaluation_model, validation_loader, device, amp_dtype, args.channels_last,
+            show_progress=args.validation_progress,
+            desc=f"router stats epoch {epoch}",
         )
         log_fixed_samples(
             evaluation_model, sample_datasets, fixed_samples, tracker,

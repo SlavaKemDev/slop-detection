@@ -47,7 +47,8 @@ bash scripts/slurm/slava_moe_v7/submit.sh
 
 Compute jobs are offline. The EfficientNet-B3 ImageNet weights must therefore
 already be present in the cluster user's torch cache before submitting the scout
-job. The pipeline never downloads data or weights in offline mode.
+job. `scout.sbatch` checks the exact cached checkpoint path before starting
+Python, so a compute node fails immediately instead of attempting a download.
 
 The initial scout route is intentionally only a bootstrap. After the two
 experts are trained, their counterfactual OOF utilities should replace the area

@@ -22,5 +22,6 @@ test -x "$python_bin"
 test -f "$workspace/work/meta/train_full.csv"
 test -d "$workspace/data_native/stage1/train/img"
 test -d "$workspace/data/stage1/train/mask"
+test -f /home/aaturevich/.cache/torch/hub/checkpoints/tf_efficientnet_b3-e3bd6955.pth
 srun --ntasks=1 --cpus-per-task="${SLURM_CPUS_PER_TASK:-8}" \
   "$python_bin" -m aic.scout_moe.launch --config "$config" --stage scout

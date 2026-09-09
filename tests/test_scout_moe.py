@@ -1,16 +1,21 @@
 from __future__ import annotations
 
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+
 import pandas as pd
 import torch
 from torch.utils.data import DataLoader
 
+from aic.losses import SegmentationLoss
 from aic.scout_moe.checkpoint import extract_expert_state
 from aic.scout_moe.losses import area_classes
 from aic.scout_moe.model import build_scout
-from aic.scout_moe.routes import choose_route_threshold
+from aic.scout_moe.routes import _predict, choose_route_threshold
+from aic.scout_moe.common import aligned_index_and_manifest
 from aic.scout_moe.train_expert import route_sampling_weights
 from aic.scout_moe.training import train_expert_epoch
-from aic.losses import SegmentationLoss
 
 
 def test_scout_exposes_segmentation_and_selector_heads():
@@ -105,3 +110,41 @@ def test_expert_epoch_steps_for_final_partial_accumulation_window():
     )
     assert scheduler.steps == 2
     assert result["total"] > 0
+
+
+def test_route_export_skips_invalid_rows():
+    class Router(torch.nn.Module):
+        def forward_all(self, image, forensic_image=None):
+            batch = len(image)
+            return SimpleNamespace(
+                route_logits=torch.zeros(batch, 2),
+                fake_logits=torch.zeros(batch, 1),
+                area_logits=torch.zeros(batch, 4),
+            )
+
+    batch = {
+        "image": torch.rand(2, 3, 8, 8),
+        "index": torch.tensor([0, 1]),
+        "valid": torch.tensor([True, False]),
+    }
+    predictions, skipped = _predict(
+        Router(), [batch], "cpu", torch.float16, channels_last=False
+    )
+    assert predictions["dataset_index"].tolist() == [0]
+    assert skipped == [1]
+
+
+def test_expert_index_aligns_to_valid_route_manifest():
+    index = pd.DataFrame({
+        "img_path": ["a.jpg", "broken.jpg", "c.jpg"],
+        "group": ["a", "broken", "c"],
+        "label": [1, 1, 0],
+    })
+    manifest = index.iloc[[0, 2]][["img_path", "group"]].copy()
+    manifest["p_small"] = [0.8, 0.1]
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "routes.csv"
+        manifest.to_csv(path, index=False)
+        aligned, loaded = aligned_index_and_manifest(index, path)
+    assert aligned["img_path"].tolist() == ["a.jpg", "c.jpg"]
+    assert loaded["p_small"].tolist() == [0.8, 0.1]

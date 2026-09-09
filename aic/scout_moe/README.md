@@ -25,6 +25,9 @@ path is the scout plus exactly one expert; its strict cost is 97.45 GFLOPs.
    splits. A threshold is derived once from unlabelled train probabilities and
    clamped to keep at least 5% traffic available to each expert; that frozen
    threshold is recorded in `manifests/routing.json` and reused elsewhere.
+   Unreadable images are excluded from the route manifest and recorded in a
+   split-specific `manifests/skipped_*.csv`; expert datasets are aligned to the
+   remaining manifest rows, so placeholders are never trained on.
 5. `generalist` and `small` independently fine-tune the same extracted expert.
    They can run in parallel. Both keep all negatives and at least 25% overlap;
    the small expert additionally oversamples small masks.
@@ -43,6 +46,13 @@ The HSE dependency graph is submitted with:
 ssh hse-hpc
 cd /scratch/ws/aaturevich-aic/slop-detection
 bash scripts/slurm/slava_moe_v7/submit.sh
+```
+
+If scout and expert extraction have already completed, restart only route
+export and its two dependent expert jobs with:
+
+```bash
+bash scripts/slurm/slava_moe_v7/submit_downstream.sh
 ```
 
 Compute jobs are offline. The EfficientNet-B3 ImageNet weights must therefore

@@ -44,12 +44,15 @@ def choose_route_threshold(
 @torch.no_grad()
 def _predict(model, loader, device: str, amp_dtype, channels_last: bool):
     rows: list[dict] = []
+    skipped: list[int] = []
     model.eval()
     for batch in tqdm(loader, desc="export scout routes", leave=False):
-        if "valid" in batch and not bool(batch["valid"].all()):
-            bad = batch["index"][~batch["valid"]].tolist()
-            raise RuntimeError(f"cannot export incomplete route manifest; invalid rows: {bad[:8]}")
-        image = batch["image"].to(device, non_blocking=True)
+        valid = batch.get("valid", torch.ones(len(batch["index"]), dtype=torch.bool)).bool()
+        skipped.extend(int(value) for value in batch["index"][~valid].tolist())
+        if not bool(valid.any()):
+            continue
+        image = batch["image"][valid].to(device, non_blocking=True)
+        dataset_indices = batch["index"][valid].tolist()
         forensic = image
         if channels_last:
             image = image.to(memory_format=torch.channels_last)
@@ -59,7 +62,7 @@ def _predict(model, loader, device: str, amp_dtype, channels_last: bool):
         route_probability = torch.softmax(output.route_logits.float(), dim=1)[:, 1].cpu()
         fake_probability = torch.sigmoid(output.fake_logits.float()).flatten().cpu()
         area_probability = torch.softmax(output.area_logits.float(), dim=1).cpu()
-        for local, dataset_index in enumerate(batch["index"].tolist()):
+        for local, dataset_index in enumerate(dataset_indices):
             rows.append({
                 "dataset_index": int(dataset_index),
                 "p_small": float(route_probability[local]),
@@ -68,7 +71,8 @@ def _predict(model, loader, device: str, amp_dtype, channels_last: bool):
                 **{f"p_area_{index}": float(value)
                    for index, value in enumerate(area_probability[local].tolist())},
             })
-    return pd.DataFrame(rows).sort_values("dataset_index").reset_index(drop=True)
+    predictions = pd.DataFrame(rows).sort_values("dataset_index").reset_index(drop=True)
+    return predictions, sorted(skipped)
 
 
 def run(config: dict) -> Path:
@@ -105,12 +109,22 @@ def run(config: dict) -> Path:
             shuffle=False, num_workers=workers, pin_memory=True,
             persistent_workers=workers > 0, worker_init_fn=seed_worker,
         )
-        predictions = _predict(model, loader, device, amp_dtype, channels_last)
-        manifest = index[["img_path", "group", "label", "kind", "area_frac"]].copy()
+        predictions, skipped = _predict(model, loader, device, amp_dtype, channels_last)
+        manifest = index.iloc[predictions["dataset_index"].to_numpy()][
+            ["img_path", "group", "label", "kind", "area_frac"]
+        ].reset_index(drop=True)
         for column in predictions:
             if column != "dataset_index":
                 manifest[column] = predictions[column].to_numpy()
         manifests[name] = manifest
+        if skipped:
+            skipped_rows = index.iloc[skipped][
+                ["img_path", "group", "label", "kind", "area_frac"]
+            ].copy()
+            skipped_rows["reason"] = "unreadable_image"
+            skipped_path = route_root / f"skipped_{name}.csv"
+            skipped_rows.to_csv(skipped_path, index=False)
+            print(f"{name}: skipped {len(skipped)} unreadable rows -> {skipped_path}", flush=True)
 
     threshold = choose_route_threshold(
         manifests["train"]["p_small"].to_numpy(), requested_threshold, min_fraction

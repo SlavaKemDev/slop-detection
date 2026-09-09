@@ -18,7 +18,7 @@ from aic.model import ModelEma
 from aic.moe import EXPERT_DECODER_CHANNELS, EXPERT_SIZE, build_expert
 from aic.train import _validation_slices
 from . import ARCHITECTURE_VERSION, EXPERT_COMPONENT
-from .common import aligned_manifest, load_splits, save_splits
+from .common import aligned_index_and_manifest, load_splits, save_splits
 from .training import device_and_amp, make_optimizer, optimizer_steps, train_expert_epoch
 
 
@@ -67,8 +67,10 @@ def run(config: dict, role: str) -> Path:
     _, splits, image_source, mask_source = load_splits(config)
     train_index, calibration_index, holdout_index = splits
     save_splits(run_root, *splits)
-    train_manifest = aligned_manifest(train_index, run_root / "manifests" / "train.csv")
-    calibration_manifest = aligned_manifest(
+    train_index, train_manifest = aligned_index_and_manifest(
+        train_index, run_root / "manifests" / "train.csv"
+    )
+    calibration_index, calibration_manifest = aligned_index_and_manifest(
         calibration_index, run_root / "manifests" / "calibration.csv"
     )
 

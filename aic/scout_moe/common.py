@@ -70,17 +70,32 @@ def save_splits(run_root: Path, train, calibration, holdout) -> None:
     )
 
 
-def aligned_manifest(index: pd.DataFrame, path: str | Path) -> pd.DataFrame:
+def aligned_index_and_manifest(
+    index: pd.DataFrame, path: str | Path
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Align a split to exported rows, excluding unreadable images."""
     manifest = pd.read_csv(Path(path), low_memory=False)
-    if len(index) != len(manifest):
-        raise ValueError(f"manifest length {len(manifest)} != split length {len(index)}")
-    for key in ("img_path", "group"):
+    keys = ["img_path", "group"]
+    for key in keys:
         if key not in manifest:
             raise ValueError(f"route manifest is missing {key}")
-        if not np.array_equal(
-            index[key].astype(str).to_numpy(), manifest[key].astype(str).to_numpy()
-        ):
-            raise ValueError(f"route manifest order differs at {key}")
     if "p_small" not in manifest:
         raise ValueError("route manifest is missing p_small")
-    return manifest
+    split_keys = pd.MultiIndex.from_frame(index[keys].astype(str))
+    manifest_keys = pd.MultiIndex.from_frame(manifest[keys].astype(str))
+    if split_keys.has_duplicates or manifest_keys.has_duplicates:
+        raise ValueError("split/manifest route keys must be unique")
+    positions = split_keys.get_indexer(manifest_keys)
+    if bool((positions < 0).any()):
+        raise ValueError("route manifest contains rows outside the canonical split")
+    aligned_index = index.iloc[positions].reset_index(drop=True)
+    manifest = manifest.reset_index(drop=True)
+    for key in keys:
+        if not np.array_equal(
+            aligned_index[key].astype(str).to_numpy(), manifest[key].astype(str).to_numpy()
+        ):
+            raise ValueError(f"route manifest order differs at {key}")
+    skipped = len(index) - len(aligned_index)
+    if skipped:
+        print(f"route manifest excludes {skipped} unreadable rows", flush=True)
+    return aligned_index, manifest

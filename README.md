@@ -1,5 +1,10 @@
 # slava-moe-v6
 
+> The separated EfficientNet-B3 scout + two independently fine-tuned heavy
+> experts pipeline lives in [`aic/scout_moe/README.md`](aic/scout_moe/README.md)
+> and is configured by
+> [`configs/slava_moe_v7/pipeline_hse.yaml`](configs/slava_moe_v7/pipeline_hse.yaml).
+
 Image-level soft-to-hard Mixture of Experts for generated-region segmentation.
 The branch keeps the v5 MaxViT/UNet/forensic solution, but trains three complete
 experts jointly under a learned three-class router.

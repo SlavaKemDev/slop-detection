@@ -1,0 +1,55 @@
+# slava-moe-v7-scout
+
+The v7 pipeline is deliberately split into independent components:
+
+```text
+<run_root>/
+  splits/                     canonical group-disjoint split manifests
+  init/expert.pth             expert 0 extracted once from the v6 checkpoint
+  scout/{best,last}.pth       EfficientNet-B3/U-Net scout only
+  manifests/{train,calibration,holdout}.csv
+  experts/generalist/{best,last}.pth
+  experts/small/{best,last}.pth
+```
+
+No checkpoint contains the scout and both heavy experts together. The deployed
+path is the scout plus exactly one expert; its strict cost is 97.45 GFLOPs.
+
+## Training order
+
+1. `budget` verifies strict FLOPs without reading data or checkpoints.
+2. `extract` copies only `experts.0.*` from the v6 source checkpoint.
+3. `scout` trains the 320px EfficientNet-B3 U-Net segmentation scout. Its
+   route head initially uses the mask-area proxy (`positive && area < 3%`).
+4. `routes` exports deterministic, unaugmented probabilities for all canonical
+   splits. A threshold is derived once from unlabelled train probabilities and
+   clamped to keep at least 5% traffic available to each expert; that frozen
+   threshold is recorded in `manifests/routing.json` and reused elsewhere.
+5. `generalist` and `small` independently fine-tune the same extracted expert.
+   They can run in parallel. Both keep all negatives and at least 25% overlap;
+   the small expert additionally oversamples small masks.
+
+Every stage is selected through the same YAML:
+
+```bash
+python -m aic.scout_moe.launch \
+  --config configs/slava_moe_v7/pipeline_hse.yaml \
+  --stage budget
+```
+
+The HSE dependency graph is submitted with:
+
+```bash
+ssh hse-hpc
+cd /scratch/ws/aaturevich-aic/slop-detection
+bash scripts/slurm/slava_moe_v7/submit.sh
+```
+
+Compute jobs are offline. The EfficientNet-B3 ImageNet weights must therefore
+already be present in the cluster user's torch cache before submitting the scout
+job. The pipeline never downloads data or weights in offline mode.
+
+The initial scout route is intentionally only a bootstrap. After the two
+experts are trained, their counterfactual OOF utilities should replace the area
+proxy in a subsequent utility-head refinement; calibration/holdout must not be
+used for gradient updates.

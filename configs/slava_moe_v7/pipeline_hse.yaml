@@ -1,0 +1,125 @@
+architecture_version: 7
+run_name: slava-moe-v7-scout
+
+paths:
+  project_root: /scratch/ws/aaturevich-aic/slop-detection
+  data_root: /scratch/ws/aaturevich-aic/data
+  run_root: /scratch/ws/aaturevich-aic/runs/slava-moe-v7-scout
+
+data:
+  image_root: /scratch/ws/aaturevich-aic/data_native
+  mask_root: /scratch/ws/aaturevich-aic/data
+  index: /scratch/ws/aaturevich-aic/work/meta/train_full.csv
+  no_auto_data: true
+  no_src_negatives: false
+  src_negative_limit: null
+  seed: 42
+  val_ratio: 0.06
+  holdout_ratio: 0.06
+  stage1_neg_val_ratio: 0.20
+  stage1_neg_holdout_ratio: 0.20
+  holdout_generators: null
+
+source_expert:
+  checkpoint: /scratch/ws/aaturevich-aic/runs/slava-moe-v6/best.pth
+  index: 0
+  use_ema: false
+
+scout:
+  size: 320
+  augmentation_size: 1024
+  aug_preset: mild_freq
+  soft_mask: true
+  model:
+    encoder: timm-efficientnet-b3
+    # Must already exist in the node cache; SLURM jobs deliberately run offline.
+    encoder_weights: imagenet
+    decoder_channels: [32, 16, 8, 8, 8]
+    selector_hidden: [128, 64]
+    area_classes: 4
+    use_forensic_stem: true
+    forensic_activation: abs
+    deep_supervision: true
+  training:
+    epochs: 12
+    batch_size: 16
+    val_batch_size: 16
+    grad_accumulation: 1
+    epoch_samples: 50000
+    lr: 0.0003
+    encoder_lr: 0.00003
+    weight_decay: 0.01
+    warmup_ratio: 0.05
+    lr_schedule: cosine
+    grad_clip: 1.0
+    neg_fraction: 0.20
+    small_boost: 0.5
+    num_workers: 8
+    channels_last: true
+    ema_decay: 0.999
+    log_every: 20
+    resume: null
+    limit_train: null
+    limit_val: null
+  loss:
+    fake_weight: 0.5
+    area_weight: 0.2
+    confidence_weight: 0.1
+    route_weight: 0.5
+    route_area: 0.03
+
+routing:
+  small_threshold: 0.5
+  # The train-only quantile clamp prevents either expert receiving zero work.
+  min_route_fraction: 0.05
+  batch_size: 32
+  num_workers: 8
+  channels_last: true
+  use_ema: true
+
+experts:
+  augmentation_size: 1024
+  training:
+    epochs: 5
+    batch_size: 4
+    val_batch_size: 4
+    grad_accumulation: 3
+    epoch_samples: 50000
+    lr: 0.000015
+    encoder_lr: 0.000003
+    weight_decay: 0.01
+    warmup_ratio: 0.03
+    lr_schedule: cosine
+    grad_clip: 1.0
+    neg_fraction: 0.10
+    overlap: 0.25
+    small_boost: 0.0
+    aug_preset: mild_freq
+    soft_mask: true
+    num_workers: 8
+    channels_last: true
+    ema_decay: 0.999
+    log_every: 20
+    resume: null
+    limit_train: null
+    limit_val: null
+  generalist:
+    small_boost: 0.0
+  small:
+    small_boost: 0.5
+    loss:
+      dice_weight: 1.25
+      lovasz_weight: 0.75
+      cls_weight: 0.35
+      aux_weight: 0.30
+      edge_weight: 0.35
+  loss:
+    bce_weight: 1.0
+    dice_weight: 1.0
+    lovasz_weight: 0.5
+    cls_weight: 0.5
+    aux_weight: 0.25
+    edge_weight: 0.2
+    negative_area_weight: 0.1
+    negative_area_target: 0.005
+    boundary_radius: 2

@@ -183,8 +183,23 @@ class ModelEma:
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
         msd = model.state_dict()
-        for k, v in self.module.state_dict().items():
-            if v.dtype.is_floating_point:
-                v.mul_(self.decay).add_(msd[k].detach(), alpha=1.0 - self.decay)
-            else:
-                v.copy_(msd[k])
+        esd = self.module.state_dict()
+        floating = [v for v in esd.values() if v.dtype.is_floating_point]
+        storages = {(v.device, v.untyped_storage().data_ptr()) for v in floating}
+        # Low precision changes foreach rounding; shared storage needs sequential updates.
+        if (any(v.dtype != torch.float32 for v in floating)
+                or any(v.dtype != msd[k].dtype for k, v in esd.items())
+                or len(storages) != len(floating)):
+            for k, v in esd.items():
+                if v.dtype.is_floating_point:
+                    v.mul_(self.decay).add_(msd[k].detach(), alpha=1.0 - self.decay)
+                else:
+                    v.copy_(msd[k])
+            return
+        current = [msd[k].detach() for k, v in esd.items() if v.dtype.is_floating_point]
+        if floating:
+            torch._foreach_mul_(floating, self.decay)
+            torch._foreach_add_(floating, current, alpha=1.0 - self.decay)
+        integer = [v for v in esd.values() if not v.dtype.is_floating_point]
+        if integer:
+            torch._foreach_copy_(integer, [msd[k] for k, v in esd.items() if not v.dtype.is_floating_point])

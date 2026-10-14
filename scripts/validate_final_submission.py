@@ -93,7 +93,12 @@ def validate(submission, test_csv, data=None, path_prefix=""):
                     with Image.open(io.BytesIO(source.read(path_prefix + row["img_path"]))) as image:
                         if mask.size != image.size:
                             raise ValueError(f"native mask size mismatch: {row['prediction_path']}: {mask.size} != {image.size}")
-    return {"submission": str(Path(submission).resolve()), "test_csv_sha256": hashlib.sha256(metadata).hexdigest(),
+    digest = hashlib.sha256()
+    with Path(submission).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return {"submission": str(Path(submission).resolve()), "submission_sha256": digest.hexdigest(),
+            "test_csv_sha256": hashlib.sha256(metadata).hexdigest(),
             "rows": len(expected), "png_masks": len(predictions), "coverage_and_order_verified": True,
             "png_mode_and_binary_verified": True, "native_sizes_verified": source is not None}
 

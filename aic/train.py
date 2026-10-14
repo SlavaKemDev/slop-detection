@@ -359,6 +359,7 @@ def main() -> None:
             "args": vars(args),
             "best": best,
             "manifest_sha256": split_hash,
+            "amp_dtype": str(amp_dtype).split(".")[-1],
         }
         torch.save(state, out_dir / "last.pth")
         if best["aic"] > best_aic:

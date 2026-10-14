@@ -75,6 +75,10 @@ def main() -> None:
     state = ckpt["ema"] if (args.use_ema and ckpt.get("ema")) else ckpt["model"]
     model.load_state_dict(state)
     model = model.to(device).eval()
+    channels_last = saved.get("channels_last", False)
+    if channels_last:
+        model = model.to(memory_format=torch.channels_last)
+    amp_dtype = torch.bfloat16 if ckpt.get("amp_dtype") == "bfloat16" else torch.float16
 
     with open(args.test_csv, newline="", encoding="utf-8") as f:
         rows = [r["img_path"].strip() for r in csv.DictReader(f)]
@@ -93,7 +97,9 @@ def main() -> None:
     idx = 0
     for batch in tqdm(loader, desc="predict"):
         images = batch["image"].to(device, non_blocking=True)
-        with torch.autocast(device_type=device.split(":")[0], dtype=torch.float16,
+        if channels_last:
+            images = images.to(memory_format=torch.channels_last)
+        with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype,
                             enabled=device == "cuda"):
             mask_logits, cls_logits = model(images)
         probs = torch.sigmoid(mask_logits.float()).cpu().numpy()[:, 0]

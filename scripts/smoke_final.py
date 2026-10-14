@@ -37,7 +37,7 @@ def main():
                         "--encoder", "resnet18", "--encoder-weights", "none",
                         "--num-experts", "2", "--size", "64", "--epochs", "1",
                         "--batch-size", "4", "--epoch-samples", "8", "--num-workers", "0",
-                        "--ema-decay", "0", "--native-val", "--no-forensic-stem"],
+                        "--ema-decay", "0", "--native-val", "--no-forensic-stem", "--channels-last"],
                        cwd=project, check=True)
         assert (run / "best.pth").exists() and (run / "last.pth").exists()
         assert (run / "split.json").exists()

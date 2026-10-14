@@ -82,6 +82,9 @@ def main() -> None:
 
     with open(args.test_csv, newline="", encoding="utf-8") as f:
         rows = [r["img_path"].strip() for r in csv.DictReader(f)]
+    if (not rows or any(not row for row in rows) or len(set(rows)) != len(rows)
+            or len({Path(row).stem for row in rows}) != len(rows)):
+        raise ValueError("test.csv requires nonempty unique img_path and distinct filename stems")
     print(f"тестовых изображений: {len(rows)}", flush=True)
 
     source = make_source(args.data)

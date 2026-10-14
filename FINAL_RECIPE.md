@@ -87,6 +87,20 @@ native-resize, пороги и запись PNG. FLOPs считаются для
 не подтверждает лимит H100; ограниченная выборка также не гарантирует deadline
 для каждого возможного размера изображения или другого CPU/диска.
 
-Инференс выбранного checkpoint использует `aic.predict` (num_experts восстанавливается
-из checkpoint), только RGB и сохранённые validation-пороги. Полный конкурсный
-test/submission и demo-комплект готовятся отдельным финальным шагом на сервере.
+После окончательного выбора весов/порогов финальный инференс запускается на
+официальном stage2 test ZIP. Его CSV извлекается как обычные метаданные; модели
+нужен только RGB. `img_path` в submission сохраняется из этого CSV:
+
+```bash
+python -m aic.predict --data /workspace/test_stage2.zip --test-csv /workspace/test.csv \
+  --path-prefix test_stage2/ --checkpoint /workspace/final-runs/<run>/best.pth \
+  --batch-size 1 --out /workspace/submission-stage2 --zip
+python scripts/validate_final_submission.py --submission /workspace/submission-stage2.zip \
+  --test-csv /workspace/test.csv --data /workspace/test_stage2.zip --path-prefix test_stage2/
+```
+
+`num_experts`, EMA, точность и validation-пороги восстанавливаются из checkpoint.
+Валидатор проверяет точные строки/порядок CSV, отдельные PNG `L` со значениями
+0/255, native-размеры RGB и отсутствие лишних/небезопасных файлов ZIP. Он не
+читает GT. Полный конкурсный test/submission и demo-комплект готовятся отдельным
+финальным шагом на сервере; готовность не следует из синтетического smoke.

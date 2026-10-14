@@ -228,7 +228,7 @@ def main():
     stage1_metadata = archive.read(csv_name)
     tables = {"stage1": pd.read_csv(io.BytesIO(stage1_metadata), dtype=str).fillna("")}
     stage2_csv = args.stage2_csv or hf_hub_download(args.stage2_repo, "train/train.csv", repo_type="dataset",
-                                                   token=True, revision=args.stage2_revision)
+                                                   revision=args.stage2_revision)
     tables["stage2"] = pd.read_csv(stage2_csv, dtype=str).fillna("")
     for table in tables.values():
         missing = {"orgl_img_path", "chng_img_path", "gt_path"} - set(table.columns)
@@ -290,7 +290,7 @@ def main():
             if i % 100 == 0:
                 print(f"stage1 files {i}/{len(stage1_paths)}", flush=True)
         def fetch_stage2(path):
-            hf_hub_download(args.stage2_repo, path, repo_type="dataset", token=True,
+            hf_hub_download(args.stage2_repo, path, repo_type="dataset",
                             revision=args.stage2_revision, local_dir=out)
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             list(pool.map(fetch_stage2, [p for p, stage in paths.items() if stage == "stage2"]))

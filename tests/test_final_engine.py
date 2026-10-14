@@ -7,7 +7,7 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from aic.data import make_balanced_sampler
+from aic.data import DatasetConfig, ManipulationDataset, make_balanced_sampler
 from aic.engine import EPS, collect_val_stats, train_one_epoch
 from aic.losses import SegmentationLoss
 
@@ -55,6 +55,27 @@ class RoutedFixture(torch.nn.Module):
 
 
 class FinalEngineTest(unittest.TestCase):
+    def test_training_labels_follow_final_mask_but_validation_keeps_native_label(self):
+        index = pd.DataFrame([dict(img_path="image.png", mask_path="mask.png",
+                                   label=1, recompress=0, expert=1)])
+        image = np.zeros((8, 8, 3), np.uint8)
+        tiny_mask = np.zeros((8, 8), np.uint8)
+        tiny_mask[7, 7] = 1  # Nearest resize to 2x2 drops this pixel.
+        for train, remove_by_augmentation in [(True, False), (True, True), (False, False)]:
+            with self.subTest(train=train, remove_by_augmentation=remove_by_augmentation):
+                dataset = ManipulationDataset(index, object(), config=DatasetConfig(size=2, train=train))
+                def augment(image, mask):
+                    return dict(image=image, mask=np.zeros_like(mask) if remove_by_augmentation else mask)
+                dataset.augs = augment
+                mask = np.ones((8, 8), np.uint8) if remove_by_augmentation else tiny_mask
+                with mock.patch.object(dataset, "_load_image", return_value=image), mock.patch.object(
+                    dataset, "_load_mask", return_value=mask
+                ):
+                    sample = dataset[0]
+                self.assertEqual(sample["mask"].sum().item(), 0)
+                self.assertEqual(sample["label"].item(), 0 if train else 1)
+                self.assertEqual(sample["expert"].item(), -1 if train else 1)
+
     def test_stage_and_label_sampler_has_requested_expected_fractions(self):
         index = pd.DataFrame(dict(stage=["stage1"] * 7 + ["stage2"] * 5,
                                   label=[1] * 5 + [0] * 2 + [1] * 2 + [0] * 3))

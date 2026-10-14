@@ -18,7 +18,9 @@ python -c 'import os; assert os.getenv("COMET_API_KEY") and os.getenv("COMET_WOR
 if [[ ! -f "$data_dir/index.csv" ]]; then
   stage1_zip=/workspace/train_stage1.zip
   python scripts/download_train_archive.py --out "$stage1_zip"
+  python -c 'from pathlib import Path; from scripts.prepare_stage2_hf import download; download("train_stage2.zip", Path("/workspace/train_stage2.zip"))'
   python scripts/prepare_final_data.py --out "$data_dir" --stage1 "$stage1_zip" \
+    --stage2-archive /workspace/train_stage2.zip \
     --stage1-train-limit 12000 --stage1-val-limit 512 --download --allow-full-download --workers 16
 fi
 

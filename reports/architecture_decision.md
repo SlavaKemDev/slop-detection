@@ -100,6 +100,8 @@ by these smoke checks.
 stage/positive-clean sampling stratum, native Dice/area after the same resize
 and threshold order as inference (including GT/RGB size mismatch), and router
 cross entropy applied only to known training-family labels while clean routes
-remain valid. The full local unittest suite passes 11 tests, with one existing
-`datasets` integration test skipped because that dependency is supplied on the
-remote preparation environment.
+remain valid. The full local unittest suite runs 24 tests: 23 pass and one
+optional `datasets` integration test is skipped. The synthetic end-to-end routed
+smoke also passes without downloading data or pretrained weights. Tests cover
+unchanged archive/HF metadata and folds, and train labels when resize or
+augmentation removes the entire edit; native validation retains its labels.

@@ -1,4 +1,6 @@
 import io
+import csv
+import hashlib
 import tempfile
 import unittest
 import zipfile
@@ -8,7 +10,8 @@ from unittest.mock import patch
 import pandas as pd
 from PIL import Image
 
-from scripts.prepare_final_data import HTTPRangeFile, audit_original_duplicates, canonical_id, grouped_table, make_manifest, safe_relative
+from scripts.prepare_final_data import HTTPRangeFile, audit_original_duplicates, canonical_id, extract_stage2_files, grouped_table, make_manifest, safe_relative, stage2_archive_metadata
+from scripts.prepare_stage2_hf import prepare_archive, repository_path
 
 
 class FinalPreparationTests(unittest.TestCase):
@@ -84,6 +87,47 @@ class FinalPreparationTests(unittest.TestCase):
                                  "split": ["train", "val"]})
             with self.assertRaisesRegex(ValueError, "crosses folds"):
                 audit_original_duplicates(rows, root)
+
+    def test_stage2_archive_matches_hf_paths_csv_and_fixed_groups(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "stage2.zip"
+            names = ["stage2/train/src/0123456789ab_407614_orig_1024.jpg",
+                     "stage2/train/img/0123456789ab_407614_mask_segm.png_ps_0.jpg",
+                     "stage2/train/mask/0123456789ab_407614_mask_segm_1024.png"]
+            stream = io.StringIO(newline="")
+            writer = csv.writer(stream)
+            writer.writerow(["orgl_img_path", "chng_img_path", "gt_path"])
+            writer.writerow(names)
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("stage2/train.csv", stream.getvalue())
+                for name in names:
+                    archive.writestr(name, b"unchanged pixels")
+            expected = root / "hf"
+            prepare_archive(path, expected)
+            expected_metadata = (expected / "train/train.csv").read_bytes()
+            with zipfile.ZipFile(path) as archive:
+                with patch("scripts.prepare_final_data.STAGE2_CSV_SHA256", hashlib.sha256(expected_metadata).hexdigest()):
+                    metadata, mapping = stage2_archive_metadata(archive)
+                self.assertEqual(metadata, expected_metadata)
+                out = root / "adapted"
+                paths = [repository_path(name) for name in names]
+                extract_stage2_files(archive, mapping, paths, out)
+                for name in names:
+                    self.assertEqual((out / repository_path(name)).read_bytes(), b"unchanged pixels")
+                old = pd.read_csv(io.BytesIO(expected_metadata), dtype=str)
+                adapted = pd.read_csv(io.BytesIO(metadata), dtype=str)
+                pd.testing.assert_frame_equal(grouped_table({"stage2": old}), grouped_table({"stage2": adapted}))
+                with self.assertRaisesRegex(ValueError, "pinned stage2"):
+                    stage2_archive_metadata(archive)
+
+    def test_stage2_archive_rejects_non_train_member(self):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr("test_stage2/test.csv", "img_path\nunused.jpg\n")
+        with zipfile.ZipFile(data) as archive:
+            with self.assertRaisesRegex(ValueError, "Expected stage2 train"):
+                stage2_archive_metadata(archive)
 
 
 if __name__ == "__main__":

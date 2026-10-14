@@ -8,10 +8,12 @@ Stage1 ZIP members are fetched with HTTP ranges, never the whole remote ZIP.
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import io
 import json
 import re
+import stat
 import sys
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -26,9 +28,11 @@ from urllib3.exceptions import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aic.index import _DisjointSet
+from scripts.prepare_stage2_hf import repository_path
 
 STAGE1_URL = "https://huggingface.co/datasets/QwertyNice/Digital_Detective_AIC2026/resolve/main/train_stage1.zip"
 STAGE2_REPO = "SlavaKemDev/slop-detection"
+STAGE2_CSV_SHA256 = "b3d1dd39bd28e69c5e700bcd96d108d8509b4fe046ead1f7544ef35a803963ef"
 
 
 class HTTPRangeFile(io.RawIOBase):
@@ -131,6 +135,56 @@ def safe_relative(value: str) -> str:
     return path.as_posix()
 
 
+def stage2_archive_metadata(archive: zipfile.ZipFile) -> tuple[bytes, dict[str, str]]:
+    """Reproduce the pinned HF train CSV using the existing archive mapping."""
+    mapping = {}
+    for item in archive.infolist():
+        if item.is_dir():
+            continue
+        path = PurePosixPath(safe_relative(item.filename))
+        if (path.parts[:2] != ("stage2", "train") and item.filename != "stage2/train.csv") or stat.S_ISLNK(item.external_attr >> 16):
+            raise ValueError(f"Expected stage2 train archive member: {item.filename}")
+        if item.filename in mapping:
+            raise ValueError(f"Duplicate ZIP member: {item.filename}")
+        mapping[item.filename] = repository_path(item.filename)
+    reader = csv.DictReader(io.StringIO(archive.read("stage2/train.csv").decode("utf-8-sig"), newline=""))
+    fields = ["orgl_img_path", "chng_img_path", "gt_path"]
+    if reader.fieldnames != fields:
+        raise ValueError("Unexpected stage2 train.csv columns")
+    rows = list(reader)
+    for row in rows:
+        for field in fields:
+            if not row[field] and field == "orgl_img_path":
+                continue
+            if row[field] not in mapping:
+                raise ValueError(f"Missing train.csv archive member: {row[field]}")
+            row[field] = mapping[row[field]]
+    stream = io.StringIO(newline="")
+    writer = csv.DictWriter(stream, fieldnames=fields)
+    writer.writeheader()
+    writer.writerows(rows)
+    metadata = stream.getvalue().encode("utf-8")
+    if hashlib.sha256(metadata).hexdigest() != STAGE2_CSV_SHA256:
+        raise ValueError("Archive train CSV differs from the pinned stage2 metadata")
+    inverse = {target: original for original, target in mapping.items()}
+    if len(inverse) != len(mapping):
+        raise ValueError("Archive members collide after HF path mapping")
+    return metadata, inverse
+
+
+def extract_stage2_files(archive: zipfile.ZipFile, mapping: dict[str, str], paths: list[str], out: Path):
+    for i, path in enumerate(paths, 1):
+        item = archive.getinfo(mapping[path])
+        destination = out / path
+        if not destination.exists() or destination.stat().st_size != item.file_size:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            temporary = destination.with_name(destination.name + ".part")
+            temporary.write_bytes(archive.read(item))
+            temporary.replace(destination)
+        if i % 1000 == 0:
+            print(f"stage2 archive files {i}/{len(paths)}", flush=True)
+
+
 def source_family(path: str, stage: str) -> str:
     for family in ("flux1filldev", "flux1dev"):
         if family in path:
@@ -201,6 +255,7 @@ def main():
     parser.add_argument("--stage2-repo", default=STAGE2_REPO)
     parser.add_argument("--stage2-revision", default="80cb4c8f33b645e9230e7cfe706b7a1823338b4a")
     parser.add_argument("--stage2-csv", help="existing HF train/train.csv, avoiding metadata download")
+    parser.add_argument("--stage2-archive", help="verified local train_stage2.zip; avoid HF per-file requests")
     parser.add_argument("--limit-per-stage", type=int)
     parser.add_argument("--stage1-train-limit", type=int)
     parser.add_argument("--stage1-val-limit", type=int)
@@ -228,8 +283,17 @@ def main():
     csv_name = next(n for n in names if n.endswith("stage1/train.csv"))
     stage1_metadata = archive.read(csv_name)
     tables = {"stage1": pd.read_csv(io.BytesIO(stage1_metadata), dtype=str).fillna("")}
-    stage2_csv = args.stage2_csv or hf_hub_download(args.stage2_repo, "train/train.csv", repo_type="dataset",
-                                                   revision=args.stage2_revision)
+    stage2_archive = zipfile.ZipFile(args.stage2_archive) if args.stage2_archive else None
+    if stage2_archive:
+        stage2_metadata, stage2_mapping = stage2_archive_metadata(stage2_archive)
+        if args.stage2_csv and Path(args.stage2_csv).read_bytes() != stage2_metadata:
+            raise ValueError("--stage2-csv differs from the supplied train archive")
+        stage2_csv = out / "train/train.csv"
+        stage2_csv.parent.mkdir(parents=True, exist_ok=True)
+        stage2_csv.write_bytes(stage2_metadata)
+    else:
+        stage2_csv = args.stage2_csv or hf_hub_download(args.stage2_repo, "train/train.csv", repo_type="dataset",
+                                                       revision=args.stage2_revision)
     tables["stage2"] = pd.read_csv(stage2_csv, dtype=str).fillna("")
     for table in tables.values():
         missing = {"orgl_img_path", "chng_img_path", "gt_path"} - set(table.columns)
@@ -290,11 +354,15 @@ def main():
                 temporary.replace(destination)
             if i % 100 == 0:
                 print(f"stage1 files {i}/{len(stage1_paths)}", flush=True)
-        def fetch_stage2(path):
-            hf_hub_download(args.stage2_repo, path, repo_type="dataset",
-                            revision=args.stage2_revision, local_dir=out)
-        with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            list(pool.map(fetch_stage2, [p for p, stage in paths.items() if stage == "stage2"]))
+        stage2_paths = [p for p, stage in paths.items() if stage == "stage2"]
+        if stage2_archive:
+            extract_stage2_files(stage2_archive, stage2_mapping, stage2_paths, out)
+        else:
+            def fetch_stage2(path):
+                hf_hub_download(args.stage2_repo, path, repo_type="dataset",
+                                revision=args.stage2_revision, local_dir=out)
+            with ThreadPoolExecutor(max_workers=args.workers) as pool:
+                list(pool.map(fetch_stage2, stage2_paths))
         stats = []
         for path in selected["gt_path"].unique():
             info = mask_info((out / path).read_bytes(), count_values=args.limit_per_stage is not None)
@@ -306,6 +374,7 @@ def main():
     manifest.to_csv(out / "index.csv", index=False)
     summary = {"split_sha256": split_hash, "seed": args.seed, "val_ratio": args.val_ratio,
                "stage2_revision": args.stage2_revision,
+               "stage2_archive": args.stage2_archive,
                "metadata_sha256": {"stage1": hashlib.sha256(stage1_metadata).hexdigest(),
                                    "stage2": hashlib.sha256(Path(stage2_csv).read_bytes()).hexdigest()},
                "metadata_rows": full["stage"].value_counts().to_dict(),

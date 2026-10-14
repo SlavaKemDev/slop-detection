@@ -233,12 +233,15 @@ class ManipulationDataset(Dataset):
             out = self.augs(image=img, mask=mask)
             img, mask = out["image"], out["mask"]
 
+        # Ресайз/геометрия могут удалить крошечную правку; native validation сохраняет исходную метку.
+        label = float(mask.any()) if self.cfg.train else float(self.labels[idx])
+        expert = -1 if self.cfg.train and label == 0 else int(self.experts[idx])
         x = (img.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
         return {
             "image": torch.from_numpy(x.transpose(2, 0, 1).copy()),
             "mask": torch.from_numpy(mask.astype(np.float32)).unsqueeze(0),
-            "label": torch.tensor(float(self.labels[idx])),
-            "expert": torch.tensor(int(self.experts[idx])),
+            "label": torch.tensor(label),
+            "expert": torch.tensor(expert),
             "index": idx,
         }
 

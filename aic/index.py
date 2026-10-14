@@ -82,10 +82,18 @@ def build_index(
     src_negative_limit: int | None = None,
     seed: int = 42,
 ) -> pd.DataFrame:
-    """Собрать обучающий индекс из подготовленного ``stage1/train.csv``."""
+    """Собрать обучающий индекс из подготовленного ``stage1/train.csv``.
+
+    Таблица ``scripts/build_stage2_index.py`` приносит свои ``group``/``split``/``stage``:
+    они переносятся как есть, а оригиналы stage2 не перекодируются (у них тот же JPEG,
+    что у правок).
+    """
     df = _read_table(train_table)
     df = df.reset_index(drop=True)
-    df["group"] = assign_groups(df)
+    if "group" not in df:
+        df["group"] = assign_groups(df)
+    stage = df["stage"] if "stage" in df else pd.Series("stage1", index=df.index)
+    extra = [c for c in ("split", "stage") if c in df]
 
     stage1 = pd.DataFrame(
         {
@@ -93,10 +101,11 @@ def build_index(
             "mask_path": df["gt_path"],
             "label": (~df["is_neg"]).astype(int),
             "group": df["group"],
-            "kind": np.where(df["is_neg"], "stage1_neg", "stage1_pos"),
+            "kind": np.where(df["is_neg"], "stage1_neg", stage + "_pos"),
             "recompress": 0,
             "area_frac": df["area_frac"],
             "source": df["source"],
+            **{c: df[c] for c in extra},
         }
     )
 
@@ -115,9 +124,11 @@ def build_index(
                     "label": 0,
                     "group": src["group"],
                     "kind": "src_neg",
-                    "recompress": 100,  # выровнять профиль сжатия с img/ и test
+                    # выровнять профиль сжатия src stage1 (q95) с img/ и test (q100)
+                    "recompress": np.where(stage[src.index] == "stage1", 100, 0),
                     "area_frac": 0.0,
                     "source": src["source"],
+                    **{c: src[c] for c in extra},
                 }
             )
         )

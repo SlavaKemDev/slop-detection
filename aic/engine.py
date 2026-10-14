@@ -233,7 +233,7 @@ def aic_from_stats(
             sel = (~is_pos) & (stats.kind == kind)
             if sel.any():
                 out[f"fpr_{kind}"] = float(false_alarm[sel].mean())
-        for kind in ("holdout_gen", "holdout_sib", "stage1_pos"):
+        for kind in ("holdout_gen", "holdout_sib", "stage1_pos", "stage2_pos"):
             sel = is_pos & (stats.kind == kind)
             if sel.any():
                 out[f"dice_{kind}"] = float(dice[sel].mean())

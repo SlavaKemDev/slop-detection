@@ -461,7 +461,7 @@ class RouterDataset(Dataset):
 
 def make_balanced_sampler(index, neg_fraction: float = 0.3, seed: int = 42,
                           num_samples: int | None = None,
-                          small_boost: float = 0.0):
+                          small_boost: float = 0.0, stage2_fraction: float | None = None):
     """Сэмплер, выводящий долю негативов в батче на заданный уровень.
 
     В stage1 негативов всего 3%, а метрика штрафует ложные срабатывания наравне
@@ -485,6 +485,15 @@ def make_balanced_sampler(index, neg_fraction: float = 0.3, seed: int = 42,
         weights = weights.astype(np.float64)
         weights[positive] *= multiplier[positive]
         weights[positive] *= (1.0 - neg_fraction) / weights[positive].sum()
+    if stage2_fraction is not None and "stage" in index:
+        # Внутри позитивов и внутри негативов stage2 получает ровно stage2_fraction массы
+        weights = weights.astype(np.float64)
+        is_s2 = index["stage"].to_numpy() == "stage2"
+        for cls in (labels == 1, labels == 0):
+            mass = weights[cls].sum()
+            for part, share in ((cls & is_s2, stage2_fraction), (cls & ~is_s2, 1 - stage2_fraction)):
+                if part.any():
+                    weights[part] *= share * mass / weights[part].sum()
     generator = torch.Generator().manual_seed(seed)
     return torch.utils.data.WeightedRandomSampler(
         torch.as_tensor(weights, dtype=torch.double),

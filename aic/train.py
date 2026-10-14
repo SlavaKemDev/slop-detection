@@ -122,6 +122,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--stage1-neg-val-ratio", type=float, default=0.20)
     parser.add_argument("--stage1-neg-holdout-ratio", type=float, default=0.20)
     parser.add_argument("--holdout-generators", default=None)
+    parser.add_argument("--stage2-fraction", type=float, default=None,
+                        help="доля stage2 внутри позитивов и внутри негативов сэмплера")
+    parser.add_argument("--fpr-neg-kinds", default="stage1_neg",
+                        help="виды негативов для FPR при подборе порогов, через запятую")
 
     parser.add_argument("--cls-weight", type=float, default=0.5)
     parser.add_argument("--dice-weight", type=float, default=1.0)
@@ -277,6 +281,9 @@ def _validation_slices(stats, best: dict, metadata: pd.DataFrame) -> dict[str, f
     if positive.any():
         result["diagnostics/complete_miss_rate"] = float((dice[positive] < 0.1).mean())
         result["diagnostics/median_dice"] = float(np.median(dice[positive]))
+    source = metadata["source"].astype(str).to_numpy()
+    for name in np.unique(source[positive]):
+        result[f"dice_source/{name}"] = float(dice[positive & (source == name)].mean())
     return result
 
 
@@ -545,12 +552,19 @@ def main() -> None:
     )
     generators = ([item.strip() for item in args.holdout_generators.split(",") if item.strip()]
                   if args.holdout_generators else None)
-    train_index, val_index, holdout_index = make_three_way_split(
-        index, val_ratio=args.val_ratio, holdout_ratio=args.holdout_ratio,
-        seed=args.seed, stage1_neg_val_ratio=args.stage1_neg_val_ratio,
-        stage1_neg_holdout_ratio=args.stage1_neg_holdout_ratio,
-        holdout_generators=generators,
-    )
+    if "split" in index:
+        # Фиксированное командное разбиение из build_stage2_index.py; drop не участвует.
+        train_index = index[index["split"] == "train"].reset_index(drop=True)
+        val_index = index[index["split"] == "val"].reset_index(drop=True)
+        holdout_index = index.iloc[:0]
+    else:
+        train_index, val_index, holdout_index = make_three_way_split(
+            index, val_ratio=args.val_ratio, holdout_ratio=args.holdout_ratio,
+            seed=args.seed, stage1_neg_val_ratio=args.stage1_neg_val_ratio,
+            stage1_neg_holdout_ratio=args.stage1_neg_holdout_ratio,
+            holdout_generators=generators,
+        )
+    neg_kinds = tuple(k.strip() for k in args.fpr_neg_kinds.split(",") if k.strip())
     validation_routes = (_load_validation_routes(args.val_route_manifest, val_index)
                          if args.expert_role != "general" else None)
     train_index = filter_expert_training(
@@ -621,7 +635,7 @@ def main() -> None:
         }
     sampler = make_balanced_sampler(
         train_index, args.neg_fraction, _resolved_sampler_seed(args), args.epoch_samples,
-        small_boost=args.small_boost,
+        small_boost=args.small_boost, stage2_fraction=args.stage2_fraction,
     )
     train_loader = DataLoader(
         train_dataset, batch_size=args.batch_size, sampler=sampler,
@@ -743,10 +757,10 @@ def main() -> None:
                 ema.module if ema is not None else model, val_loader, device, thresholds,
                 amp_dtype, desc="initial-val", kind=val_index["kind"].to_numpy(),
                 channels_last=args.channels_last)
-        initial_best = tune_thresholds(initial_stats)
+        initial_best = tune_thresholds(initial_stats, neg_kinds=neg_kinds)
         initial_best.update(_validation_slices(initial_stats, initial_best, val_index))
         common = aic_from_stats(initial_stats, int(np.argmin(abs(thresholds - .5))),
-                                .8, 0, neg_kinds=("stage1_neg",))
+                                .8, 0, neg_kinds=neg_kinds)
         common.update(threshold=.5, cls_threshold=.8, min_area=0)
         common.update(_validation_slices(initial_stats, common, val_index))
         initial_aic = initial_best["aic"]
@@ -774,7 +788,7 @@ def main() -> None:
             eval_model, val_loader, device, thresholds, amp_dtype,
             kind=val_index["kind"].to_numpy(), channels_last=args.channels_last,
         )
-        best = tune_thresholds(stats)
+        best = tune_thresholds(stats, neg_kinds=neg_kinds)
         best.update(_validation_slices(stats, best, val_index))
         if args.expert_role != "general":
             assert validation_routes is not None
@@ -789,7 +803,7 @@ def main() -> None:
         record = {"epoch": epoch, **losses, **best,
                   "seconds": round(time.time() - started, 1)}
         common = aic_from_stats(stats, int(np.argmin(abs(thresholds - .5))), .8, 0,
-                                neg_kinds=("stage1_neg",))
+                                neg_kinds=neg_kinds)
         record.update({"common_050_080/" + key: value for key, value in common.items()})
         if initial_aic is not None:
             record["delta_aic_from_initial_native"] = best["aic"] - initial_aic

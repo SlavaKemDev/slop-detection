@@ -129,6 +129,29 @@ class FinalPreparationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Expected stage2 train"):
                 stage2_archive_metadata(archive)
 
+    def test_unreadable_original_exclusion_keeps_edit_and_group(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = "4f5e7c2a8bd2_000000178040.jpg"
+            edit = "0123456789ab_coco_000000178040_inpaintanything.jpg"
+            (root / original).write_bytes(b"invalid JPEG")
+            Image.new("RGB", (2, 2), "red").save(root / edit)
+            rows = grouped_table({"stage1": pd.DataFrame({"orgl_img_path": [original],
+                                                         "chng_img_path": [edit], "gt_path": ["mask.png"]})})
+            before = rows.copy(deep=True)
+            excluded = set()
+            self.assertEqual(audit_original_duplicates(rows, root, excluded), 0)
+            self.assertEqual(excluded, {original})
+            manifest = make_manifest(rows, {"mask.png": 0.25}, excluded)
+            self.assertEqual(manifest["img_path"].tolist(), [edit])
+            self.assertEqual(manifest["group"].tolist(), rows["group"].tolist())
+            self.assertEqual(manifest["split"].tolist(), rows["split"].tolist())
+            self.assertEqual(manifest["label"].tolist(), [1])
+            pd.testing.assert_frame_equal(rows, before)
+            logged = pd.read_csv(root / "unreadable_originals.csv")
+            self.assertEqual(logged["img_path"].tolist(), [original])
+            self.assertTrue(logged.loc[0, "error"])
+
 
 if __name__ == "__main__":
     unittest.main()

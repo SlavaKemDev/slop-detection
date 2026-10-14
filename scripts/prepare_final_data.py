@@ -208,7 +208,7 @@ def mask_info(raw: bytes, count_values: bool = True) -> dict:
     return info
 
 
-def make_manifest(rows: pd.DataFrame, areas: dict[str, float]) -> pd.DataFrame:
+def make_manifest(rows: pd.DataFrame, areas: dict[str, float], bad_originals: set[str] | None = None) -> pd.DataFrame:
     """Keep originals with their edits' fold and only once per physical path."""
     edits = pd.DataFrame({
         "img_path": rows["chng_img_path"], "mask_path": rows["gt_path"],
@@ -221,6 +221,7 @@ def make_manifest(rows: pd.DataFrame, areas: dict[str, float]) -> pd.DataFrame:
     edits["kind"] = [f"{s}_{'unknown' if label < 0 else 'pos' if label else 'neg'}"
                      for s, label in zip(edits["stage"], edits["label"])]
     originals = rows[rows["orgl_img_path"].ne("")].drop_duplicates("orgl_img_path")
+    originals = originals[~originals["orgl_img_path"].isin(bad_originals or ())]
     negatives = pd.DataFrame({"img_path": originals["orgl_img_path"], "mask_path": "", "label": 0,
                               "group": originals["group"], "split": originals["split"], "kind": "src_neg",
                               "recompress": [100 if s == "stage1" else 0 for s in originals["stage"]],
@@ -232,17 +233,28 @@ def make_manifest(rows: pd.DataFrame, areas: dict[str, float]) -> pd.DataFrame:
     return result
 
 
-def audit_original_duplicates(rows: pd.DataFrame, out: Path) -> int:
+def audit_original_duplicates(rows: pd.DataFrame, out: Path, bad_originals: set[str] | None = None) -> int:
     """Fail if an exact RGB duplicate crosses the fixed folds."""
     hashes = []
+    unreadable = []
     for row in rows[rows["orgl_img_path"].ne("")].drop_duplicates("orgl_img_path").itertuples(index=False):
         path = out / row.orgl_img_path
-        with Image.open(path) as image:
-            pixels = np.asarray(image.convert("RGB"))
+        try:
+            with Image.open(path) as image:
+                pixels = np.asarray(image.convert("RGB"))
+        except OSError as exc:
+            if bad_originals is None or not path.is_file():
+                raise
+            bad_originals.add(row.orgl_img_path)
+            unreadable.append({"img_path": row.orgl_img_path, "stage": row.stage, "split": row.split,
+                               "group": row.group, "error": str(exc)})
+            continue
         digest = hashlib.sha256(str(pixels.shape).encode() + pixels.tobytes()).hexdigest()
         hashes.append({"img_path": row.orgl_img_path, "group": row.group, "split": row.split, "pixel_sha256": digest})
     table = pd.DataFrame(hashes, columns=["img_path", "group", "split", "pixel_sha256"])
     table.to_csv(out / "original_hashes.csv", index=False)
+    pd.DataFrame(unreadable, columns=["img_path", "stage", "split", "group", "error"]).to_csv(
+        out / "unreadable_originals.csv", index=False)
     if table.groupby("pixel_sha256")["split"].nunique().max() > 1:
         raise ValueError("exact original RGB duplicate crosses folds; fix canonical linkage before training")
     return int(table["pixel_sha256"].duplicated().sum())
@@ -337,6 +349,7 @@ def main():
             parts.append(part if limit is None else part.sample(min(limit, len(part)), random_state=args.seed))
         selected = pd.concat(parts).sort_index()
     selected.to_csv(out / "selected_rows.csv", index=False)
+    bad_originals: set[str] = set()
     if args.download:
         paths = {p: stage for row in selected.itertuples(index=False)
                  for p, stage in ((row.orgl_img_path, row.stage), (row.chng_img_path, row.stage), (row.gt_path, row.stage)) if p}
@@ -369,8 +382,16 @@ def main():
             areas[path] = info["area_frac"]
             stats.append({"mask_path": path, **info})
         pd.DataFrame(stats).to_csv(out / "mask_stats.csv", index=False)
-        duplicate_originals = audit_original_duplicates(selected, out)
-    manifest = make_manifest(selected, areas)
+        for path in selected.loc[selected["split"].eq("val"), "chng_img_path"].drop_duplicates():
+            try:
+                with Image.open(out / path) as image:
+                    image.convert("RGB").load()
+            except OSError as exc:
+                raise ValueError(f"Unreadable validation edit: {path}") from exc
+        duplicate_originals = audit_original_duplicates(selected, out, bad_originals)
+        if bad_originals:
+            print(f"Excluded unreadable clean originals: {sorted(bad_originals)}", flush=True)
+    manifest = make_manifest(selected, areas, bad_originals)
     manifest.to_csv(out / "index.csv", index=False)
     summary = {"split_sha256": split_hash, "seed": args.seed, "val_ratio": args.val_ratio,
                "stage2_revision": args.stage2_revision,
@@ -382,6 +403,7 @@ def main():
                "manifest_rows": len(manifest), "downloaded": args.download,
                "mask_threshold": ">128", "range_bytes": getattr(archive_file, "downloaded", 0),
                "duplicate_originals": duplicate_originals if args.download else None,
+               "excluded_originals": sorted(bad_originals),
                "limitation": "Canonical source IDs link both stages; exact RGB hash audit covers downloaded originals only."
                               " Differently resized or re-encoded scenes rely on source IDs."}
     (out / "manifest.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")

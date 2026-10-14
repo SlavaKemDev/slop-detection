@@ -55,7 +55,7 @@ def log_submission(run_dir, submission, validation):
                                     log_git_metadata=False, log_git_patch=False, auto_metric_logging=False,
                                     auto_param_logging=False, auto_output_logging=False)
     try:
-        experiment.log_parameters({"submission/" + name: value for name, value in metadata.items()})
+        experiment.log_parameters({f"submission/{submission.stem}/{name}": value for name, value in metadata.items()})
         experiment.log_asset(str(submission))
         experiment.log_asset(str(validation))
         metadata["comet_url"] = experiment.url

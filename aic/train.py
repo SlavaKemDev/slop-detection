@@ -100,6 +100,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--comet-project", default=None)
     p.add_argument("--comet-name", default=None)
     p.add_argument("--stage2-fraction", type=float, default=0.75)
+    p.add_argument("--stage1-official-neg-fraction", type=float, default=None,
+                   help="доля official stage1_neg среди stage1 train-негативов; source src_neg получает остаток")
     return p.parse_args()
 
 
@@ -127,6 +129,8 @@ def main() -> None:
     args = parse_args()
     if args.init_from_ema and (not args.init_from or args.resume):
         raise ValueError("--init-from-ema requires --init-from without --resume")
+    if args.stage1_official_neg_fraction is not None and not args.prepared_index:
+        raise ValueError("--stage1-official-neg-fraction requires --prepared-index")
     set_seed(args.seed)
 
     # Воркеры загрузчика передают тензоры через разделяемую память. Стратегия по
@@ -202,12 +206,17 @@ def main() -> None:
     if args.comet_project:
         if not os.environ.get("COMET_API_KEY") or not os.environ.get("COMET_WORKSPACE"):
             raise RuntimeError("COMET_API_KEY and COMET_WORKSPACE required; load .env on the server")
-        from comet_ml import Experiment
-        experiment = Experiment(project_name=args.comet_project,
-                                workspace=os.environ["COMET_WORKSPACE"],
-                                auto_metric_logging=False, auto_param_logging=False,
-                                log_code=False, log_env_details=False, log_env_host=False)
-        experiment.set_name(args.comet_name or out_dir.name)
+        from comet_ml import Experiment, ExistingExperiment
+        logging_options = dict(auto_metric_logging=False, auto_param_logging=False,
+                               log_code=False, log_env_details=False, log_env_host=False)
+        comet_path = out_dir / "comet.json"
+        if args.resume and comet_path.is_file():
+            previous_key = json.loads(comet_path.read_text())["key"]
+            experiment = ExistingExperiment(previous_experiment=previous_key, **logging_options)
+        else:
+            experiment = Experiment(project_name=args.comet_project,
+                                    workspace=os.environ["COMET_WORKSPACE"], **logging_options)
+            experiment.set_name(args.comet_name or out_dir.name)
         experiment.log_parameters({**vars(args), "manifest_sha256": split_hash})
         experiment.log_asset(str(out_dir / "split.json"))
         for artifact in ("EDA_FINDINGS_STAGE2.md", "reports/stage1_eda.md", "reports/stage2_eda.md",
@@ -233,7 +242,8 @@ def main() -> None:
 
     sampler = make_balanced_sampler(train_idx, args.neg_fraction, args.seed,
                                     num_samples=args.epoch_samples,
-                                    stage2_fraction=args.stage2_fraction if args.prepared_index else None)
+                                    stage2_fraction=args.stage2_fraction if args.prepared_index else None,
+                                    stage1_official_neg_fraction=args.stage1_official_neg_fraction)
     train_loader = DataLoader(
         train_ds, batch_size=args.batch_size, sampler=sampler,
         shuffle=sampler is None, num_workers=args.num_workers,

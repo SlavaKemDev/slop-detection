@@ -69,6 +69,22 @@ def export_checkpoint(parent: dict, policy: str, best: dict, metadata: dict) -> 
     }
 
 
+def export_policy_run(parent: dict, policy: str, best: dict, metadata: dict, out: Path, comet: dict) -> Path:
+    """Save one evaluated policy as a run usable by predict and submission logging."""
+    if policy not in POLICIES:
+        raise ValueError(f"Unknown export policy: {policy}")
+    directory = out / policy
+    directory.mkdir()  # Never overwrite a previous policy or its checkpoints.
+    temporary = directory / "best.pth.tmp"
+    torch.save(export_checkpoint(parent, policy, best, metadata), temporary)
+    temporary.replace(directory / "best.pth")
+    (directory / "best.json").write_text(json.dumps(best, indent=2), encoding="utf-8")
+    (directory / "split.json").write_text(json.dumps({"manifest_sha256": parent["manifest_sha256"],
+                                                     "val_rows": metadata["stage2_val_rows"]}, indent=2), encoding="utf-8")
+    (directory / "comet.json").write_text(json.dumps(comet, indent=2), encoding="utf-8")
+    return directory
+
+
 def final_validation(index_path: Path, checkpoint: dict) -> pd.DataFrame:
     digest = hashlib.sha256(index_path.read_bytes()).hexdigest()
     if digest != checkpoint.get("manifest_sha256"):
@@ -106,11 +122,15 @@ def main() -> None:
     parser.add_argument("--comet-project", default="aiijc26-slava-stage2-eda-moe")
     parser.add_argument("--baseline-result", type=Path,
                         help="single-model best.json with adjacent split.json from the same manifest")
+    parser.add_argument("--export-all", action="store_true",
+                        help="export all four evaluated policies into separate predict-compatible run directories")
     args = parser.parse_args()
     if not os.environ.get("COMET_API_KEY") or not os.environ.get("COMET_WORKSPACE"):
         raise RuntimeError("COMET_API_KEY and COMET_WORKSPACE must be loaded by the server launcher")
     if (args.out / "winner.pth").exists() or (args.out / "comparison.json").exists():
         raise FileExistsError("Use a new output directory; existing comparison/export will not be overwritten")
+    if args.export_all and any((args.out / policy).exists() for policy in POLICIES):
+        raise FileExistsError("Use a new output directory; existing policy runs will not be overwritten")
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     saved = checkpoint["args"]
     if saved.get("num_experts") != 2 or not saved.get("prepared_index"):
@@ -153,7 +173,7 @@ def main() -> None:
                             log_code=False, log_env_details=False, log_env_host=False)
     experiment.set_name("posthoc-expert-sweep")
     experiment.log_parameters({**metadata, "size": saved["size"], "batch_size": args.batch_size,
-                               "amp_dtype": checkpoint.get("amp_dtype", "float16")})
+                               "amp_dtype": checkpoint.get("amp_dtype", "float16"), "export_all": args.export_all})
     if baseline is not None:
         experiment.log_metric("baseline/aic", baseline["aic"])
     results = []
@@ -177,6 +197,9 @@ def main() -> None:
             record = {"policy": policy, **best, **stats.extra, "seconds": round(time.monotonic() - started, 1)}
             results.append(record)
             experiment.log_metrics({f"{policy}/{k}": v for k, v in record.items() if k != "policy"}, step=step)
+            if args.export_all:
+                export_policy_run(checkpoint, policy, {**best, **stats.extra}, metadata, args.out,
+                                  {"url": experiment.url, "key": experiment.get_key()})
             print(json.dumps(record), flush=True)
             del model, candidate, stats
             if device == "cuda":
@@ -193,6 +216,8 @@ def main() -> None:
         report = {**metadata, "comet_url": experiment.url, "results": results,
                   "baseline": baseline, "winner": winner["policy"],
                   "winner_checkpoint": "winner.pth" if winner["policy"] != "baseline" else None}
+        if args.export_all:
+            report["policy_checkpoints"] = {policy: f"{policy}/best.pth" for policy in POLICIES}
         path = args.out / "comparison.json"
         path.write_text(json.dumps(report, indent=2), encoding="utf-8")
         experiment.log_asset(str(path))

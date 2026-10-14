@@ -36,7 +36,7 @@ class SubmissionLoggingTest(unittest.TestCase):
                 self.assertEqual(result["submission_sha256"], hashlib.sha256(submission.read_bytes()).hexdigest())
                 self.assertEqual(result["weight_source"], "ema")
                 self.assertEqual(result["batch_size"], 1)
-                self.assertTrue(all(name.startswith("submission/") for name in experiment.log_parameters.call_args.args[0]))
+                self.assertTrue(all(name.startswith("submission/submission/") for name in experiment.log_parameters.call_args.args[0]))
                 experiment.log_metrics.assert_not_called()
                 experiment.set_name.assert_not_called()
                 self.assertEqual(experiment.log_asset.call_count, 2)

@@ -285,16 +285,30 @@ class TestDataset(Dataset):
 
 
 def make_balanced_sampler(index, neg_fraction: float = 0.3, seed: int = 42,
-                          num_samples: int | None = None, stage2_fraction: float | None = None):
+                          num_samples: int | None = None, stage2_fraction: float | None = None,
+                          stage1_official_neg_fraction: float | None = None):
     """Сэмплер, выводящий долю негативов в батче на заданный уровень.
 
     В stage1 негативов всего 3%, а метрика штрафует ложные срабатывания наравне
     с качеством сегментации, поэтому обучать на исходном балансе невыгодно.
     """
     labels = index["label"].values
+    if stage1_official_neg_fraction is not None:
+        if (stage2_fraction is None or not 0 < stage1_official_neg_fraction < 1
+                or not {"stage", "kind"}.issubset(index.columns)):
+            raise ValueError("official-negative balancing requires stage-balanced sampling, kind and a fraction in (0,1)")
+        stage1_negative = index["stage"].eq("stage1").to_numpy() & (labels == 0)
+        official = stage1_negative & index["kind"].eq("stage1_neg").to_numpy()
+        source = stage1_negative & index["kind"].eq("src_neg").to_numpy()
+        if not official.any() or not source.any():
+            raise ValueError("missing stage1 negative subgroup: require official stage1_neg and source src_neg")
+        if not np.array_equal(stage1_negative, official | source):
+            raise ValueError("unknown stage1 negative kind: expected stage1_neg or src_neg")
     n_pos = int((labels == 1).sum())
     n_neg = int((labels == 0).sum())
     if n_neg == 0 or n_pos == 0:
+        if stage1_official_neg_fraction is not None:
+            raise ValueError("official-negative balancing requires positive and negative sampling strata")
         return None
 
     # Веса подобраны так, чтобы ожидаемая доля негативов равнялась neg_fraction
@@ -311,6 +325,10 @@ def make_balanced_sampler(index, neg_fraction: float = 0.3, seed: int = 42,
                 if not selected.any():
                     raise ValueError(f"missing sampling stratum: {stage}, label={label}")
                 weights[selected] = fraction * label_fraction / selected.sum()
+    if stage1_official_neg_fraction is not None:
+        mass = (1 - stage2_fraction) * neg_fraction
+        weights[official] = mass * stage1_official_neg_fraction / official.sum()
+        weights[source] = mass * (1 - stage1_official_neg_fraction) / source.sum()
     generator = torch.Generator().manual_seed(seed)
     return torch.utils.data.WeightedRandomSampler(
         torch.as_tensor(weights, dtype=torch.double),

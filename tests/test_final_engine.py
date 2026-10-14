@@ -90,6 +90,47 @@ class FinalEngineTest(unittest.TestCase):
             missing_stage1_clean = ~((index["stage"] == "stage1") & (index["label"] == 0))
             make_balanced_sampler(index[missing_stage1_clean], stage2_fraction=0.75)
 
+    def test_official_negative_balance_changes_only_stage1_clean_weights_and_default_is_legacy(self):
+        index = pd.DataFrame(dict(stage=["stage1"] * 6 + ["stage2"] * 4,
+                                  label=[1, 1, 0, 0, 0, 0, 1, 1, 0, 0],
+                                  kind=["stage1_pos", "stage1_pos", "stage1_neg", "src_neg", "src_neg", "src_neg",
+                                        "stage2_pos", "stage2_pos", "src_neg", "src_neg"]))
+        legacy = make_balanced_sampler(index, stage2_fraction=0.75, num_samples=30)
+        explicit_none = make_balanced_sampler(index, stage2_fraction=0.75, num_samples=30,
+                                             stage1_official_neg_fraction=None)
+        expected = torch.tensor([0.25 * 0.7 / 2] * 2 + [0.25 * 0.3 / 4] * 4
+                                + [0.75 * 0.7 / 2] * 2 + [0.75 * 0.3 / 2] * 2, dtype=torch.double)
+        self.assertTrue(torch.equal(legacy.weights, expected))
+        self.assertTrue(torch.equal(legacy.weights, explicit_none.weights))
+        self.assertEqual(list(legacy), list(explicit_none))
+        balanced = make_balanced_sampler(index, stage2_fraction=0.75, stage1_official_neg_fraction=0.5)
+        weights = balanced.weights.numpy()
+        self.assertAlmostEqual(weights.sum(), 1.0)
+        for selected, mass in [(index["kind"].eq("stage1_neg"), .0375),
+                               (index["stage"].eq("stage1") & index["kind"].eq("src_neg"), .0375),
+                               (index["stage"].eq("stage2") & index["label"].eq(0), .225),
+                               (index["stage"].eq("stage1") & index["label"].eq(1), .175),
+                               (index["stage"].eq("stage2") & index["label"].eq(1), .525)]:
+            self.assertAlmostEqual(weights[selected].sum(), mass)
+        unchanged = index["stage"].eq("stage2") | index["label"].eq(1)
+        self.assertTrue(torch.equal(balanced.weights[unchanged], explicit_none.weights[unchanged]))
+
+    def test_official_negative_balance_rejects_missing_subgroups_and_metadata(self):
+        index = pd.DataFrame(dict(stage=["stage1", "stage1", "stage1", "stage2", "stage2"],
+                                  label=[1, 0, 0, 1, 0],
+                                  kind=["stage1_pos", "stage1_neg", "src_neg", "stage2_pos", "src_neg"]))
+        for removed in (1, 2):
+            with self.subTest(removed=removed), self.assertRaisesRegex(ValueError, "missing stage1 negative subgroup"):
+                make_balanced_sampler(index.drop(removed), stage2_fraction=.75, stage1_official_neg_fraction=.5)
+        with self.assertRaisesRegex(ValueError, "positive and negative sampling strata"):
+            make_balanced_sampler(index[index["label"].eq(0)], stage2_fraction=.75, stage1_official_neg_fraction=.5)
+        with self.assertRaisesRegex(ValueError, "requires stage-balanced sampling"):
+            make_balanced_sampler(index, stage1_official_neg_fraction=.5)
+        with self.assertRaisesRegex(ValueError, "unknown stage1 negative kind"):
+            malformed = index.copy()
+            malformed.loc[len(malformed)] = ["stage1", 0, "unknown_clean"]
+            make_balanced_sampler(malformed, stage2_fraction=.75, stage1_official_neg_fraction=.5)
+
     def test_native_metrics_match_submission_resize_then_threshold(self):
         dataset = NativeFixture()
         thresholds = np.array([0.3, 0.5, 0.7])

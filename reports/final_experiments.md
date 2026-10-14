@@ -147,3 +147,40 @@ Test использован только для inference; никаких GT и�
 Пользователь явно попросил пропустить проверку лимита 50ms на H100. Ни H100,
 ни RTX benchmark для проверки лимита не запускаются; платная аренда для замера
 не требуется. Подготовленный benchmark-код остаётся для возможного будущего использования.
+
+
+## Перенос 15 октября и следующие контроли
+
+По просьбе пользователя обучение MoE прервано в незавершённой эпохе 7.
+Последний полный checkpoint — epoch6, AIC0.6912042385055028; сохраняются raw
+model, EMA, optimizer, scheduler и история. Старый Vast55984244 остановлен
+14 октября около23:25 UTC: compute$0.7013889/ч заменён disk-only$0.0347222/ч.
+Новый Vast56007062: RTX4090, 60GB disk, **$0.4422222/ч**. Подготовленные train
+данные, frozen baseline и test-архив переносятся native Vast copy; Mac
+датасеты не получает. Все61601 training-file byteSHA и checkpointSHA должны
+сойтись перед удалением источника. `.env` копируется без чтения; deploy-key
+копируется с разрешения пользователя, права600.
+
+Продолжение MoE сохраняет исходный Comet key и тот же manifest/optimizer/LR
+schedule. Старый checkpoint не сохранял RNG воркеров и sampler: перенос
+не является побитно тождественным непрерывному обучению. Частичные шаги
+эпохи7 отбрасываются. Код `scripts/resume_final_moe.sh` использует encoder
+weights none, поэтому дополнительного скачивания при возобновлении нет.
+
+После пилота сравниваем контроль single-head warm и MoE warm от одной
+**baseline EMA epoch8**,6×12000,LR5e-5, одинаковые split/seed/аугментации.
+Отдельный warm single-control меняет только баланс official/source
+негативов внутри stage1-negative страты: official получают3.75% всех draws
+вместо0.406%, остальные массы неизменны. Проверка мотивирована TRAIN
+аудитом редкости official-negative examples, не анализом test/внешнего score.
+
+Каждый завершённый run и каждая posthoc экспертная политика получают
+свой native testZIP: saved validation thresholds →RGB inference batch1→
+проверка CSV/order/fullcoverage/PNG L0/255/nativegeometry→Cometasset.
+Новый `prepare_final_submission.sh` запрещает перезапись предыдущих ZIP.
+Test используется только для frozen inference, его статистики не служат
+выбору моделей и параметров.
+
+Локальные проверки после добавления controls/resume:54теста,50PASS/4SKIP
+(CUDA/optional dependency cases). CPU regression восстановления проверяет
+тот же Comet key, продолжение epoch1→2, optimizer step2 и историю.

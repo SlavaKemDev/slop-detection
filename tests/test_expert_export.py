@@ -1,4 +1,5 @@
 import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,7 +8,7 @@ import pandas as pd
 import torch
 
 from aic.model import build_model
-from scripts.evaluate_final_experts import convert_expert_state, export_checkpoint, final_validation, select_winner
+from scripts.evaluate_final_experts import POLICIES, convert_expert_state, export_checkpoint, export_policy_run, final_validation, select_winner
 
 
 class ExpertExportTest(unittest.TestCase):
@@ -100,6 +101,43 @@ class ExpertExportTest(unittest.TestCase):
         self.assertEqual(select_winner(results, {"aic": 0.68})["policy"], "soup05")
         for baseline_score in (0.7, 0.8):
             self.assertEqual(select_winner(results, {"aic": baseline_score})["policy"], "baseline")
+
+    def test_all_policy_run_exports_keep_state_thresholds_manifest_and_comet_without_overwrite(self):
+        state = {"net.encoder.weight": torch.tensor([9.0]),
+                 "net.classification_head.weight": torch.tensor([7.0]),
+                 "net.decoder.weight": torch.tensor([2.0]),
+                 "extra_decoders.0.weight": torch.tensor([6.0]),
+                 "net.segmentation_head.weight": torch.tensor([4.0]),
+                 "extra_segmentation_heads.0.weight": torch.tensor([8.0]),
+                 "router.weight": torch.tensor([3.0])}
+        parent = {"epoch": 8, "model": {key: value + 100 for key, value in state.items()}, "ema": state,
+                  "args": {"num_experts": 2}, "manifest_sha256": "same-manifest", "amp_dtype": "bfloat16"}
+        best = {"aic": 0.6, "threshold": 0.9, "cls_threshold": 0.3, "min_area": 0.0}
+        metadata = {"stage2_val_rows": 2353, "parent_checkpoint_sha256": "parent-checkpoint"}
+        comet = {"url": "https://www.comet.com/example/policy-sweep", "key": "shared-sweep-key"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for policy in POLICIES:
+                run = export_policy_run(parent, policy, best, metadata, root, comet)
+                exported = torch.load(run / "best.pth", map_location="cpu", weights_only=False)
+                self.assertEqual(exported["posthoc"]["policy"], policy)
+                self.assertEqual(exported["posthoc"]["source_state"], "ema")
+                self.assertEqual(exported["best"], best)
+                self.assertEqual(exported["amp_dtype"], "bfloat16")
+                self.assertEqual(exported["model"]["net.encoder.weight"].item(), 9)
+                expected = {"rgb_hard": 2, "head0": 2, "head1": 6, "soup05": 4}[policy]
+                self.assertEqual(exported["model"]["net.decoder.weight"].item(), expected)
+                self.assertEqual(exported["args"]["num_experts"], 2 if policy == "rgb_hard" else 1)
+                self.assertEqual(json.loads((run / "best.json").read_text()), best)
+                self.assertEqual(json.loads((run / "split.json").read_text()),
+                                 {"manifest_sha256": "same-manifest", "val_rows": 2353})
+                self.assertEqual(json.loads((run / "comet.json").read_text()), comet)
+                before = (run / "best.pth").read_bytes()
+                with self.assertRaises(FileExistsError):
+                    export_policy_run(parent, policy, {**best, "threshold": 0.2}, metadata, root, comet)
+                self.assertEqual((run / "best.pth").read_bytes(), before)
+            self.assertEqual({path.name for path in root.iterdir()}, set(POLICIES))
+            self.assertEqual(select_winner([{"policy": p, **best} for p in POLICIES], {"aic": 0.7})["policy"], "baseline")
 
 
 if __name__ == "__main__":

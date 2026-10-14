@@ -20,6 +20,7 @@ from torch.utils.data import DataLoader
 
 from .data import DatasetConfig, ManipulationDataset, make_balanced_sampler
 from .engine import (
+    aic_from_stats,
     collect_val_stats,
     memory_report,
     cosine_scheduler_with_warmup,
@@ -30,7 +31,7 @@ from .engine import (
 )
 from .index import build_index, describe_split, split_index
 from .losses import SegmentationLoss
-from .model import ModelEma, build_model
+from .model import ModelEma, build_model, init_experts_from_single
 from .sources import make_source
 
 
@@ -89,6 +90,8 @@ def parse_args() -> argparse.Namespace:
                    help="продолжить прогон с чекпоинта: веса, оптимизатор, номер эпохи")
     p.add_argument("--init-from", default=None,
                    help="взять только веса и учить заново по новому расписанию")
+    p.add_argument("--init-from-ema", action="store_true",
+                   help="инициализировать single/MoE от EMA одиночного final checkpoint; проверить zero-step val")
     p.add_argument("--prepared-index", action="store_true",
                    help="готовый manifest со split; не пересчитывать разбиение")
     p.add_argument("--num-experts", type=int, choices=[1, 2], default=1)
@@ -100,8 +103,30 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+def warmstart_validation(stats, index, baseline):
+    """Check transferred predictions at the parent's thresholds before any training."""
+    from dataclasses import replace
+    selected = index["stage"].eq("stage2").to_numpy()
+    final_stats = replace(stats, dice=stats.dice[selected], area=stats.area[selected],
+                          label=stats.label[selected], cls_prob=stats.cls_prob[selected],
+                          kind=stats.kind[selected] if stats.kind is not None else None)
+    if set(final_stats.label) != {0, 1}:
+        raise ValueError("warmstart validation requires stage2 positive and clean examples")
+    ti = int(np.argmin(abs(stats.thresholds - baseline["threshold"])))
+    if not np.isclose(stats.thresholds[ti], baseline["threshold"]):
+        raise ValueError("parent threshold is outside the validation grid")
+    metrics = aic_from_stats(final_stats, ti, baseline["cls_threshold"], baseline["min_area"], neg_kinds=None)
+    metrics["parent_aic"] = baseline["aic"]
+    metrics["aic_delta"] = metrics["aic"] - baseline["aic"]
+    if abs(metrics["aic_delta"]) > 0.01:
+        raise ValueError(f"initial transferred model differs from its parent AIC: {metrics}")
+    return metrics
+
+
 def main() -> None:
     args = parse_args()
+    if args.init_from_ema and (not args.init_from or args.resume):
+        raise ValueError("--init-from-ema requires --init-from without --resume")
     set_seed(args.seed)
 
     # Воркеры загрузчика передают тензоры через разделяемую память. Стратегия по
@@ -254,6 +279,7 @@ def main() -> None:
     history = []
     best_aic = -1.0
     start_epoch = 1
+    initialization = None
 
     # Продолжение прогона: веса, EMA и, если они есть в чекпоинте, состояние
     # оптимизатора и расписания. Старые чекпоинты их не содержат — тогда
@@ -263,9 +289,36 @@ def main() -> None:
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         if args.resume and ckpt.get("manifest_sha256", split_hash) != split_hash:
             raise ValueError("resume checkpoint belongs to a different training manifest/split")
-        model.load_state_dict(ckpt["model"])
-        if ema is not None and ckpt.get("ema"):
-            ema.module.load_state_dict(ckpt["ema"])
+        warm_start = (not args.resume and (args.init_from_ema or (args.num_experts == 2
+                      and ckpt.get("args", {}).get("num_experts", 1) == 1)))
+        if warm_start:
+            if not args.prepared_index or not args.native_val:
+                raise ValueError("EMA warm start requires fixed final manifest and native validation")
+            source_state = init_experts_from_single(model, ckpt, vars(args), split_hash)
+            if ema is not None:
+                ema.module.load_state_dict(model.state_dict())
+            digest = hashlib.sha256()
+            with Path(ckpt_path).open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            initialization = {"parent_checkpoint_sha256": digest.hexdigest(),
+                              "parent_epoch": ckpt["epoch"], "source_state": source_state}
+            if experiment is not None:
+                experiment.log_parameters(initialization)
+            initial_stats = collect_val_stats(ema.module if ema is not None else model,
+                val_loader, device, thresholds, amp_dtype, desc="initial transfer",
+                kind=val_idx["kind"].to_numpy(), channels_last=args.channels_last, native_masks=True)
+            initial_metrics = warmstart_validation(initial_stats, val_idx, ckpt["best"])
+            initial_path = out_dir / "initial.json"
+            initial_path.write_text(json.dumps({**initialization, **initial_metrics}, indent=2))
+            print(f"До обучения ({args.num_experts} heads): {initial_metrics}", flush=True)
+            if experiment is not None:
+                experiment.log_metrics({f"initial/{k}": v for k, v in initial_metrics.items()}, step=0)
+                experiment.log_asset(str(initial_path))
+        else:
+            model.load_state_dict(ckpt["model"])
+            if ema is not None and ckpt.get("ema"):
+                ema.module.load_state_dict(ckpt["ema"])
         print(f"загружены веса из {ckpt_path} (эпоха {ckpt.get('epoch', '?')})", flush=True)
 
         if args.resume:
@@ -315,7 +368,6 @@ def main() -> None:
             best = tune_thresholds(final_stats, neg_kinds=None,
                                    cls_thresholds=np.array([0, .1, .2, .3, .4, .5, .6, .7, .8, .9, .95, .98, .99]),
                                    min_areas=np.array([0.0, 0.0001, 0.0005]))
-            from .engine import aic_from_stats
             ti = int(np.argmin(abs(stats.thresholds - best["threshold"])))
             all_metrics = aic_from_stats(stats, ti, best["cls_threshold"], best["min_area"])
             best["fpr_stage1_neg"] = all_metrics.get("fpr_stage1_neg", float("nan"))
@@ -362,6 +414,7 @@ def main() -> None:
             "best": best,
             "manifest_sha256": split_hash,
             "amp_dtype": str(amp_dtype).split(".")[-1],
+            "initialization": initialization,
         }
         torch.save(state, out_dir / "last.pth")
         if best["aic"] > best_aic:

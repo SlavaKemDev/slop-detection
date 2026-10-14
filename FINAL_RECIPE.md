@@ -63,6 +63,24 @@ Blur/Noise/Downscale и JPEG q55 могут стирать признаки. Р�
 experts передаётся `2`; размер датасета/валидации не меняется. Преимущество этой
 гипотезы устанавливается запуском, а не наличием нового пресета.
 
+Для проверки старта MoE от обученного baseline предусмотрен парный контроль:
+
+```bash
+bash scripts/train_final_warm_moe.sh 1  # single control
+bash scripts/train_final_warm_moe.sh 2  # cloned family heads
+```
+
+Оба запуска берут EMA одного и того же `b4-768-single/best.pth`, обучаются
+6 epochs × 12 000 samples, LR5e-5, прежние base-аугментации и sampler.
+MoE копирует decoder/head/BN buffers в независимые головы, сохраняя свежий router.
+Known positive families получают разные головы; clean routes случайные. Одинаковые
+веса на старте не означают одинаковые градиенты. Все tensor keys/shapes/dtypes,
+архитектура и manifest проверяются до копирования. До первого update native-val
+проход сравнивает AIC с parent при его же порогах: расхождение более 0.01
+останавливает запуск (допуск учитывает BF16 вычисления при разных размерах
+подбатчей). Initial metrics, parent epoch/EMA/SHA256 записываются в Comet и
+`initial.json`. При ухудшении дообучения исходный baseline остаётся кандидатом.
+
 Comet: `aiijc26-slava-stage2-eda-moe`. Конфигурация, split/hash, история и
 `best.pth`/`last.pth` лежат в `/workspace/final-runs/<run>`.
 После обучения сохранить метрики и best/last лучшего по stage2 AIC запуска,

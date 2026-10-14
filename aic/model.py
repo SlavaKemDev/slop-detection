@@ -169,6 +169,42 @@ def build_model(**kwargs) -> ManipulationSegmenter:
     return ManipulationSegmenter(**kwargs)
 
 
+def init_experts_from_single(model: ManipulationSegmenter, checkpoint: dict,
+                            target_args: dict, manifest_sha256: str) -> str:
+    """Copy a validated single expert into one/two heads, preserving a fresh router."""
+    saved = checkpoint["args"]
+    if (model.num_experts not in (1, 2) or target_args.get("num_experts") != model.num_experts
+            or saved.get("num_experts", 1) != 1):
+        raise ValueError("Warm start requires a single-expert parent and a one/two-expert target")
+    if not manifest_sha256 or checkpoint.get("manifest_sha256") != manifest_sha256:
+        raise ValueError("Warm-start parent uses a different training manifest/split")
+    for key in ("encoder", "decoder", "no_forensic_stem", "size"):
+        if key not in saved or key not in target_args or saved[key] != target_args[key]:
+            raise ValueError(f"Warm-start architecture differs: {key}")
+    source = "ema" if checkpoint.get("ema") else "model"
+    state = checkpoint[source]
+    target = model.state_dict()
+    shared = {key for key in target if not key.startswith(
+        ("router.", "extra_decoders.", "extra_segmentation_heads."))}
+    if set(state) != shared:
+        raise ValueError("Warm-start parent state keys differ from the single-expert architecture")
+    expanded = {}
+    for key, destination in target.items():
+        source_key = key
+        if key.startswith("extra_decoders.0."):
+            source_key = "net.decoder." + key[len("extra_decoders.0."):]
+        elif key.startswith("extra_segmentation_heads.0."):
+            source_key = "net.segmentation_head." + key[len("extra_segmentation_heads.0."):]
+        value = destination if key.startswith("router.") else state[source_key]
+        if (not isinstance(value, torch.Tensor) or value.is_meta or value.shape != destination.shape
+                or value.dtype != destination.dtype or value.layout != destination.layout):
+            raise ValueError(f"Warm-start tensor differs: {source_key}")
+        expanded[key] = value
+    # Validate every tensor before copying; load_state_dict keeps independent head storage.
+    model.load_state_dict(expanded, strict=True)
+    return source
+
+
 class ModelEma:
     """Экспоненциальное сглаживание весов — стабилизирует итоговое качество."""
 

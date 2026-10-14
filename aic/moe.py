@@ -1,14 +1,14 @@
-"""Dense-training, sparse-inference image-level mixture of experts.
+"""Image-level hard-routed mixture of two segmentation experts.
 
-Training evaluates every expert and mixes its logits with router probabilities.
-The routing distribution is gradually hardened, while deployment computes the
-router and exactly one top-1 expert. FLOPs are therefore budgeted per route,
-never as the sum of all experts.
+The router always runs first.  It can early-exit with an empty mask or send the
+whole image to exactly one expert.  Both expert routes are budgeted separately;
+averaging FLOPs over easy/clean images is explicitly forbidden by the contract.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import torch
@@ -17,17 +17,10 @@ import torch.nn.functional as F
 
 from .model import build_model
 
-NUM_EXPERTS = 3
-EXPERT_NAMES = tuple(f"expert_{index}" for index in range(NUM_EXPERTS))
-MOE_ARCHITECTURE_VERSION = 6
-MOE_OBJECTIVE_VERSION = 3
-
-# Legacy names remain importable by the generic v5 trainer, but are not used by
-# the v6 MoE pipeline. New routes are simply 0..NUM_EXPERTS-1.
-ROUTE_CLEAN = -1
-ROUTE_SUBTLE = 0
-ROUTE_OBVIOUS = 1
-ROUTE_NAMES = EXPERT_NAMES
+ROUTE_CLEAN = 0
+ROUTE_SUBTLE = 1
+ROUTE_OBVIOUS = 2
+ROUTE_NAMES = ("clean", "subtle", "obvious")
 
 COMPETITION_LIMIT_GFLOPS = 100.0
 DEPLOYMENT_CEILING_GFLOPS = 98.0
@@ -61,22 +54,20 @@ class RouterBlock(nn.Module):
 
 
 class ImageRouter(nn.Module):
-    """Predict image-level probabilities over three latent segmentation experts."""
+    """Three-way router: clean early exit, subtle expert, obvious expert."""
 
     def __init__(
         self,
         input_size: int = ROUTER_SIZE,
-        num_experts: int = NUM_EXPERTS,
         widths: tuple[int, ...] = (64, 128, 256, 384),
         depths: tuple[int, ...] = (2, 2, 3, 3),
     ):
         super().__init__()
         if len(widths) != len(depths):
             raise ValueError("router widths and depths must have equal length")
-        if input_size <= 0 or num_experts < 2:
-            raise ValueError("router input_size must be positive and num_experts >= 2")
+        if input_size <= 0:
+            raise ValueError("router input_size must be positive")
         self.input_size = input_size
-        self.num_experts = num_experts
         self.register_buffer(
             "input_mean", torch.tensor((0.485, 0.456, 0.406)).view(1, 3, 1, 1)
         )
@@ -98,7 +89,7 @@ class ImageRouter(nn.Module):
             stages.append(nn.Sequential(*(RouterBlock(width) for _ in range(depth))))
         self.stages = nn.Sequential(*stages)
         self.head_norm = nn.LayerNorm(widths[-1])
-        self.head = nn.Linear(widths[-1], num_experts)
+        self.head = nn.Linear(widths[-1], len(ROUTE_NAMES))
 
     def forward(self, image: torch.Tensor) -> torch.Tensor:
         if image.shape[-2:] != (self.input_size, self.input_size):
@@ -111,13 +102,25 @@ class ImageRouter(nn.Module):
         return self.head(self.head_norm(features))
 
 
-def build_expert(*, encoder_weights: str | None = "imagenet",
-                 deep_supervision: bool = True):
-    """Build a complete v5-derived expert within the 93-GFLOP route budget.
+def routing_targets(
+    labels: torch.Tensor,
+    area_fraction: torch.Tensor,
+    subtle_threshold: float = 0.08,
+) -> torch.Tensor:
+    """Convert competition labels and GT area into clean/subtle/obvious targets."""
+    if not 0 < subtle_threshold < 1:
+        raise ValueError("subtle_threshold must be between zero and one")
+    labels = labels.flatten()
+    areas = area_fraction.flatten()
+    targets = torch.full_like(labels, ROUTE_CLEAN, dtype=torch.long)
+    positive = labels >= 0.5
+    targets[positive & (areas < subtle_threshold)] = ROUTE_SUBTLE
+    targets[positive & (areas >= subtle_threshold)] = ROUTE_OBVIOUS
+    return targets
 
-    Each expert retains the v5 image classifier. The router chooses an expert;
-    the selected expert still decides clean/fake in the same way as v5.
-    """
+
+def build_expert(*, encoder_weights: str | None = "imagenet", deep_supervision: bool = True):
+    """Build one v5-derived expert sized to leave room for the router."""
     return build_model(
         architecture="combined",
         encoder="tu-maxvit_tiny_tf_512.in1k",
@@ -131,110 +134,83 @@ def build_expert(*, encoder_weights: str | None = "imagenet",
         forensic_activation="abs",
         classifier_mode="encoder",
         forensic_input_size=EXPERT_SIZE,
-        image_classifier=True,
+        image_classifier=False,
     )
 
 
-@dataclass
-class DenseMoEOutput:
-    """Outputs required by the v5 loss and the routing regularizers."""
-
-    mask_logits: torch.Tensor
-    cls_logits: torch.Tensor
-    aux_logits: list[torch.Tensor] | None
-    edge_logits: torch.Tensor | None
-    router_logits: torch.Tensor
-    probabilities: torch.Tensor
-    mixture_weights: torch.Tensor
+@dataclass(frozen=True)
+class RoutingDecision:
+    route: torch.Tensor
+    probability: torch.Tensor
 
 
-def _weighted_sum(values: Sequence[torch.Tensor], weights: torch.Tensor) -> torch.Tensor:
-    if len(values) != weights.shape[1]:
-        raise ValueError("expert output count does not match router width")
-    stacked = torch.stack(tuple(values), dim=1)
-    shape = (weights.shape[0], weights.shape[1]) + (1,) * (stacked.ndim - 2)
-    return (stacked * weights.reshape(shape)).sum(dim=1)
+def decide_routes(
+    router_logits: torch.Tensor,
+    *,
+    fake_threshold: float = 0.5,
+    obvious_threshold: float = 0.5,
+) -> RoutingDecision:
+    """Turn calibrated three-class logits into an early exit or expert route."""
+    probability = torch.softmax(router_logits, dim=1)
+    fake_probability = probability[:, ROUTE_SUBTLE:].sum(dim=1)
+    positive_probability = probability[:, ROUTE_SUBTLE:].clamp_min(1e-8)
+    obvious_probability = positive_probability[:, 1] / positive_probability.sum(dim=1)
+    route = torch.full(
+        (router_logits.shape[0],), ROUTE_CLEAN,
+        device=router_logits.device, dtype=torch.long,
+    )
+    fake = fake_probability >= fake_threshold
+    route[fake & (obvious_probability < obvious_threshold)] = ROUTE_SUBTLE
+    route[fake & (obvious_probability >= obvious_threshold)] = ROUTE_OBVIOUS
+    return RoutingDecision(route=route, probability=probability)
 
 
-def _split_expert_output(output) -> tuple[
-    torch.Tensor, torch.Tensor, list[torch.Tensor] | None, torch.Tensor | None
-]:
-    if not isinstance(output, (tuple, list)) or len(output) < 2:
-        raise TypeError("a v5 expert must return mask and classification logits")
-    mask_logits, cls_logits = output[:2]
-    if cls_logits is None:
-        raise ValueError("soft-to-hard MoE experts must keep the v5 image classifier")
-    aux_logits = output[2] if len(output) > 2 else None
-    edge_logits = output[3] if len(output) > 3 else None
-    return mask_logits, cls_logits, aux_logits, edge_logits
+class HardRoutedMoE(nn.Module):
+    """Router plus two independently trained experts.
 
+    Route 0 is an actual early exit.  Routes 1 and 2 execute only the selected
+    expert.  ``forced_route`` exists solely for deterministic FLOPs/latency
+    validation and must not be used for submission prediction.
+    """
 
-class SoftToHardMoE(nn.Module):
-    """Three dense-training experts with true top-1 sparse deployment."""
-
-    def __init__(self, router: ImageRouter, experts: Sequence[nn.Module]):
-        super().__init__()
-        if len(experts) != router.num_experts:
-            raise ValueError("router width and number of experts must match")
-        self.router = router
-        self.experts = nn.ModuleList(experts)
-
-    @property
-    def num_experts(self) -> int:
-        return len(self.experts)
-
-    def forward_dense(
+    def __init__(
         self,
-        image: torch.Tensor,
-        forensic_image: torch.Tensor | None = None,
+        router: ImageRouter,
+        subtle_expert: nn.Module,
+        obvious_expert: nn.Module,
         *,
-        temperature: float = 1.0,
-        hard_mix: float = 0.0,
-    ) -> DenseMoEOutput:
-        """Evaluate every expert and smoothly interpolate soft to ST top-1 mixing."""
-        if temperature <= 0:
-            raise ValueError("temperature must be positive")
-        if not 0 <= hard_mix <= 1:
-            raise ValueError("hard_mix must be in [0, 1]")
-        router_logits = self.router(image)
-        probability = torch.softmax(router_logits / temperature, dim=1)
-        hard = F.one_hot(
-            probability.argmax(dim=1), num_classes=self.num_experts
-        ).to(probability.dtype)
-        # Straight-through one-hot: hard in forward, soft router gradient.
-        straight_through = hard - probability.detach() + probability
-        mixture_weights = (1.0 - hard_mix) * probability + hard_mix * straight_through
+        fake_threshold: float = 0.5,
+        obvious_threshold: float = 0.5,
+        subtle_mask_threshold: float = 0.5,
+        obvious_mask_threshold: float = 0.5,
+        clean_logit: float = -20.0,
+    ):
+        super().__init__()
+        for name, value in (("fake_threshold", fake_threshold),
+                            ("obvious_threshold", obvious_threshold),
+                            ("subtle_mask_threshold", subtle_mask_threshold),
+                            ("obvious_mask_threshold", obvious_mask_threshold)):
+            if not 0 <= value <= 1:
+                raise ValueError(f"{name} must be in [0, 1]")
+        self.router = router
+        self.subtle_expert = subtle_expert
+        self.obvious_expert = obvious_expert
+        self.fake_threshold = fake_threshold
+        self.obvious_threshold = obvious_threshold
+        self.subtle_mask_threshold = subtle_mask_threshold
+        self.obvious_mask_threshold = obvious_mask_threshold
+        self.clean_logit = clean_logit
 
-        forensic = image if forensic_image is None else forensic_image
-        outputs = [
-            _split_expert_output(expert(image, forensic_image=forensic))
-            for expert in self.experts
-        ]
-        masks, classes, auxiliary, edges = zip(*outputs)
-        mixed_auxiliary = None
-        if auxiliary[0] is not None:
-            if any(value is None or len(value) != len(auxiliary[0]) for value in auxiliary):
-                raise ValueError("all experts must expose identical auxiliary heads")
-            mixed_auxiliary = [
-                _weighted_sum([value[level] for value in auxiliary if value is not None],
-                              mixture_weights)
-                for level in range(len(auxiliary[0]))
-            ]
-        mixed_edge = None
-        if edges[0] is not None:
-            if any(value is None for value in edges):
-                raise ValueError("all experts must expose identical edge heads")
-            mixed_edge = _weighted_sum([value for value in edges if value is not None],
-                                       mixture_weights)
-        return DenseMoEOutput(
-            mask_logits=_weighted_sum(masks, mixture_weights),
-            cls_logits=_weighted_sum(classes, mixture_weights),
-            aux_logits=mixed_auxiliary,
-            edge_logits=mixed_edge,
-            router_logits=router_logits,
-            probabilities=probability,
-            mixture_weights=mixture_weights,
+    def decide(self, router_logits: torch.Tensor) -> RoutingDecision:
+        return decide_routes(
+            router_logits,
+            fake_threshold=self.fake_threshold,
+            obvious_threshold=self.obvious_threshold,
         )
+
+    @staticmethod
+    def _expert_mask(output) -> torch.Tensor:
+        return output[0] if isinstance(output, (tuple, list)) else output
 
     def forward(
         self,
@@ -243,22 +219,24 @@ class SoftToHardMoE(nn.Module):
         *,
         forced_route: int | None = None,
         return_route: bool = False,
-    ):
-        """Run the router and only the top-1 expert for each image."""
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         router_logits = self.router(image)
-        route = router_logits.argmax(dim=1)
+        decision = self.decide(router_logits)
         if forced_route is not None:
-            if not 0 <= forced_route < self.num_experts:
+            if forced_route not in (ROUTE_CLEAN, ROUTE_SUBTLE, ROUTE_OBVIOUS):
                 raise ValueError(f"invalid forced route: {forced_route}")
-            route = torch.full_like(route, forced_route)
+            route = torch.full_like(decision.route, forced_route)
+        else:
+            route = decision.route
 
-        # Under autocast the input stays FP32 while expert outputs may be BF16
-        # or FP16. Allocate the routing buffers from the first expert output so
-        # index_copy_ always receives identical device and dtype tensors.
-        mask_logits = None
-        cls_logits = None
+        mask_logits = image.new_full(
+            (image.shape[0], 1, image.shape[-2], image.shape[-1]), self.clean_logit
+        )
         forensic = image if forensic_image is None else forensic_image
-        for route_id, expert in enumerate(self.experts):
+        for route_id, expert in (
+            (ROUTE_SUBTLE, self.subtle_expert),
+            (ROUTE_OBVIOUS, self.obvious_expert),
+        ):
             indices = torch.nonzero(route == route_id, as_tuple=False).flatten()
             if indices.numel() == 0:
                 continue
@@ -266,45 +244,31 @@ class SoftToHardMoE(nn.Module):
                 image.index_select(0, indices),
                 forensic_image=forensic.index_select(0, indices),
             )
-            selected_mask, selected_cls = output[:2]
-            if mask_logits is None:
-                mask_logits = selected_mask.new_empty(
-                    (image.shape[0], *selected_mask.shape[1:])
+            selected_logits = self._expert_mask(output)
+            calibrated_threshold = (
+                self.subtle_mask_threshold if route_id == ROUTE_SUBTLE
+                else self.obvious_mask_threshold
+            )
+            if calibrated_threshold not in (0.0, 0.5, 1.0):
+                selected_logits = selected_logits - math.log(
+                    calibrated_threshold / (1.0 - calibrated_threshold)
                 )
-                cls_logits = selected_cls.new_empty(
-                    (image.shape[0], *selected_cls.shape[1:])
-                )
-            mask_logits.index_copy_(0, indices, selected_mask)
-            assert cls_logits is not None
-            cls_logits.index_copy_(0, indices, selected_cls)
-        if mask_logits is None or cls_logits is None:
-            raise RuntimeError("cannot route an empty batch")
+            mask_logits.index_copy_(0, indices, selected_logits)
+
+        # Exact log-odds of P(fake) versus P(clean), compatible with the
+        # validation code's sigmoid-based classifier interface.
+        fake_logit = (
+            torch.logsumexp(router_logits[:, ROUTE_SUBTLE:], dim=1)
+            - router_logits[:, ROUTE_CLEAN]
+        ).unsqueeze(1)
         if return_route:
-            return mask_logits, cls_logits, route
-        return mask_logits, cls_logits
+            return mask_logits, fake_logit, route
+        return mask_logits, fake_logit
 
 
-# Keep the old public name as a compatibility alias for external notebooks.
-HardRoutedMoE = SoftToHardMoE
-
-
-def build_moe(*, encoder_weights: str | None = "imagenet",
-              deep_supervision: bool = True,
-              num_experts: int = NUM_EXPERTS) -> SoftToHardMoE:
-    if num_experts != NUM_EXPERTS:
-        raise ValueError(f"v6 contract requires exactly {NUM_EXPERTS} experts")
-    return SoftToHardMoE(
-        ImageRouter(num_experts=num_experts),
-        [build_expert(encoder_weights=encoder_weights, deep_supervision=deep_supervision)
-         for _ in range(num_experts)],
-    )
-
-
-def checkpoint_state(checkpoint: Mapping[str, object], *, use_ema: bool = True
-                     ) -> Mapping[str, torch.Tensor]:
+def checkpoint_state(checkpoint: Mapping[str, object]) -> Mapping[str, torch.Tensor]:
     """Prefer EMA while accepting the repository's supported checkpoint shapes."""
-    keys = ("ema", "model", "state_dict") if use_ema else ("model", "state_dict", "ema")
-    for key in keys:
+    for key in ("ema", "model", "state_dict"):
         state = checkpoint.get(key)
         if isinstance(state, Mapping):
             return state  # type: ignore[return-value]

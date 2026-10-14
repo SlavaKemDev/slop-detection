@@ -1,4 +1,4 @@
-"""True top-1 MoE v6 inference and submission packaging."""
+"""Hard-routed MoE v6 inference and submission packaging."""
 
 from __future__ import annotations
 
@@ -16,9 +16,16 @@ from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
 from .data import TestDataset, encoder_preprocessing
-from .moe import (EXPERT_DECODER_CHANNELS, EXPERT_NAMES, EXPERT_SIZE,
-                  MOE_ARCHITECTURE_VERSION, MOE_OBJECTIVE_VERSION, NUM_EXPERTS,
-                  ROUTER_SIZE, SoftToHardMoE, build_moe, checkpoint_state)
+from .moe import (
+    EXPERT_DECODER_CHANNELS,
+    EXPERT_SIZE,
+    ROUTER_SIZE,
+    ROUTE_NAMES,
+    HardRoutedMoE,
+    ImageRouter,
+    build_expert,
+    checkpoint_state,
+)
 from .moe_policy import DeploymentPolicy, postprocess_probability
 from .sources import make_source
 
@@ -27,43 +34,94 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", required=True)
     parser.add_argument("--test-csv", required=True)
-    parser.add_argument("--checkpoint", required=True)
-    parser.add_argument("--deployment-config", required=True)
+    parser.add_argument("--router-checkpoint", required=True)
+    parser.add_argument("--subtle-checkpoint", required=True)
+    parser.add_argument("--obvious-checkpoint", required=True)
+    parser.add_argument("--deployment-config", required=True,
+                        help="frozen policy produced by aic.calibrate_moe")
     parser.add_argument("--out", default="submission-moe-v6")
     parser.add_argument("--path-prefix", default="test_stage1/")
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--num-workers", type=int, default=4)
-    parser.add_argument("--use-ema", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--use-ema", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--zip", action="store_true")
     return parser.parse_args()
 
 
-def load_model(checkpoint_path: str, *, use_ema: bool = False) -> SoftToHardMoE:
-    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+def _load(path: str) -> dict:
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
     if not isinstance(checkpoint, dict):
-        raise TypeError("MoE checkpoint must be a dictionary")
-    if (checkpoint.get("architecture_version") != MOE_ARCHITECTURE_VERSION or
-            checkpoint.get("objective_version") != MOE_OBJECTIVE_VERSION or
-            checkpoint.get("component") != "soft_to_hard_moe" or
-            checkpoint.get("num_experts") != NUM_EXPERTS):
-        raise ValueError("incompatible soft-to-hard MoE checkpoint")
+        raise TypeError(f"{path} is not a checkpoint dictionary")
+    return checkpoint
+
+
+def _state(checkpoint: dict, use_ema: bool):
+    if use_ema and isinstance(checkpoint.get("ema"), dict):
+        return checkpoint["ema"]
+    if isinstance(checkpoint.get("model"), dict):
+        return checkpoint["model"]
+    return checkpoint_state(checkpoint)
+
+
+def _validate_expert(checkpoint: dict, role: str) -> None:
+    if checkpoint.get("architecture_version") != 6:
+        raise ValueError(f"{role} expert must have architecture_version=6")
+    if checkpoint.get("component") != "expert" or checkpoint.get("expert_role") != role:
+        raise ValueError(f"expected {role} expert checkpoint")
     saved = checkpoint.get("args", {})
     expected = {
-        "num_experts": NUM_EXPERTS,
-        "size": EXPERT_SIZE,
-        "forensic_size": EXPERT_SIZE,
-        "router_size": ROUTER_SIZE,
+        "architecture": "combined",
+        "encoder": "tu-maxvit_tiny_tf_512.in1k",
+        "decoder": "unet",
+        "no_forensic_stem": False,
+        "forensic_activation": "abs",
+        "no_decoder_attention": True,
+        "no_deep_supervision": False,
     }
     for key, value in expected.items():
         if saved.get(key) != value:
-            raise ValueError(f"checkpoint {key}={saved.get(key)!r}, expected {value!r}")
-    # The fixed factory is also the FLOPs contract. A changed decoder must not
-    # be silently accepted through a checkpoint.
-    if tuple(saved.get("decoder_channels", EXPERT_DECODER_CHANNELS)) != EXPERT_DECODER_CHANNELS:
-        raise ValueError("checkpoint expert decoder violates the v6 FLOPs contract")
-    model = build_moe(encoder_weights=None, deep_supervision=True)
-    model.load_state_dict(checkpoint_state(checkpoint, use_ema=use_ema))
-    return model
+            raise ValueError(f"{role} expert {key}={saved.get(key)!r}, expected {value!r}")
+    if int(saved.get("size", -1)) != EXPERT_SIZE:
+        raise ValueError(f"{role} expert size must be {EXPERT_SIZE}")
+    if tuple(saved.get("decoder_channels", ())) != EXPERT_DECODER_CHANNELS:
+        raise ValueError(f"{role} expert decoder channels violate v6 contract")
+    if saved.get("image_classifier", True):
+        raise ValueError(f"{role} expert must not contain an image classifier")
+    if int(saved.get("forensic_size") or -1) != EXPERT_SIZE:
+        raise ValueError(f"{role} expert requires the 576 forensic view")
+
+
+def load_components(args: argparse.Namespace):
+    router_checkpoint = _load(args.router_checkpoint)
+    subtle_checkpoint = _load(args.subtle_checkpoint)
+    obvious_checkpoint = _load(args.obvious_checkpoint)
+    if (router_checkpoint.get("architecture_version") != 6 or
+            router_checkpoint.get("component") != "router"):
+        raise ValueError("invalid MoE v6 router checkpoint")
+    router_args = router_checkpoint.get("args", {})
+    if (int(router_args.get("router_size", -1)) != ROUTER_SIZE or
+            int(router_args.get("image_size", -1)) != EXPERT_SIZE):
+        raise ValueError("router checkpoint violates the fixed 576 -> 352 contract")
+    _validate_expert(subtle_checkpoint, "subtle")
+    _validate_expert(obvious_checkpoint, "obvious")
+
+    router = ImageRouter(input_size=ROUTER_SIZE)
+    subtle = build_expert(encoder_weights=None, deep_supervision=True)
+    obvious = build_expert(encoder_weights=None, deep_supervision=True)
+    router.load_state_dict(_state(router_checkpoint, args.use_ema))
+    subtle.load_state_dict(_state(subtle_checkpoint, args.use_ema))
+    obvious.load_state_dict(_state(obvious_checkpoint, args.use_ema))
+    return router, subtle, obvious
+
+
+def build_from_checkpoints(args: argparse.Namespace) -> HardRoutedMoE:
+    router, subtle, obvious = load_components(args)
+    policy = DeploymentPolicy.load(args.deployment_config)
+    return HardRoutedMoE(
+        router, subtle, obvious,
+        fake_threshold=policy.fake_threshold,
+        obvious_threshold=policy.obvious_threshold,
+    )
 
 
 @torch.no_grad()
@@ -71,15 +129,17 @@ def main() -> None:
     args = parse_args()
     policy = DeploymentPolicy.load(args.deployment_config)
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = load_model(args.checkpoint, use_ema=args.use_ema).to(device).eval()
+    model = build_from_checkpoints(args).to(device).eval()
     model = model.to(memory_format=torch.channels_last)
 
     with open(args.test_csv, newline="", encoding="utf-8") as stream:
         rows = [row["img_path"].strip() for row in csv.DictReader(stream)]
+    source = make_source(args.data)
     interpolation = encoder_preprocessing("tu-maxvit_tiny_tf_512.in1k")["interpolation"]
     dataset = TestDataset(
-        [args.path_prefix + row for row in rows], make_source(args.data),
-        size=EXPERT_SIZE, forensic_size=EXPERT_SIZE, interpolation=interpolation,
+        [args.path_prefix + row for row in rows], source,
+        size=EXPERT_SIZE, forensic_size=EXPERT_SIZE,
+        interpolation=interpolation,
     )
     loader = DataLoader(
         dataset, batch_size=args.batch_size, shuffle=False,
@@ -100,18 +160,16 @@ def main() -> None:
             device, non_blocking=True, memory_format=torch.channels_last
         )
         with torch.autocast(device_type=device, dtype=torch.float16, enabled=device == "cuda"):
-            mask_logits, cls_logits, routes = model(
+            mask_logits, _, routes = model(
                 image, forensic_image=forensic, return_route=True
             )
         probabilities = torch.sigmoid(mask_logits.float()).cpu().numpy()[:, 0]
-        classifications = torch.sigmoid(cls_logits.float()).flatten().cpu().numpy()
         routes = routes.cpu().tolist()
-        for local_index, (probability, classification, route) in enumerate(zip(
-                probabilities, classifications, routes)):
-            height = int(batch["orig_h"][local_index])
-            width = int(batch["orig_w"][local_index])
+        for local_index, (probability, route) in enumerate(zip(probabilities, routes)):
+            height, width = int(batch["orig_h"][local_index]), \
+                int(batch["orig_w"][local_index])
             mask = postprocess_probability(
-                probability, float(classification), height, width, policy
+                probability, route, height, width, policy
             )
             relative = rows[row_index]
             name = Path(relative).stem + "_pred.png"
@@ -122,7 +180,7 @@ def main() -> None:
                 "img_path": relative,
                 "prediction_path": f"predictions/{name}",
             })
-            route_counts[EXPERT_NAMES[route]] += 1
+            route_counts[ROUTE_NAMES[route]] += 1
             row_index += 1
 
     submission_csv = output / "submission.csv"
@@ -130,10 +188,8 @@ def main() -> None:
         writer = csv.DictWriter(stream, fieldnames=("img_path", "prediction_path"))
         writer.writeheader()
         writer.writerows(submission_rows)
-    report = {
-        "images": len(rows), "routes": dict(route_counts),
-        "deployment_policy": vars(policy), "experts_executed_per_image": 1,
-    }
+    report = {"images": len(rows), "routes": dict(route_counts),
+              "deployment_policy": vars(policy)}
     (output / "routing_report.json").write_text(
         json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
     )

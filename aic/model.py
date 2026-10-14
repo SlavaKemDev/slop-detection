@@ -280,6 +280,10 @@ class ManipulationSegmenter(nn.Module):
 def build_model(architecture: str = "combined", **kwargs) -> nn.Module:
     if architecture == "combined":
         return ManipulationSegmenter(**kwargs)
+    if architecture == "wavelet":
+        from .wavelet import WaveletMaxVitSegmenter
+
+        return WaveletMaxVitSegmenter(**kwargs)
     raise ValueError(f"неизвестная архитектура: {architecture}")
 
 

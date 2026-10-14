@@ -8,7 +8,6 @@ import math
 import os
 import shutil
 import threading
-import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path, PurePosixPath
@@ -93,7 +92,6 @@ def _download_range(
     end: int,
     progress: tqdm,
     progress_lock: threading.Lock,
-    max_attempts: int = 8,
 ) -> None:
     expected = end - start + 1
     current = part.stat().st_size if part.exists() else 0
@@ -108,54 +106,23 @@ def _download_range(
         with progress_lock:
             progress.update(current)
 
-    for attempt in range(1, max_attempts + 1):
-        if current == expected:
-            return
-        headers = {"Range": f"bytes={start + current}-{end}"}
-        try:
-            with _session() as session, session.get(
-                url, headers=headers, stream=True, allow_redirects=True,
-                timeout=(30, 120),
-            ) as response:
-                if response.status_code != 206:
-                    raise RuntimeError(
-                        "сервер перестал поддерживать Range: "
-                        f"HTTP {response.status_code}"
-                    )
-                with part.open("ab") as output:
-                    for chunk in response.iter_content(chunk_size=8 * 1024 * 1024):
-                        if not chunk:
-                            continue
-                        output.write(chunk)
-                        current += len(chunk)
-                        with progress_lock:
-                            progress.update(len(chunk))
-            if current != expected:
-                raise IOError(
-                    f"неполная часть {part.name}: {current}/{expected} байт"
-                )
-            return
-        except (requests.RequestException, OSError, RuntimeError) as exc:
-            # urllib3 retries connection setup and HTTP status codes, but a
-            # streamed response can still end with ChunkedEncodingError after
-            # hundreds of megabytes. The completed prefix is already durable;
-            # reconnect with a new Range starting at its exact current size.
-            current = part.stat().st_size if part.exists() else 0
-            if current > expected:
-                raise IOError(
-                    f"часть {part.name} выросла сверх ожидаемого размера: "
-                    f"{current}/{expected} байт"
-                ) from exc
-            if attempt == max_attempts:
-                raise
-            delay = min(30, 2 ** (attempt - 1))
-            with progress_lock:
-                print(
-                    f"{part.name}: соединение оборвалось на {current}/{expected}, "
-                    f"повтор {attempt + 1}/{max_attempts} через {delay} с",
-                    flush=True,
-                )
-            time.sleep(delay)
+    headers = {"Range": f"bytes={start + current}-{end}"}
+    with _session() as session, session.get(
+        url, headers=headers, stream=True, allow_redirects=True,
+        timeout=(30, 120),
+    ) as response:
+        if response.status_code != 206:
+            raise RuntimeError(f"сервер перестал поддерживать Range: HTTP {response.status_code}")
+        with part.open("ab") as output:
+            for chunk in response.iter_content(chunk_size=8 * 1024 * 1024):
+                if not chunk:
+                    continue
+                output.write(chunk)
+                current += len(chunk)
+                with progress_lock:
+                    progress.update(len(chunk))
+    if current != expected:
+        raise IOError(f"неполная часть {part.name}: {current}/{expected} байт")
 
 
 def _download_stream(url: str, destination: Path) -> None:

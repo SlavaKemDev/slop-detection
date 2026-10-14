@@ -1,4 +1,8 @@
-"""Calibrate the frozen hard top-1 MoE on the calibration split."""
+"""Calibrate the complete frozen MoE on the calibration split.
+
+Both experts are evaluated counterfactually only while calibrating.  The saved
+policy is later evaluated once on untouched holdout with true top-1 routing.
+"""
 
 from __future__ import annotations
 
@@ -9,32 +13,25 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
+from tqdm.auto import tqdm
 
 from .data import DatasetConfig, ManipulationDataset, encoder_preprocessing
-from .engine import collect_val_stats, seed_worker, set_seed, tune_thresholds
+from .engine import collect_val_stats, seed_worker, set_seed
 from .index import build_index, describe_three_way_split, make_three_way_split
-from .moe import EXPERT_NAMES, EXPERT_SIZE
-from .moe_policy import DeploymentPolicy
-from .predict_moe import load_model
-from .run_data import resolve_train_data
+from .moe import EXPERT_SIZE
+from .moe_policy import tune_policy
+from .predict_moe import load_components
 from .sources import make_source
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--project-root", default=".")
-    parser.add_argument("--data-root", default="data")
-    parser.add_argument("--data", default=None)
-    parser.add_argument("--mask-data", default=None)
-    parser.add_argument("--index", default=None)
-    parser.add_argument("--download-workers", type=int, default=12)
-    parser.add_argument("--extract-workers", type=int, default=8)
-    parser.add_argument("--prepare-workers", type=int, default=8)
-    parser.add_argument("--keep-archives", action="store_true")
-    parser.add_argument("--no-auto-data", action="store_true")
-    parser.add_argument("--no-src-negatives", action="store_true")
-    parser.add_argument("--src-negative-limit", type=int, default=None)
-    parser.add_argument("--checkpoint", required=True)
+    parser.add_argument("--data", required=True)
+    parser.add_argument("--mask-data", required=True)
+    parser.add_argument("--index", required=True)
+    parser.add_argument("--router-checkpoint", required=True)
+    parser.add_argument("--subtle-checkpoint", required=True)
+    parser.add_argument("--obvious-checkpoint", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--val-ratio", type=float, default=0.06)
     parser.add_argument("--holdout-ratio", type=float, default=0.06)
@@ -45,48 +42,33 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=8)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--channels-last", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--use-ema", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--use-ema", action=argparse.BooleanOptionalAction, default=True)
     return parser.parse_args()
 
 
 @torch.no_grad()
-def _route_counts(model, loader, device: str, amp_dtype, channels_last: bool) -> dict[str, int]:
-    counts = torch.zeros(model.num_experts, dtype=torch.long)
-    model.eval()
-    for batch in loader:
+def _router_probabilities(router, loader, device: str, amp_dtype, channels_last: bool):
+    router.eval()
+    rows = []
+    for batch in tqdm(loader, desc="router-calibration", leave=False):
         image = batch["image"].to(device, non_blocking=True)
         if channels_last:
             image = image.to(memory_format=torch.channels_last)
-        with torch.autocast(device_type=device, dtype=amp_dtype, enabled=device == "cuda"):
-            route = model.router(image).argmax(dim=1).cpu()
-        counts += torch.bincount(route, minlength=model.num_experts)
-    return {name: int(counts[index]) for index, name in enumerate(EXPERT_NAMES)}
+        with torch.autocast(
+            device_type=device.split(":")[0], dtype=amp_dtype,
+            enabled=device.startswith("cuda"),
+        ):
+            logits = router(image)
+        rows.append(torch.softmax(logits.float(), dim=1).cpu().numpy())
+    return np.concatenate(rows)
 
 
 def main() -> None:
     args = parse_args()
     set_seed(args.seed)
-    resolved = resolve_train_data(
-        project_root=args.project_root,
-        data_root=args.data_root,
-        image_root=args.data,
-        mask_root=args.mask_data,
-        index_path=args.index,
-        no_auto_data=args.no_auto_data,
-        download_workers=args.download_workers,
-        extract_workers=args.extract_workers,
-        prepare_workers=args.prepare_workers,
-        keep_archives=args.keep_archives,
-    )
-    args.data = str(resolved.image_root)
-    args.mask_data = str(resolved.mask_root)
-    args.index = str(resolved.index_path)
     output = Path(args.out).expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
-    index = build_index(
-        args.index, use_src_negatives=not args.no_src_negatives,
-        src_negative_limit=args.src_negative_limit, seed=args.seed,
-    )
+    index = build_index(args.index, seed=args.seed)
     generators = ([item.strip() for item in args.holdout_generators.split(",") if item.strip()]
                   if args.holdout_generators else None)
     train, calibration, holdout = make_three_way_split(
@@ -117,31 +99,36 @@ def main() -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
     amp_dtype = (torch.bfloat16 if device == "cuda" and
                  torch.cuda.get_device_capability(0)[0] >= 8 else torch.float16)
-    model = load_model(args.checkpoint, use_ema=args.use_ema).to(device).eval()
+    router, subtle, obvious = load_components(args)
+    router, subtle, obvious = router.to(device).eval(), subtle.to(device).eval(), obvious.to(device).eval()
     if args.channels_last:
-        model = model.to(memory_format=torch.channels_last)
+        router = router.to(memory_format=torch.channels_last)
+        subtle = subtle.to(memory_format=torch.channels_last)
+        obvious = obvious.to(memory_format=torch.channels_last)
+
     thresholds = np.round(np.arange(0.05, 0.951, 0.01), 3)
-    stats = collect_val_stats(
-        model, loader, device, thresholds, amp_dtype,
+    probability = _router_probabilities(
+        router, loader, device, amp_dtype, args.channels_last
+    )
+    subtle_stats = collect_val_stats(
+        subtle, loader, device, thresholds, amp_dtype, desc="subtle-counterfactual",
         kind=calibration["kind"].to_numpy(), channels_last=args.channels_last,
     )
-    best = tune_thresholds(stats)
-    routes = _route_counts(model, loader, device, amp_dtype, args.channels_last)
-    policy = DeploymentPolicy.from_validation(best)
+    obvious_stats = collect_val_stats(
+        obvious, loader, device, thresholds, amp_dtype, desc="obvious-counterfactual",
+        kind=calibration["kind"].to_numpy(), channels_last=args.channels_last,
+    )
+    policy, metrics = tune_policy(probability, subtle_stats, obvious_stats)
     metadata = {
         "selection_split": "calibration",
         "n_calibration": len(calibration),
-        "metrics": best,
-        "routes": routes,
-        "checkpoint": str(Path(args.checkpoint).resolve()),
-        "hard_top1": True,
+        "metrics": metrics,
+        "router_checkpoint": str(Path(args.router_checkpoint).resolve()),
+        "subtle_checkpoint": str(Path(args.subtle_checkpoint).resolve()),
+        "obvious_checkpoint": str(Path(args.obvious_checkpoint).resolve()),
     }
     policy.save(output / "deployment.json", metadata=metadata)
-    np.savez_compressed(
-        output / "calibration_stats.npz", thresholds=stats.thresholds,
-        dice=stats.dice, area=stats.area, label=stats.label,
-        cls_prob=stats.cls_prob, kind=stats.kind,
-    )
+    np.save(output / "router_probability.npy", probability)
     print(json.dumps({"policy": vars(policy), **metadata}, ensure_ascii=False), flush=True)
 
 

@@ -82,6 +82,11 @@ def build_train_augs(size: int, preset: str = "base", seed: int = 42) -> A.Compo
     if preset == "base":
         return A.Compose(geometric + photometric + frequency, seed=seed)
 
+    if preset == "lightfreq":
+        return A.Compose(geometric + photometric + [
+            A.ImageCompression(quality_range=(85, 100), p=0.2),
+        ], seed=seed)
+
     if preset == "strong_freq":
         # Бьём по компрессионному шорткату сильнее: шире диапазон качества
         # и чаще срабатывание. Риск — стереть сам форензический сигнал.
@@ -142,6 +147,7 @@ class DatasetConfig:
     # Пресет аугментаций; влияет только на обучение, валидация не меняется
     aug_preset: str = "base"
     seed: int = 42
+    stage2_aug_preset: str | None = None
 
 
 class ManipulationDataset(Dataset):
@@ -175,6 +181,12 @@ class ManipulationDataset(Dataset):
         self.cfg = config or DatasetConfig()
         self.augs = (build_train_augs(self.cfg.size, self.cfg.aug_preset, self.cfg.seed)
                      if self.cfg.train else build_val_augs(self.cfg.size, self.cfg.seed))
+        self.stage2_augs = None
+        if self.cfg.train and self.cfg.stage2_aug_preset:
+            if "stage" not in index:
+                raise ValueError("stage2 augmentation requires the manifest stage column")
+            self.is_stage2 = index["stage"].eq("stage2").to_numpy()
+            self.stage2_augs = build_train_augs(self.cfg.size, self.cfg.stage2_aug_preset, self.cfg.seed)
         self._n_failed = 0
 
     def __len__(self) -> int:
@@ -230,7 +242,8 @@ class ManipulationDataset(Dataset):
         mask = cv2.resize(mask, (size, size), interpolation=cv2.INTER_NEAREST)
 
         if self.cfg.train:
-            out = self.augs(image=img, mask=mask)
+            augs = self.stage2_augs if self.stage2_augs is not None and self.is_stage2[idx] else self.augs
+            out = augs(image=img, mask=mask)
             img, mask = out["image"], out["mask"]
 
         # Ресайз/геометрия могут удалить крошечную правку; native validation сохраняет исходную метку.

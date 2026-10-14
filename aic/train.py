@@ -75,6 +75,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--aug-preset", default="base",
                    choices=["base", "strong_freq", "cutout", "strong_geom"],
                    help="набор аугментаций обучения; валидация от него не зависит")
+    p.add_argument("--stage2-aug-preset", default=None, choices=["lightfreq"],
+                   help="заменить аугментации только stage2 train; требуется stage в manifest")
     p.add_argument("--channels-last", action="store_true",
                    help="раскладка NHWC: на свёрточных энкодерах даёт около +27%%")
     p.add_argument("--epoch-samples", type=int, default=None,
@@ -197,7 +199,7 @@ def main() -> None:
     train_ds = ManipulationDataset(
         train_idx, img_source, mask_source,
         DatasetConfig(size=args.size, train=True, aug_preset=args.aug_preset,
-                      seed=args.seed),
+                      seed=args.seed, stage2_aug_preset=args.stage2_aug_preset),
     )
     val_ds = ManipulationDataset(
         val_idx, img_source, mask_source,

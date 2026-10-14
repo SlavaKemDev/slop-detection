@@ -90,6 +90,9 @@ def seed_worker(worker_id: int) -> None:
     worker = torch.utils.data.get_worker_info()
     if worker is not None and hasattr(worker.dataset, "augs"):
         worker.dataset.augs.set_random_seed(worker_seed)
+        stage2_augs = getattr(worker.dataset, "stage2_augs", None)
+        if stage2_augs is not None:
+            stage2_augs.set_random_seed(worker_seed)
 
 
 @dataclass

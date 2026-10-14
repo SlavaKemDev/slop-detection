@@ -40,6 +40,29 @@ EMA0.99, 75% stage2, 30% clean. Seed42 одинаковый. Native-stage2 AIC �
 логируются отдельно. Это пилотный бюджетный рецепт; итоговое качество устанавливается
 фактическим обучением, а не EDA или FLOPs.
 
+После двух пилотов проверяем, помогает ли маршрутизатор: те же stage2 val RGB
+прогоняются через RGB top-1, каждый отдельный decoder и средние веса двух
+decoder/head (alpha=0.5). Это четыре обычных RGB-решения; GT-маршрутизация
+не используется. Общие encoder/stem/classifier сохраняются. Single-head export
+совместим с `aic.predict`; если baseline лучше или равен, новый export не создаётся.
+
+```bash
+bash scripts/run_comet.sh scripts/evaluate_final_experts.py \
+  --checkpoint /workspace/final-runs/b4-768-moe/best.pth \
+  --data /workspace/final-data --index /workspace/final-data/index.csv \
+  --baseline-result /workspace/final-runs/b4-768-single/best.json \
+  --out /workspace/final-runs/expert-comparison
+```
+
+Отдельная EDA-гипотеза: stage2 edits имеют очень маленькие GT-области, а в
+ограниченной JPEG-выборке обе метки имеют высокое качество сжатия. Сильные
+Blur/Noise/Downscale и JPEG q55 могут стирать признаки. Рецепт
+`bash scripts/train_final_lightfreq.sh 1` повторяет обучение одиночного B4 с нуля,
+меняя только stage2-частотные аугментации на JPEG q85–100 с p=0.2. Stage1,
+геометрия/цвет, sampler, split и все hyperparameters сохраняются. Для двух
+experts передаётся `2`; размер датасета/валидации не меняется. Преимущество этой
+гипотезы устанавливается запуском, а не наличием нового пресета.
+
 Comet: `aiijc26-slava-stage2-eda-moe`. Конфигурация, split/hash, история и
 `best.pth`/`last.pth` лежат в `/workspace/final-runs/<run>`.
 После обучения сохранить метрики и best/last лучшего по stage2 AIC запуска,
@@ -51,7 +74,7 @@ MoE можно не переносить на Mac. Лимит всех расх�
 До сдачи выбранный checkpoint проверяется на H100 80 GB:
 
 ```bash
-python scripts/benchmark_final.py --checkpoint /workspace/final-runs/<run>/best.pth \
+bash scripts/run_comet.sh scripts/benchmark_final.py --checkpoint /workspace/final-runs/<run>/best.pth \
   --data /workspace/final-data --index /workspace/final-data/index.csv \
   --out /workspace/final-runs/<run>/benchmark.json
 ```

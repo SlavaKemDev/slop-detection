@@ -198,7 +198,9 @@ def _resolve_inputs(args: argparse.Namespace) -> tuple[Path, Path, ProjectPaths]
     paths = ProjectPaths.from_root(args.project_root, data=args.data_root)
     paths.create()
     if args.data and args.index:
-        return Path(args.data).expanduser().resolve(), Path(args.index).expanduser().resolve(), paths
+        # multi:<root>,<root> is a source spec for make_source, not a filesystem path
+        data = args.data if args.data.startswith("multi:") else Path(args.data).expanduser().resolve()
+        return data, Path(args.index).expanduser().resolve(), paths
     if args.no_auto_data:
         raise ValueError("задайте одновременно --data и --index либо уберите --no-auto-data")
     ensure_dataset(

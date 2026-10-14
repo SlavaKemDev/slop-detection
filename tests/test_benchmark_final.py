@@ -1,0 +1,79 @@
+import argparse
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+import pandas as pd
+import torch
+from PIL import Image
+
+from scripts.benchmark_final import benchmark
+
+
+class TinyRouted(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.num_experts = 2
+        self.conv = torch.nn.Conv2d(3, 1, 1)
+        self.router = torch.nn.Linear(3, 2)
+        self.heads = torch.nn.Parameter(torch.zeros(2))
+        self.cls = torch.nn.Linear(3, 1)
+
+    def forward(self, images, expert_index=None):
+        pooled = images.mean((2, 3))
+        route_logits = self.router(pooled)
+        routes = route_logits.argmax(1) if expert_index is None else expert_index
+        return (self.conv(images) + self.heads[routes][:, None, None, None],
+                self.cls(pooled))
+
+
+class BenchmarkSmokeTest(unittest.TestCase):
+    def test_offline_cpu_measures_native_png_and_never_claims_h100(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, shape in (("edited.jpg", (61, 75)), ("original.jpg", (83, 69))):
+                Image.fromarray(np.zeros((*shape, 3), np.uint8)).save(root / name)
+            manifest = root / "index.csv"
+            pd.DataFrame([
+                dict(img_path="edited.jpg", label=1, stage="stage2", split="val", group="heldout"),
+                dict(img_path="original.jpg", label=0, stage="stage2", split="val", group="heldout"),
+                dict(img_path="must_not_read.jpg", label=1, stage="stage2", split="train", group="train"),
+            ]).to_csv(manifest, index=False)
+            model = TinyRouted()
+            raw = {key: torch.full_like(value, 8) for key, value in model.state_dict().items()}
+            ema = {key: torch.zeros_like(value) for key, value in model.state_dict().items()}
+            checkpoint_path = root / "fixture.pth"
+            torch.save(dict(args=dict(encoder="resnet18", decoder="unet", size=32,
+                                      no_forensic_stem=True, num_experts=2, channels_last=True),
+                            model=raw, ema=ema, amp_dtype="bfloat16",
+                            best=dict(threshold=.4, cls_threshold=.6, min_area=.0005),
+                            manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest()), checkpoint_path)
+            args = argparse.Namespace(checkpoint=checkpoint_path, data=str(root), index=manifest,
+                                      out=root / "report.json", device="cpu")
+            checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+            with mock.patch("scripts.benchmark_final.build_model", return_value=TinyRouted()) as builder:
+                report = benchmark(args, checkpoint)
+            self.assertIsNone(builder.call_args.kwargs["encoder_weights"])
+            self.assertEqual(report["samples_count"], 2)
+            self.assertEqual(report["warmups"], 3)
+            self.assertTrue(report["model"]["use_ema"])
+            self.assertTrue(report["model"]["channels_last"])
+            self.assertFalse(report["hardware"]["h100_80gb"])
+            self.assertIsNone(report["calibration"]["h100_80gb_full_p95_le50ms"])
+            self.assertEqual([(r["height"], r["width"]) for r in report["samples"]], [(61, 75), (83, 69)])
+            self.assertTrue(all(r["predicted_area"] == 0 for r in report["samples"]))
+            self.assertEqual(len(report["strict_gflops_by_expert"]), 2)
+            self.assertTrue(0 < report["strict_gflops_max"] < 100)
+            self.assertGreater(report["latency"]["full"]["p95_ms"], 0)
+            self.assertEqual(json.loads(args.out.read_text())["manifest_sha256"], checkpoint["manifest_sha256"])
+            manifest.write_text(manifest.read_text() + "\n")
+            with self.assertRaisesRegex(ValueError, "exact fixed training manifest"):
+                benchmark(args, checkpoint)
+
+
+if __name__ == "__main__":
+    unittest.main()

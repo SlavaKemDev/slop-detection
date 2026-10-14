@@ -48,6 +48,22 @@ Comet: `aiijc26-slava-stage2-eda-moe`. Конфигурация, split/hash, и�
 Vast MCP на новый, проверить копию и удалить старый. Checkpoints проигравшего
 MoE можно не переносить на Mac. Лимит всех расходов — $20.
 
+До сдачи выбранный checkpoint проверяется на H100 80 GB:
+
+```bash
+python scripts/benchmark_final.py --checkpoint /workspace/final-runs/<run>/best.pth \
+  --data /workspace/final-data --index /workspace/final-data/index.csv \
+  --out /workspace/final-runs/<run>/benchmark.json
+```
+
+Команда требует унаследованные Comet-переменные, скачиваний не делает и проверяет
+SHA256 того же manifest. Batch1, три warmup, до 16 held-out stage2 RGB, EMA,
+точность и layout checkpoint; замер включает чтение RGB, подготовку, модель,
+native-resize, пороги и запись PNG. FLOPs считаются для каждого эксперта отдельно;
+отчёт записывает GPU/CPU, версии и p50/p95/max в Comet. Результат на другой GPU
+не подтверждает лимит H100; ограниченная выборка также не гарантирует deadline
+для каждого возможного размера изображения или другого CPU/диска.
+
 Инференс выбранного checkpoint использует `aic.predict` (num_experts восстанавливается
 из checkpoint), только RGB и сохранённые validation-пороги. Полный конкурсный
 test/submission и demo-комплект готовятся отдельным финальным шагом на сервере.

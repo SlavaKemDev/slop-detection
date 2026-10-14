@@ -152,7 +152,7 @@ class ManipulationSegmenter(nn.Module):
         router_logits = self.router(features[-1].mean(dim=(2, 3)))
         routes = router_logits.argmax(dim=1) if expert_index is None else expert_index.to(x.device)
         cls_logits = self.net.classification_head(features[-1])
-        mask_logits = x.new_empty((x.shape[0], 1, x.shape[2], x.shape[3]))
+        mask_logits = features[-1].new_empty((x.shape[0], 1, x.shape[2], x.shape[3]))
         decoders = [self.net.decoder, *self.extra_decoders]
         heads = [self.net.segmentation_head, *self.extra_segmentation_heads]
         for expert, (decoder, head) in enumerate(zip(decoders, heads)):

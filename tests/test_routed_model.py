@@ -57,6 +57,33 @@ class RoutedModelTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expert_index"):
             model(image, expert_index=torch.tensor([0, 2, 0, 1]))
 
+    def check_autocast_routes(self, device):
+        for stem in (False, True):
+            with self.subTest(device=device, forensic_stem=stem):
+                kwargs = {**self.kwargs, "use_forensic_stem": stem}
+                model = build_model(**kwargs, num_experts=2).to(device).train()
+                image = torch.randn(4, 3, 64, 64, device=device)
+                routes = torch.tensor([0, 1, 0, 1], device=device)
+                with torch.autocast(device, dtype=torch.bfloat16):
+                    masks, labels, router = model(image, expert_index=routes, return_router=True)
+                    loss = (masks.float().square().mean() + labels.float().square().mean()
+                            + torch.nn.functional.cross_entropy(router.float(), routes))
+                loss.backward()
+                self.assertEqual(masks.dtype, torch.bfloat16)
+                for decoder in (model.net.decoder, model.extra_decoders[0]):
+                    self.assertTrue(any(p.grad is not None and p.grad.abs().sum() > 0
+                                        for p in decoder.parameters()))
+                model.eval()
+                with torch.no_grad(), torch.autocast(device, dtype=torch.bfloat16):
+                    self.assertEqual(model(image)[0].dtype, torch.bfloat16)
+
+    def test_cpu_autocast_mixed_routes(self):
+        self.check_autocast_routes("cpu")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_cuda_autocast_mixed_routes(self):
+        self.check_autocast_routes("cuda")
+
 
 if __name__ == "__main__":
     unittest.main()

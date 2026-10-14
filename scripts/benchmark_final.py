@@ -191,7 +191,7 @@ def main():
     experiment = Experiment(project_name=checkpoint["args"].get("comet_project") or "aiijc26-slava-stage2-eda-moe",
                             workspace=os.environ["COMET_WORKSPACE"], auto_metric_logging=False,
                             auto_param_logging=False, auto_output_logging=False, log_code=False,
-                            log_env_details=False, log_env_host=False, log_env_variables=False,
+                            log_env_details=False, log_env_host=False,
                             log_env_gpu=False, log_env_cpu=False,
                             log_git_metadata=False, log_git_patch=False)
     experiment.set_name("hardwarebenchmark")

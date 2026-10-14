@@ -12,6 +12,7 @@ quality=95, а весь ``img/`` и test сохранены в quality=100. Бе
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -75,14 +76,31 @@ def _base_id(path: str) -> str:
     return tail
 
 
+@dataclass
+class Sample:
+    """Одна запись индекса."""
+
+    img_path: str
+    mask_path: str | None
+    label: int
+    group: str
+    kind: str
+    recompress: int  # целевое JPEG quality или 0, если перекодирование не нужно
+
+
 def build_index(
-    train_table: str | Path,
+    train_full_parquet: str | Path,
     use_src_negatives: bool = True,
     src_negative_limit: int | None = None,
     seed: int = 42,
 ) -> pd.DataFrame:
-    """Собрать обучающий индекс из подготовленного ``stage1/train.csv``."""
-    df = _read_table(train_table)
+    """Собрать полный индекс примеров stage1.
+
+    Принимается и parquet, и csv: на кластере не встаёт pyarrow (его свежие
+    колёса собраны под более новый glibc), а тянуть ради индекса сборку из
+    исходников незачем.
+    """
+    df = _read_table(train_full_parquet)
     df = df.reset_index(drop=True)
     df["group"] = assign_groups(df)
 
@@ -156,6 +174,64 @@ def split_index(
 
     is_val = index["group"].isin(val_groups)
     return index[~is_val].reset_index(drop=True), index[is_val].reset_index(drop=True)
+
+
+def split_by_generator(
+    index: pd.DataFrame,
+    holdout: list[str],
+    val_ratio: float = 0.06,
+    seed: int = 42,
+    stage1_neg_val_ratio: float = 0.25,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Разбиение с отложенными генераторами: меряем перенос на незнакомый метод.
+
+    Обычная валидация состоит из тех же генераторов, что и обучение, и потому
+    не видит главного риска — на тесте методы правки другие. Здесь целые
+    семейства (``brushnet``, ``hdpainter`` и т.п.) убираются из обучения и
+    целиком уходят в валидацию.
+
+    Откладываются не строки, а **группы**: одна и та же маска переиспользуется
+    несколькими генераторами, и без замыкания по группам модель видела бы ту же
+    область на том же оригинале, только закрашенную другим методом. Раздувание
+    от замыкания небольшое — около 1.2 раза.
+
+    Строки в валидации размечаются двумя видами, и разница между ними отделяет
+    вклад незнакомого генератора от вклада незнакомого кадра:
+
+    * ``holdout_gen`` — собственно отложенный генератор;
+    * ``holdout_sib`` — знакомый генератор, но на кадре, которого не было в
+      обучении (эти строки попали в val за компанию, по группе).
+
+    Негативы отбираются как обычно: генератора у них нет, а FPR мерить надо.
+    """
+    keys = [k.lower() for k in holdout]
+    is_pos = index["label"] == 1
+    hit = index["img_path"].str.lower().apply(lambda p: any(k in p for k in keys)) & is_pos
+    hold_groups = set(index.loc[hit, "group"].unique())
+
+    # Негативы отбираем обычным способом, но в val уезжает вся их группа
+    # целиком. Иначе src-негатив попал бы в валидацию, а сделанная из того же
+    # оригинала правка осталась бы в обучении — модель уже видела этот кадр,
+    # и FPR на нём был бы занижен.
+    _, neg_val = split_index(index[~is_pos], val_ratio, seed, stage1_neg_val_ratio)
+    val_groups = hold_groups | set(neg_val["group"].unique())
+
+    in_val = index["group"].isin(val_groups)
+    val = index[in_val].copy().reset_index(drop=True)
+    train = index[~in_val].reset_index(drop=True)
+
+    # Три вида позитивов в валидации:
+    #   holdout_gen — отложенный генератор (главное число);
+    #   holdout_sib — знакомый генератор на кадре из отложенной группы,
+    #                 то есть кадр незнакомый, а метод правки знакомый;
+    #   stage1_pos  — обычные позитивы, попавшие в val вместе с негативами,
+    #                 контроль in-distribution.
+    val_pos = val["label"] == 1
+    val_hold = val["group"].isin(hold_groups)
+    val_hit = val["img_path"].str.lower().apply(lambda p: any(k in p for k in keys))
+    val.loc[val_pos & val_hold & val_hit, "kind"] = "holdout_gen"
+    val.loc[val_pos & val_hold & ~val_hit, "kind"] = "holdout_sib"
+    return train, val
 
 
 def describe_split(train: pd.DataFrame, val: pd.DataFrame) -> str:

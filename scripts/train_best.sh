@@ -32,7 +32,9 @@ base_resume=()
 [[ -f "$base/last.pth" ]] && base_resume=(--resume "$base/last.pth")
 "${runner[@]}" "$PYTHON" -m aic.train \
   --data "$TRAIN_DATA" --index "$TRAIN_CSV" --out "$base" \
-  --encoder "$ENCODER" --decoder unet --size 512 \
+  --encoder "$ENCODER" --decoder unet \
+  --decoder-channels 128 64 32 16 8 \
+  --size 576 --img-size 576 \
   --epochs 12 --batch-size "${BATCH_SIZE:-12}" --lr 2e-4 \
   --num-workers "$WORKERS" --epoch-samples 50000 \
   --channels-last --preprocessed "${base_resume[@]}"
@@ -42,8 +44,13 @@ final_start=(--init-from "$base/best.pth")
 [[ -f "$final/last.pth" ]] && final_start=(--resume "$final/last.pth")
 "${runner[@]}" "$PYTHON" -m aic.train \
   --data "$TRAIN_DATA" --index "$TRAIN_CSV" --out "$final" \
-  --encoder "$ENCODER" --decoder unet --size 512 \
-  --epochs 19 --batch-size "${BATCH_SIZE:-12}" --lr 1e-4 \
+  --encoder "$ENCODER" --decoder unet \
+  --decoder-channels 128 64 32 16 8 \
+  --size 576 --img-size 576 \
+  --epochs 6 --batch-size "${BATCH_SIZE:-12}" --lr 2e-5 \
+  --lr-schedule constant \
+  --lovasz-weight 0.5 \
+  --soft-mask \
   --num-workers "$WORKERS" --epoch-samples 50000 \
   --channels-last --preprocessed "${final_start[@]}"
 

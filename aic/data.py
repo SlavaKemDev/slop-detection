@@ -167,6 +167,8 @@ class ManipulationDataset(Dataset):
         ]
         self.labels = index["label"].to_numpy(dtype=np.float32)
         self.recompress = index["recompress"].to_numpy(dtype=np.int16)
+        self.experts = (index["expert"].to_numpy(dtype=np.int64)
+                        if "expert" in index else np.full(len(index), -1, dtype=np.int64))
 
         self.img_source = img_source
         self.mask_source = mask_source or img_source
@@ -202,6 +204,8 @@ class ManipulationDataset(Dataset):
             img = self._load_image(idx)
             mask = self._load_mask(idx, img.shape[:2])
         except Exception as exc:  # noqa: BLE001
+            if not self.cfg.train:
+                raise RuntimeError(f"validation file unreadable: {self.img_paths[idx]}") from exc
             # Одиночные битые или недостающие файлы не должны ронять многочасовой
             # прогон: подставляем другой пример той же метки и сообщаем об этом.
             # Полное падение оправдано только если испорчены не единицы файлов.
@@ -234,6 +238,7 @@ class ManipulationDataset(Dataset):
             "image": torch.from_numpy(x.transpose(2, 0, 1).copy()),
             "mask": torch.from_numpy(mask.astype(np.float32)).unsqueeze(0),
             "label": torch.tensor(float(self.labels[idx])),
+            "expert": torch.tensor(int(self.experts[idx])),
             "index": idx,
         }
 
@@ -264,7 +269,7 @@ class TestDataset(Dataset):
 
 
 def make_balanced_sampler(index, neg_fraction: float = 0.3, seed: int = 42,
-                          num_samples: int | None = None):
+                          num_samples: int | None = None, stage2_fraction: float | None = None):
     """Сэмплер, выводящий долю негативов в батче на заданный уровень.
 
     В stage1 негативов всего 3%, а метрика штрафует ложные срабатывания наравне
@@ -280,6 +285,16 @@ def make_balanced_sampler(index, neg_fraction: float = 0.3, seed: int = 42,
     w_pos = (1.0 - neg_fraction) / n_pos
     w_neg = neg_fraction / n_neg
     weights = np.where(labels == 1, w_pos, w_neg)
+    if stage2_fraction is not None:
+        if not 0 < stage2_fraction < 1 or "stage" not in index:
+            raise ValueError("stage-balanced sampling requires stage and a fraction in (0,1)")
+        stages = index["stage"].to_numpy()
+        for stage, fraction in (("stage2", stage2_fraction), ("stage1", 1 - stage2_fraction)):
+            for label, label_fraction in ((1, 1 - neg_fraction), (0, neg_fraction)):
+                selected = (stages == stage) & (labels == label)
+                if not selected.any():
+                    raise ValueError(f"missing sampling stratum: {stage}, label={label}")
+                weights[selected] = fraction * label_fraction / selected.sum()
     generator = torch.Generator().manual_seed(seed)
     return torch.utils.data.WeightedRandomSampler(
         torch.as_tensor(weights, dtype=torch.double),

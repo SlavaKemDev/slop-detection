@@ -12,6 +12,8 @@ positive и (1 - FPR) по negative, а ложной тревогой счита
 
 from __future__ import annotations
 
+import copy
+
 import segmentation_models_pytorch as smp
 import torch
 import torch.nn as nn
@@ -92,8 +94,11 @@ class ManipulationSegmenter(nn.Module):
         encoder_weights: str | None = "imagenet",
         use_forensic_stem: bool = True,
         decoder_channels: tuple[int, ...] = (256, 128, 64, 32, 16),
+        num_experts: int = 1,
     ):
         super().__init__()
+        if num_experts not in (1, 2, 3):
+            raise ValueError("num_experts должен быть 1, 2 или 3")
         aux_params = {"classes": 1, "dropout": 0.2, "pooling": "avg"}
         common = dict(
             encoder_name=encoder,
@@ -114,11 +119,49 @@ class ManipulationSegmenter(nn.Module):
             raise ValueError(f"неизвестный декодер: {decoder}")
 
         self.stem = ForensicStem() if use_forensic_stem else None
+        self.num_experts = num_experts
+        self.router = (nn.Linear(self.net.encoder.out_channels[-1], num_experts)
+                       if num_experts > 1 else None)
+        self.extra_decoders = nn.ModuleList(
+            copy.deepcopy(self.net.decoder) for _ in range(num_experts - 1)
+        )
+        self.extra_segmentation_heads = nn.ModuleList(
+            copy.deepcopy(self.net.segmentation_head) for _ in range(num_experts - 1)
+        )
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor, expert_index: torch.Tensor | None = None,
+                return_router: bool = False) -> tuple:
+        """Общий энкодер и top-1 декодер; expert_index задаётся только при обучении.
+
+        Router обучается отдельно по семействам генераторов из train metadata;
+        обычный вызов модели требует только RGB и возвращает прежние две головы.
+        """
+        if expert_index is not None:
+            if (expert_index.shape != (x.shape[0],)
+                    or expert_index.dtype not in (torch.int32, torch.int64)
+                    or (expert_index < 0).any() or (expert_index >= self.num_experts).any()):
+                raise ValueError("expert_index: один целочисленный маршрут [0, num_experts) на кадр")
         if self.stem is not None:
             x = self.stem(x)
-        mask_logits, cls_logits = self.net(x)
+        if self.router is None:
+            mask_logits, cls_logits = self.net(x)
+            return (mask_logits, cls_logits, None) if return_router else (mask_logits, cls_logits)
+
+        self.net.check_input_shape(x)
+        features = self.net.encoder(x)
+        router_logits = self.router(features[-1].mean(dim=(2, 3)))
+        routes = router_logits.argmax(dim=1) if expert_index is None else expert_index.to(x.device)
+        cls_logits = self.net.classification_head(features[-1])
+        mask_logits = x.new_empty((x.shape[0], 1, x.shape[2], x.shape[3]))
+        decoders = [self.net.decoder, *self.extra_decoders]
+        heads = [self.net.segmentation_head, *self.extra_segmentation_heads]
+        for expert, (decoder, head) in enumerate(zip(decoders, heads)):
+            indices = torch.where(routes == expert)[0]
+            if indices.numel():
+                decoded = decoder([feature[indices] for feature in features])
+                mask_logits[indices] = head(decoded)
+        if return_router:
+            return mask_logits, cls_logits, router_logits
         return mask_logits, cls_logits
 
 

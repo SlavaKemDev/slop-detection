@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from tqdm.auto import tqdm as _tqdm
 
 
@@ -114,12 +115,14 @@ def collect_val_stats(
     desc: str = "val",
     kind: np.ndarray | None = None,
     channels_last: bool = False,
+    native_masks: bool = False,
 ) -> ValStats:
     """Один проход по валидации со сбором статистик по сетке порогов."""
     model.eval()
     thr_t = torch.as_tensor(thresholds, device=device, dtype=torch.float32)
 
     dice_rows, area_rows, labels, cls_probs = [], [], [], []
+    route_predictions, route_targets = [], []
     for batch in tqdm(loader, desc=desc, leave=False):
         images = batch["image"].to(device, non_blocking=True)
         if channels_last:
@@ -128,8 +131,37 @@ def collect_val_stats(
 
         with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype,
                             enabled=device.startswith("cuda")):
-            mask_logits, cls_logits = model(images)
+            if getattr(model, "num_experts", 1) > 1:
+                mask_logits, cls_logits, route_logits = model(images, return_router=True)
+                route_predictions.append(route_logits.argmax(1).cpu().numpy())
+                route_targets.append(batch["expert"].numpy())
+            else:
+                mask_logits, cls_logits = model(images)
         probs = torch.sigmoid(mask_logits.float())
+
+        if native_masks:
+            import cv2
+            ds = loader.dataset
+            for j, idx in enumerate(batch["index"].tolist()):
+                # Same resize-before-threshold as submission, including tiny native GT regions.
+                original = ds._load_image(idx)
+                mask = ds._load_mask(idx, original.shape[:2]).astype(bool)
+                h, w = original.shape[:2]
+                if mask.shape != (h, w):
+                    mask = cv2.resize(mask.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST).astype(bool)
+                p = cv2.resize(probs[j, 0].cpu().numpy(), (w, h), interpolation=cv2.INTER_LINEAR)
+                gt_sum = mask.sum()
+                dice_row, area_row = [], []
+                for threshold in thresholds:
+                    pred = p >= threshold
+                    pred_sum = pred.sum()
+                    dice_row.append(2 * (pred & mask).sum() / (pred_sum + gt_sum + EPS))
+                    area_row.append(pred_sum / mask.size)
+                dice_rows.append(np.asarray([dice_row]))
+                area_rows.append(np.asarray([area_row]))
+            labels.append(batch["label"].numpy())
+            cls_probs.append(torch.sigmoid(cls_logits.float().flatten()).cpu().numpy())
+            continue
 
         gt_bool = masks > 0.5
         gt_sum = gt_bool.sum(dim=(1, 2, 3)).float()  # [B]
@@ -151,6 +183,13 @@ def collect_val_stats(
         labels.append(batch["label"].numpy())
         cls_probs.append(torch.sigmoid(cls_logits.float().flatten()).cpu().numpy())
 
+    route_metrics = {}
+    if route_predictions:
+        predicted, target = np.concatenate(route_predictions), np.concatenate(route_targets)
+        known = target >= 0
+        route_metrics["router_val_accuracy"] = float((predicted[known] == target[known]).mean()) if known.any() else 0.0
+        for expert in range(model.num_experts):
+            route_metrics[f"router_val_fraction_{expert}"] = float((predicted == expert).mean())
     return ValStats(
         thresholds=thresholds,
         dice=np.concatenate(dice_rows),
@@ -158,6 +197,7 @@ def collect_val_stats(
         label=np.concatenate(labels),
         cls_prob=np.concatenate(cls_probs),
         kind=kind,  # порядок совпадает: загрузчик валидации идёт без перемешивания
+        extra=route_metrics,
     )
 
 
@@ -253,6 +293,7 @@ def train_one_epoch(
     grad_clip: float = 1.0,
     log_every: int = 20,
     channels_last: bool = False,
+    router_weight: float = 0.2,
 ) -> dict[str, float]:
     """Одна эпоха обучения."""
     model.train()
@@ -285,8 +326,20 @@ def train_one_epoch(
         t0 = time.time()
         with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype,
                             enabled=device.startswith("cuda")):
-            mask_logits, cls_logits = model(images)
+            if getattr(model, "num_experts", 1) > 1:
+                expert = batch["expert"].to(device)
+                known = expert >= 0
+                routes = torch.where(known, expert, torch.randint(model.num_experts, expert.shape, device=device))
+                mask_logits, cls_logits, router_logits = model(images, expert_index=routes, return_router=True)
+            else:
+                mask_logits, cls_logits = model(images)
             loss, parts = criterion(mask_logits, cls_logits, masks, labels)
+            if getattr(model, "num_experts", 1) > 1 and known.any():
+                route_loss = F.cross_entropy(router_logits[known], expert[known])
+                loss = loss + router_weight * route_loss
+                parts["router_loss"] = route_loss.detach().item()
+                parts["router_accuracy"] = (router_logits[known].argmax(1) == expert[known]).float().mean().item()
+                parts["total"] = loss.detach().item()
         _sync()
         phase["fwd"] += time.time() - t0
 

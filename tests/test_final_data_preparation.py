@@ -1,0 +1,90 @@
+import io
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+import pandas as pd
+from PIL import Image
+
+from scripts.prepare_final_data import HTTPRangeFile, audit_original_duplicates, canonical_id, grouped_table, make_manifest, safe_relative
+
+
+class FinalPreparationTests(unittest.TestCase):
+    def test_scene_variants_cross_stages_keep_one_fold(self):
+        tables = {
+            "stage1": pd.DataFrame([{"orgl_img_path": "stage1/src/abcdefgh1234_000000407614.jpg",
+                                      "chng_img_path": "stage1/img/ab1234_coco_000000407614_brushnet.jpg",
+                                      "gt_path": "stage1/mask/first.png"}]),
+            "stage2": pd.DataFrame([{"orgl_img_path": f"train/originals/{prefix}_407614_orig_1024.jpg",
+                                      "chng_img_path": f"train/images/{prefix}_407614_mask_segm.png_{family}_0.jpg",
+                                      "gt_path": f"train/masks/{prefix}_407614_mask.png"}
+                                     for prefix, family in (("0123456789ab", "ps"), ("abcdef012345", "flux1dev"))]),
+        }
+        # Original hashes are hex; use a valid prefix for the stage1 source too.
+        tables["stage1"].loc[0, "orgl_img_path"] = "stage1/src/0123456789ab_000000407614.jpg"
+        rows = grouped_table(tables)
+        self.assertEqual(rows["group"].nunique(), 1)
+        self.assertEqual(rows["split"].nunique(), 1)
+        manifest = make_manifest(rows, dict.fromkeys(rows["gt_path"], 0.1))
+        self.assertEqual(manifest[manifest["label"].eq(0)]["split"].nunique(), 1)
+        self.assertEqual(manifest[manifest["stage"].eq("stage2")]["recompress"].max(), 0)
+
+    def test_canonical_source_and_path_boundary(self):
+        self.assertEqual(canonical_id("a0123456789b_coco_000000407614_inpaintanything.jpg"),
+                         canonical_id("b0123456789a_407614_mask_segm.png_flux1dev.jpg"))
+        self.assertEqual(canonical_id("a0123456789b_raise_rbda4cda5t_Q72_removeanything.jpg"),
+                         canonical_id("b0123456789a_rbda4cda5t_Q95.jpg"))
+        self.assertNotEqual(canonical_id("a0123456789b_D17_I_nat_0074_small_0.jpg"),
+                            canonical_id("b0123456789a_D17_I_nat_0080_large_0.jpg"))
+        for unsafe in ("../secret", "/etc/passwd", "train/../../secret"):
+            with self.assertRaises(ValueError):
+                safe_relative(unsafe)
+
+    def test_zip_ranges_and_reject_non_range_server(self):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("stage1/train.csv", "x,y\n1,2\n")
+        payload = data.getvalue()
+
+        class Response:
+            status_code = 206
+
+            def __init__(self, start, end):
+                self.headers = {"Content-Range": f"bytes {start}-{end}/{len(payload)}"}
+                self.raw = io.BytesIO(payload[start:end + 1])
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+        class Session:
+            def get(self, url, headers, **_):
+                start, end = map(int, headers["Range"].split("=")[1].split("-"))
+                return Response(start, end)
+
+        with patch("scripts.prepare_final_data.requests.Session", Session):
+            remote = HTTPRangeFile("https://example.invalid/train_stage1.zip")
+            with zipfile.ZipFile(remote) as archive:
+                self.assertEqual(archive.read("stage1/train.csv"), b"x,y\n1,2\n")
+        response = Response(0, 0)
+        response.status_code = 200
+        with self.assertRaises(RuntimeError):
+            HTTPRangeFile._check(response)
+
+    def test_pixel_duplicate_cross_fold_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            Image.new("RGB", (2, 2), "red").save(root / "a.png")
+            Image.new("RGB", (2, 2), "red").save(root / "b.png")
+            rows = pd.DataFrame({"orgl_img_path": ["a.png", "b.png"], "group": ["a", "b"],
+                                 "split": ["train", "val"]})
+            with self.assertRaisesRegex(ValueError, "crosses folds"):
+                audit_original_duplicates(rows, root)
+
+
+if __name__ == "__main__":
+    unittest.main()

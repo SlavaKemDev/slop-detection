@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import time
 from pathlib import Path
 
@@ -85,6 +87,14 @@ def parse_args() -> argparse.Namespace:
                    help="продолжить прогон с чекпоинта: веса, оптимизатор, номер эпохи")
     p.add_argument("--init-from", default=None,
                    help="взять только веса и учить заново по новому расписанию")
+    p.add_argument("--prepared-index", action="store_true",
+                   help="готовый manifest со split; не пересчитывать разбиение")
+    p.add_argument("--num-experts", type=int, choices=[1, 2], default=1)
+    p.add_argument("--router-weight", type=float, default=0.2)
+    p.add_argument("--native-val", action="store_true")
+    p.add_argument("--comet-project", default=None)
+    p.add_argument("--comet-name", default=None)
+    p.add_argument("--stage2-fraction", type=float, default=0.75)
     return p.parse_args()
 
 
@@ -113,19 +123,37 @@ def main() -> None:
         print(f"GPU sm_{cap[0]}{cap[1]}, тип для autocast: "
               f"{'bfloat16' if use_bf16 else 'float16'}", flush=True)
 
-    index = build_index(
-        args.index,
-        use_src_negatives=not args.no_src_negatives,
-        src_negative_limit=args.src_negative_limit,
-        seed=args.seed,
-    )
+    if args.prepared_index:
+        index = pd.read_csv(args.index, keep_default_na=False)
+        required = {"img_path", "mask_path", "label", "group", "split", "kind", "recompress", "source", "stage", "area_frac"}
+        if not required.issubset(index.columns) or not set(index["split"]).issubset({"train", "val"}):
+            raise ValueError("invalid final manifest schema/split")
+        if not set(index["label"]).issubset({0, 1}) or not set(index["stage"]).issubset({"stage1", "stage2"}):
+            raise ValueError("invalid final labels/stages: download and label the training masks first")
+        if index.groupby("group")["split"].nunique().max() > 1:
+            raise ValueError("train/validation group leakage")
+        if index.groupby("img_path")["split"].nunique().max() > 1:
+            raise ValueError("train/validation image leakage")
+        # PS + stage1 versus FLUX; unknown clean images visit both experts during training.
+        index["expert"] = np.where(index["label"] == 0, -1,
+                                   index["source"].str.startswith("flux").astype(int))
+        index.loc[index["mask_path"] == "", "mask_path"] = None
+    else:
+        index = build_index(args.index, use_src_negatives=not args.no_src_negatives,
+                            src_negative_limit=args.src_negative_limit, seed=args.seed)
+        if args.num_experts > 1:
+            raise ValueError("routed training requires --prepared-index with source labels")
     if args.preprocessed:
         # Препроцессинг уже прогнал все кадры через одинаковый ресайз и кодек,
         # так что профиль сжатия выровнен. Дополнительное пережатие только
         # вернуло бы асимметрию: src-негативы получили бы лишний проход JPEG.
         index["recompress"] = 0
 
-    train_idx, val_idx = split_index(index, args.val_ratio, args.seed)
+    if args.prepared_index:
+        train_idx = index[index["split"] == "train"].reset_index(drop=True)
+        val_idx = index[index["split"] == "val"].reset_index(drop=True)
+    else:
+        train_idx, val_idx = split_index(index, args.val_ratio, args.seed)
     if args.limit_train:
         train_idx = train_idx.sample(min(args.limit_train, len(train_idx)),
                                      random_state=args.seed).reset_index(drop=True)
@@ -138,6 +166,29 @@ def main() -> None:
             for _, part in val_idx.groupby("kind")
         ]).reset_index(drop=True)
     print(describe_split(train_idx, val_idx), flush=True)
+    if not len(train_idx) or not len(val_idx) or not (val_idx["label"] == 0).any():
+        raise ValueError("train/validation must be nonempty, validation must contain clean images")
+    split_hash = hashlib.sha256(Path(args.index).read_bytes()).hexdigest()
+    (out_dir / "split.json").write_text(json.dumps({"manifest_sha256": split_hash,
+        "train_rows": len(train_idx), "val_rows": len(val_idx)}, indent=2))
+    experiment = None
+    if args.comet_project:
+        if not os.environ.get("COMET_API_KEY") or not os.environ.get("COMET_WORKSPACE"):
+            raise RuntimeError("COMET_API_KEY and COMET_WORKSPACE required; load .env on the server")
+        from comet_ml import Experiment
+        experiment = Experiment(project_name=args.comet_project,
+                                workspace=os.environ["COMET_WORKSPACE"],
+                                auto_metric_logging=False, auto_param_logging=False,
+                                log_code=False, log_env_details=False, log_env_host=False)
+        experiment.set_name(args.comet_name or out_dir.name)
+        experiment.log_parameters({**vars(args), "manifest_sha256": split_hash})
+        experiment.log_asset(str(out_dir / "split.json"))
+        for artifact in ("EDA_FINDINGS_STAGE2.md", "reports/stage1_eda.md", "reports/stage2_eda.md",
+                         "reports/stage2_eda.json", "reports/stage2_samples.jpg", "reports/architecture_decision.md"):
+            if Path(artifact).is_file():
+                experiment.log_asset(artifact)
+        (out_dir / "comet.json").write_text(json.dumps({"url": experiment.url,
+                                                       "key": experiment.get_key()}))
     print(memory_report("после индекса"), flush=True)
 
     img_source = make_source(args.data)
@@ -154,7 +205,8 @@ def main() -> None:
     )
 
     sampler = make_balanced_sampler(train_idx, args.neg_fraction, args.seed,
-                                    num_samples=args.epoch_samples)
+                                    num_samples=args.epoch_samples,
+                                    stage2_fraction=args.stage2_fraction if args.prepared_index else None)
     train_loader = DataLoader(
         train_ds, batch_size=args.batch_size, sampler=sampler,
         shuffle=sampler is None, num_workers=args.num_workers,
@@ -172,6 +224,7 @@ def main() -> None:
         encoder_weights=(None if args.encoder_weights.lower() == "none"
                          else args.encoder_weights),
         use_forensic_stem=not args.no_forensic_stem,
+        num_experts=args.num_experts,
     ).to(device)
     if args.channels_last:
         # NHWC заметно ускоряет свёрточные энкодеры в fp16 на тензорных ядрах
@@ -204,6 +257,8 @@ def main() -> None:
     ckpt_path = args.resume or args.init_from
     if ckpt_path:
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if args.resume and ckpt.get("manifest_sha256", split_hash) != split_hash:
+            raise ValueError("resume checkpoint belongs to a different training manifest/split")
         model.load_state_dict(ckpt["model"])
         if ema is not None and ckpt.get("ema"):
             ema.module.load_state_dict(ckpt["ema"])
@@ -234,6 +289,7 @@ def main() -> None:
             model, train_loader, criterion, optimizer, scheduler,
             device, scaler, ema, amp_dtype,
             channels_last=args.channels_last,
+            router_weight=args.router_weight,
         )
 
         eval_model = ema.module if ema is not None else model
@@ -241,11 +297,41 @@ def main() -> None:
             eval_model, val_loader, device, thresholds, amp_dtype,
             kind=val_idx["kind"].to_numpy(),
             channels_last=args.channels_last,
+            native_masks=args.native_val,
         )
-        best = tune_thresholds(stats)
+        if args.prepared_index:
+            # Choose thresholds/checkpoint only on final-stage held-out training data.
+            selected = val_idx["stage"].eq("stage2").to_numpy()
+            if not selected.any() or not (stats.label[selected] == 0).any():
+                raise ValueError("final validation needs stage2 edits and held-out originals")
+            from dataclasses import replace
+            final_stats = replace(stats, dice=stats.dice[selected], area=stats.area[selected],
+                                  label=stats.label[selected], cls_prob=stats.cls_prob[selected],
+                                  kind=stats.kind[selected])
+            best = tune_thresholds(final_stats, neg_kinds=None,
+                                   min_areas=np.array([0.0, 0.0001, 0.0005]))
+            from .engine import aic_from_stats
+            ti = int(np.argmin(abs(stats.thresholds - best["threshold"])))
+            all_metrics = aic_from_stats(stats, ti, best["cls_threshold"], best["min_area"])
+            best["fpr_stage1_neg"] = all_metrics.get("fpr_stage1_neg", float("nan"))
+            for source in sorted(val_idx["source"].unique()):
+                positive = (val_idx["source"].eq(source).to_numpy() & (stats.label > 0.5))
+                if positive.any():
+                    kept = (stats.cls_prob >= best["cls_threshold"]) & (stats.area[:, ti] >= best["min_area"])
+                    best[f"dice_{source}"] = float((stats.dice[:, ti] * kept)[positive].mean())
+            area = val_idx["area_frac"].to_numpy()
+            for name, low, high in (("lt1pct", 0, 0.01), ("1to5pct", 0.01, 0.05), ("ge5pct", 0.05, 1.01)):
+                positive = selected & (stats.label > 0.5) & (area >= low) & (area < high)
+                if positive.any():
+                    best[f"dice_{name}"] = float((stats.dice[:, ti] * kept)[positive].mean())
+        else:
+            best = tune_thresholds(stats)
 
-        record = {"epoch": epoch, **losses, **best, "seconds": round(time.time() - t0, 1)}
+        record = {"epoch": epoch, **losses, **best, **stats.extra, "seconds": round(time.time() - t0, 1)}
         history.append(record)
+        if experiment is not None:
+            experiment.log_metrics(record, step=epoch, epoch=epoch)
+            experiment.log_metric("learning_rate", optimizer.param_groups[0]["lr"], step=epoch)
         print(
             f"эпоха {epoch}/{args.epochs}  loss={losses['total']:.4f}  "
             f"AIC={best['aic']:.4f} (dice={best['dice_pos']:.4f} fpr={best['fpr_neg']:.4f} "
@@ -269,6 +355,7 @@ def main() -> None:
             "history": history,
             "args": vars(args),
             "best": best,
+            "manifest_sha256": split_hash,
         }
         torch.save(state, out_dir / "last.pth")
         if best["aic"] > best_aic:
@@ -277,6 +364,10 @@ def main() -> None:
             (out_dir / "best.json").write_text(json.dumps(best, indent=2, ensure_ascii=False))
 
     print(f"лучший AIC на валидации: {best_aic:.4f}", flush=True)
+    if experiment is not None:
+        experiment.log_asset(str(out_dir / "history.json"))
+        experiment.log_asset(str(out_dir / "best.json"))
+        experiment.end()
 
     if args.hf_repo:
         _upload(out_dir, args.hf_repo)

@@ -82,6 +82,24 @@ target/
 data_raw/
 data_576/
 artifacts/
+archives/
+
+# Локальные данные и результаты экспериментальных веток
+.DS_Store
+data/
+data_native/
+checkpoints/
+logs/
+results/
+submissions/
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.onnx
+*.npz
+*.npy
+*.zip
 
 # IPython
 profile_default/

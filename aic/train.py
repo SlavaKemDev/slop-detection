@@ -212,11 +212,13 @@ def main() -> None:
         shuffle=sampler is None, num_workers=args.num_workers,
         pin_memory=True, drop_last=True, persistent_workers=args.num_workers > 0,
         worker_init_fn=seed_worker,
+        generator=torch.Generator().manual_seed(args.seed),
     )
     val_loader = DataLoader(
         val_ds, batch_size=args.batch_size, shuffle=False,
         num_workers=args.num_workers, pin_memory=True,
         persistent_workers=args.num_workers > 0, worker_init_fn=seed_worker,
+        generator=torch.Generator().manual_seed(args.seed),
     )
 
     model = build_model(
@@ -309,6 +311,7 @@ def main() -> None:
                                   label=stats.label[selected], cls_prob=stats.cls_prob[selected],
                                   kind=stats.kind[selected])
             best = tune_thresholds(final_stats, neg_kinds=None,
+                                   cls_thresholds=np.array([0, .1, .2, .3, .4, .5, .6, .7, .8, .9, .95, .98, .99]),
                                    min_areas=np.array([0.0, 0.0001, 0.0005]))
             from .engine import aic_from_stats
             ti = int(np.argmin(abs(stats.thresholds - best["threshold"])))

@@ -17,8 +17,7 @@ mkdir -p "$data_dir" "$run_dir"
 python -c 'import os; assert os.getenv("COMET_API_KEY") and os.getenv("COMET_WORKSPACE"), "Missing COMET_API_KEY / COMET_WORKSPACE on server"'
 if [[ ! -f "$data_dir/index.csv" ]]; then
   stage1_zip=/workspace/train_stage1.zip
-  curl --fail --location --retry 4 --continue-at - --output "$stage1_zip" \
-    https://huggingface.co/datasets/QwertyNice/Digital_Detective_AIC2026/resolve/main/train_stage1.zip
+  python scripts/download_train_archive.py --out "$stage1_zip"
   python scripts/prepare_final_data.py --out "$data_dir" --stage1 "$stage1_zip" \
     --stage1-train-limit 12000 --stage1-val-limit 512 --download --allow-full-download --workers 16
 fi

@@ -22,6 +22,7 @@ import pandas as pd
 import requests
 from huggingface_hub import hf_hub_download
 from PIL import Image
+from urllib3.exceptions import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aic.index import _DisjointSet
@@ -77,7 +78,7 @@ class HTTPRangeFile(io.RawIOBase):
                     if len(data) != size:
                         raise IOError(f"incomplete HTTP range: {len(data)} != {size}")
                 break
-            except (requests.RequestException, IOError) as exc:
+            except (requests.RequestException, IOError, HTTPError) as exc:
                 if attempt == 2:
                     raise exc
         self.position += size

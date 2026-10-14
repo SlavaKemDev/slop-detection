@@ -26,6 +26,9 @@ timeout 6h bash scripts/train_final.sh > /workspace/train.log 2>&1
 Stage2 train используется целиком с выделенной валидацией. Все negative-исходники
 наследуют фолд своей сцены. Сохраняются данные, manifest и SHA256 группового split.
 `--prepared-index` запрещает пересчитывать split при обучении.
+Stage1 ZIP скачивается четырьмя HTTP-потоками по 32 MiB с проверкой Range и CRC;
+уже скачанный префикс сохраняется при возобновлении. На локальном Mac этот
+downloader не запускается.
 
 Обе модели: 10 epochs × 12 000 sampled examples, batch8, LR2e-4, cosine/warmup,
 EMA0.99, 75% stage2, 30% clean. Seed42 одинаковый. Native-stage2 AIC выбирает

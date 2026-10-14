@@ -16,7 +16,7 @@ OMP_NUM_THREADS=2 .venv/bin/python scripts/smoke_final.py
 
 ```bash
 python -m pip install -r requirements.txt
-# .env переносится без просмотра; HF token устанавливается стандартным способом.
+# .env переносится без просмотра; публичный HF-датасет не требует токена.
 timeout 6h bash scripts/train_final.sh > /workspace/train.log 2>&1
 ```
 

@@ -70,11 +70,11 @@ def main():
     args.cache.mkdir(parents=True, exist_ok=True)
     args.output.mkdir(parents=True, exist_ok=True)
     token_path = Path.home() / ".cache/huggingface/token"
-    token = token_path.read_text().strip()
+    token = token_path.read_text().strip() if token_path.exists() else None
 
     def request(url, limit):
         with build_opener(SafeRedirect()).open(
-            Request(url, headers={"Authorization": "Bearer " + token}), timeout=60
+            Request(url, headers={"Authorization": "Bearer " + token} if token else {}), timeout=60
         ) as response:
             data = response.read(limit + 1)
         if len(data) > limit:

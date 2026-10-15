@@ -59,6 +59,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--epochs", type=int, default=12)
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--encoder-lr-scale", type=float, default=1.,
+                   help="множитель learning rate encoder; decoder/classifier/forensic сохраняют --lr")
     p.add_argument("--weight-decay", type=float, default=1e-2)
     p.add_argument("--warmup-ratio", type=float, default=0.05)
     p.add_argument("--num-workers", type=int, default=4)
@@ -132,8 +134,28 @@ def warmstart_validation(stats, index, baseline):
     return metrics
 
 
+def validate_encoder_lr_scale(scale: float) -> None:
+    if not np.isfinite(scale) or not 0 < scale <= 1:
+        raise ValueError("encoder_lr_scale must be finite and in (0, 1]")
+
+
+def build_optimizer(model, lr: float, weight_decay: float, encoder_lr_scale: float = 1.):
+    validate_encoder_lr_scale(encoder_lr_scale)
+    if encoder_lr_scale == 1:
+        return torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    encoder = [p for p in model.net.encoder.parameters() if p.requires_grad]
+    encoder_ids = {id(p) for p in encoder}
+    rest = [p for p in model.parameters() if p.requires_grad and id(p) not in encoder_ids]
+    if not encoder or not rest:
+        raise ValueError("encoder_lr_scale requires trainable encoder and non-encoder parameter groups")
+    return torch.optim.AdamW([{"params": rest, "lr": lr},
+                              {"params": encoder, "lr": lr * encoder_lr_scale}],
+                             lr=lr, weight_decay=weight_decay)
+
+
 def main() -> None:
     args = parse_args()
+    validate_encoder_lr_scale(args.encoder_lr_scale)
     if args.init_from_ema and (not args.init_from or args.resume):
         raise ValueError("--init-from-ema requires --init-from without --resume")
     if args.stage1_official_neg_fraction is not None and not args.prepared_index:
@@ -287,8 +309,7 @@ def main() -> None:
         cls_weight=args.cls_weight, use_focal=args.focal,
         positive_only_dice=args.positive_only_dice,
     )
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr,
-                                  weight_decay=args.weight_decay)
+    optimizer = build_optimizer(model, args.lr, args.weight_decay, args.encoder_lr_scale)
     total_steps = len(train_loader) * args.epochs
     scheduler = cosine_scheduler_with_warmup(
         optimizer, total_steps, int(total_steps * args.warmup_ratio)
@@ -317,6 +338,8 @@ def main() -> None:
             raise ValueError("Checkpoint uses different decoder_channels; pass the matching training widths")
         if args.resume and ckpt.get("args", {}).get("positive_only_dice", False) != args.positive_only_dice:
             raise ValueError("Resume checkpoint uses different positive_only_dice; pass the matching training flag")
+        if args.resume and ckpt.get("args", {}).get("encoder_lr_scale", 1.) != args.encoder_lr_scale:
+            raise ValueError("Resume checkpoint uses different encoder_lr_scale; pass the matching training scale")
         if args.resume and ckpt.get("manifest_sha256", split_hash) != split_hash:
             raise ValueError("resume checkpoint belongs to a different training manifest/split")
         warm_start = (not args.resume and (args.init_from_ema or (args.num_experts == 2
@@ -419,6 +442,8 @@ def main() -> None:
         if experiment is not None:
             experiment.log_metrics(record, step=epoch, epoch=epoch)
             experiment.log_metric("learning_rate", optimizer.param_groups[0]["lr"], step=epoch)
+            if args.encoder_lr_scale < 1:
+                experiment.log_metric("encoder_learning_rate", optimizer.param_groups[1]["lr"], step=epoch)
         print(
             f"эпоха {epoch}/{args.epochs}  loss={losses['total']:.4f}  "
             f"AIC={best['aic']:.4f} (dice={best['dice_pos']:.4f} fpr={best['fpr_neg']:.4f} "

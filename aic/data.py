@@ -148,6 +148,27 @@ class DatasetConfig:
     aug_preset: str = "base"
     seed: int = 42
     stage2_aug_preset: str | None = None
+    native_crop: bool = False
+
+    def __post_init__(self):
+        if self.native_crop and (not self.train or self.size != 384):
+            raise ValueError("native_crop is restricted to training the fixed size384 fine model")
+
+
+def native_training_crop(img: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Aligned native384 crop: 80% GT-pixel focus when present, otherwise uniform."""
+    h, w = img.shape[:2]
+    crop_h, crop_w = min(h, 384), min(w, 384)
+    if mask.shape != (h, w) or not crop_h or not crop_w:
+        raise ValueError("native crop requires nonempty aligned RGB and GT")
+    if mask.any() and np.random.random() < .8:
+        ys, xs = np.nonzero(mask)
+        pixel = np.random.randint(len(ys))
+        top = int(np.clip(ys[pixel] - crop_h // 2 + np.random.randint(-128, 129), 0, h - crop_h))
+        left = int(np.clip(xs[pixel] - crop_w // 2 + np.random.randint(-128, 129), 0, w - crop_w))
+    else:
+        top, left = np.random.randint(h - crop_h + 1), np.random.randint(w - crop_w + 1)
+    return img[top:top+crop_h, left:left+crop_w], mask[top:top+crop_h, left:left+crop_w]
 
 
 class ManipulationDataset(Dataset):
@@ -236,6 +257,9 @@ class ManipulationDataset(Dataset):
 
         if mask.shape != img.shape[:2]:
             mask = cv2.resize(mask, (img.shape[1], img.shape[0]), interpolation=cv2.INTER_NEAREST)
+
+        if self.cfg.native_crop:
+            img, mask = native_training_crop(img, mask)
 
         size = self.cfg.size
         img = cv2.resize(img, (size, size), interpolation=cv2.INTER_LINEAR)

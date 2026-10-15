@@ -1,15 +1,14 @@
 """Stage2 val evaluation of the ROI pipeline (aic.roi, the same code as aic.predict_roi).
 
 AIC_ROOT=<workspace> python scripts/eval_roi.py --a A.pth --b B1.pth [--b B2.pth ...] \
-    [--select mass|peak] [--fuse replace|max|mean] --out eval.json
+    [--select mass|peak] [--fuse replace|max|mean] [--oracle] --out eval.json
 Val split: <AIC_ROOT>/runs_omp/logs/s2_light2_lr1e4/val_split.csv (stage2 rows only).
-Policies (mask and cls thresholds swept on this val, like train-time tuning):
+Policies (all thresholds swept on this val, like train-time tuning):
   A_only      A full frame, gated by A's cls head
-  roi_gateA   A outside the crops, B inside, frame gated by A's cls
-  roi_gateB   same, gated by max cls over B crops
-  roi_gateAB  same, kept if max(cls_A, cls_B) >= t
+  roi_gateX   pixels inside B crops thresholded at mask_t, the rest of A's map at mask_t_out
+              (1.01 = A ignored outside the crops); frame kept if gate X >= cls_t, X in A / B / AB
   *_safe      the frame gate may drop at most 2% of val positives (robustness option)
-The JSON keeps the pipeline config; aic.predict_roi reads it. Raw per-image arrays go to <out>.npz.
+The JSON keeps the pipeline config; aic.predict_roi reads it. Per-image counts go to <out>.npz.
 """
 import argparse
 import json
@@ -26,7 +25,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aic.data import encoder_preprocessing  # noqa: E402
 from aic.roi import GraphedSegmenter, load_segmenter, roi_predict  # noqa: E402
 
-MASK_T = np.round(np.arange(0.30, 0.86, 0.05), 2)
+T_IN = np.round(np.arange(0.30, 0.86, 0.05), 2)
+T_OUT = np.append(T_IN, 1.01)
 CLS_T = np.round(np.concatenate([[0.0], np.arange(0.05, 0.96, 0.05)]), 2)
 BUCKETS = [("lt_1pct", 0, .01), ("1_3pct", .01, .03), ("3_8pct", .03, .08), ("ge_8pct", .08, 1.1)]
 
@@ -50,31 +50,34 @@ for path in args.b:
 crops = [(loaded[b][0], loaded[b][1]) for b in args.b]
 total = FA + sum(loaded[b][2] for b in args.b)
 INTERP = encoder_preprocessing(sa["encoder"])["interpolation"]
-print(f"A {SA}px + B {[c[1] for c in crops]} = {total:.3f} strict GFLOPs, select={args.select} fuse={args.fuse}",
-      flush=True)
+print(f"A {SA}px + B {[c[1] for c in crops]} = {total:.3f} strict GFLOPs, select={args.select} fuse={args.fuse}"
+      f" oracle={args.oracle}", flush=True)
 
 val = pd.read_csv(W / "runs_omp/logs/s2_light2_lr1e4/val_split.csv")
 val = val[val["stage"] == "stage2"].reset_index(drop=True)
 root = W / "data_stage2"
-rec = {"A": [], "roi": [], "ca": [], "cb": [], "pos": [], "area": [], "source": []}
+keys = ("tp_a", "p_a", "tp_in", "p_in", "tp_out", "p_out", "g", "hw", "ca", "cb", "pos", "area", "source")
+rec = {k: [] for k in keys}
 for i, r in enumerate(val.itertuples(index=False)):
     img = cv2.cvtColor(cv2.imread(str(root / r.img_path)), cv2.COLOR_BGR2RGB)
-    gt, center = None, None
+    gt, center = np.zeros(img.shape[:2], bool), None
     if r.label == 1:
         gt = cv2.imread(str(root / r.mask_path), cv2.IMREAD_GRAYSCALE)
         gt = cv2.resize(gt, (img.shape[1], img.shape[0]), interpolation=cv2.INTER_NEAREST) > 128
         ys, xs = np.nonzero(gt)
         if args.oracle and len(ys):
             center = ((ys.min() + ys.max()) // 2, (xs.min() + xs.max()) // 2)
-    pa, proi, ca, cb = roi_predict(img, A, SA, crops, INTERP, select=args.select, fuse=args.fuse,
-                                   oracle_center=center)
-    if gt is not None:
-        g = gt.sum()
-        for key, prob in (("A", pa), ("roi", proi)):
-            rec[key].append([2 * ((prob >= t) & gt).sum() / ((prob >= t).sum() + g + 1e-6) for t in MASK_T])
-    else:
-        for key, prob in (("A", pa), ("roi", proi)):
-            rec[key].append([(prob >= t).mean() >= 0.01 for t in MASK_T])
+    pa, roi, ca, cb, cov = roi_predict(img, A, SA, crops, INTERP, select=args.select, fuse=args.fuse,
+                                       oracle_center=center)
+    rin, rout, gin, gout = roi[cov], roi[~cov], gt[cov], gt[~cov]
+    rec["tp_a"].append([((pa >= t) & gt).sum() for t in T_IN])
+    rec["p_a"].append([(pa >= t).sum() for t in T_IN])
+    rec["tp_in"].append([((rin >= t) & gin).sum() for t in T_IN])
+    rec["p_in"].append([(rin >= t).sum() for t in T_IN])
+    rec["tp_out"].append([((rout >= t) & gout).sum() for t in T_OUT])
+    rec["p_out"].append([(rout >= t).sum() for t in T_OUT])
+    rec["g"].append(gt.sum())
+    rec["hw"].append(gt.size)
     rec["ca"].append(ca)
     rec["cb"].append(max(cb) if cb else ca)
     rec["pos"].append(r.label == 1)
@@ -84,31 +87,39 @@ for i, r in enumerate(val.itertuples(index=False)):
         print(i, len(val), flush=True)
 
 out = Path(args.out)
-pos, area = np.array(rec["pos"]), np.array(rec["area"])
-np.savez_compressed(out.with_suffix(".npz"), **{k: np.array(v) for k, v in rec.items()}, mask_t=MASK_T)
+R = {k: np.array(v) for k, v in rec.items()}
+np.savez_compressed(out.with_suffix(".npz"), **R, t_in=T_IN, t_out=T_OUT)
+pos, area, g, hw = R["pos"], R["area"], R["g"][:, None, None], R["hw"][:, None, None]
+# per image x t_in x t_out: Dice (positives) and false alarm (negatives) of the combined mask
+tp = R["tp_in"][:, :, None] + R["tp_out"][:, None, :]
+pr = R["p_in"][:, :, None] + R["p_out"][:, None, :]
+dice_roi, fa_roi = 2 * tp / (pr + g + 1e-6), (pr / hw) >= 0.01
+dice_a = (2 * R["tp_a"] / (R["p_a"] + R["g"][:, None] + 1e-6))[:, :, None]
+fa_a = ((R["p_a"] / R["hw"][:, None]) >= 0.01)[:, :, None]
 summary = {"config": {"a": args.a, "b": args.b, "sizes": [SA] + [c[1] for c in crops], "select": args.select,
                       "fuse": args.fuse, "oracle": args.oracle},
            "gflops": {"A": round(FA, 4), "total": round(total, 4)}}
-gates = (("A_only", "A", np.array(rec["ca"])), ("roi_gateA", "roi", np.array(rec["ca"])),
-         ("roi_gateB", "roi", np.array(rec["cb"])), ("roi_gateAB", "roi", np.maximum(rec["ca"], rec["cb"])))
+gates = (("A_only", dice_a, fa_a, R["ca"]), ("roi_gateA", dice_roi, fa_roi, R["ca"]),
+         ("roi_gateB", dice_roi, fa_roi, R["cb"]), ("roi_gateAB", dice_roi, fa_roi, np.maximum(R["ca"], R["cb"])))
 for suffix, min_pass in (("", 0.0), ("_safe", 0.98)):
-    for name, key, gate in gates:
-        m = np.array(rec[key], dtype=float)  # dice for positives, false-alarm flag for negatives
+    for name, dice, fa, gate in gates:
         best = None
         for ct in CLS_T:
             keep = gate >= ct
             if keep[pos].mean() < min_pass:
                 continue
-            D = np.where(keep[pos, None], m[pos], 0.0).mean(0)
-            Fp = np.where(keep[~pos, None], m[~pos], 0.0).mean(0)
+            D = np.where(keep[pos, None, None], dice[pos], 0.0).mean(0)
+            Fp = np.where(keep[~pos, None, None], fa[~pos], 0.0).mean(0)
             aic = 2 * D * (1 - Fp) / (D + (1 - Fp))
-            k = int(aic.argmax())
-            if best is None or aic[k] > best["aic"]:
-                best = {"aic": round(float(aic[k]), 4), "dice": round(float(D[k]), 4),
-                        "fpr": round(float(Fp[k]), 4), "mask_t": float(MASK_T[k]), "cls_t": float(ct),
-                        "pos_pass": round(float(keep[pos].mean()), 4), "_k": k, "_keep": keep}
-        k, keep = best.pop("_k"), best.pop("_keep")
-        dpos = np.where(keep[pos], m[pos][:, k], 0.0)
+            ti, to = np.unravel_index(int(aic.argmax()), aic.shape)
+            if best is None or aic[ti, to] > best["aic"]:
+                best = {"aic": round(float(aic[ti, to]), 4), "dice": round(float(D[ti, to]), 4),
+                        "fpr": round(float(Fp[ti, to]), 4), "mask_t": float(T_IN[ti]),
+                        "mask_t_out": float(T_OUT[to]) if name != "A_only" else float(T_IN[ti]),
+                        "cls_t": float(ct), "pos_pass": round(float(keep[pos].mean()), 4),
+                        "_ix": (ti, to), "_keep": keep}
+        (ti, to), keep = best.pop("_ix"), best.pop("_keep")
+        dpos = np.where(keep[pos], dice[pos][:, ti, to], 0.0)
         for b, lo, hi in BUCKETS:
             sel = (area[pos] >= lo) & (area[pos] < hi)
             best[f"dice_{b}"] = round(float(dpos[sel].mean()), 4)

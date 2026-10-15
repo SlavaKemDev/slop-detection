@@ -17,6 +17,7 @@ from contextlib import contextmanager
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 import cv2
 from tqdm.auto import tqdm as _tqdm
 
@@ -292,6 +293,8 @@ def train_one_epoch(
     tracker=None,
     epoch: int = 0,
     global_step_start: int = 0,
+    teacher=None,
+    kd_weight: float = 0.0,
 ) -> dict[str, float]:
     """Одна эпоха обучения."""
     ema_source = ema_source if ema_source is not None else model
@@ -329,6 +332,18 @@ def train_one_epoch(
             loss, parts = criterion(
                 mask_logits, cls_logits, masks, labels, aux_logits, edge_logits
             )
+            if teacher is not None and kd_weight > 0:
+                # Distillation from a higher-resolution frozen teacher on the same augmented frame
+                with torch.no_grad():
+                    t_mask, t_cls = teacher(batch["teacher_image"].to(device, non_blocking=True)
+                                            .contiguous(memory_format=torch.channels_last))
+                    t_prob = torch.sigmoid(F.interpolate(t_mask.float(), size=mask_logits.shape[-2:],
+                                                         mode="bilinear", align_corners=False))
+                kd = (F.binary_cross_entropy_with_logits(mask_logits.float(), t_prob)
+                      + F.binary_cross_entropy_with_logits(cls_logits.float().flatten(),
+                                                           torch.sigmoid(t_cls.float().flatten())))
+                loss = loss + kd_weight * kd
+                parts = {**parts, "kd": float(kd.detach())}
         _sync()
         phase["fwd"] += time.time() - t0
 

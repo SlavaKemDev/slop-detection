@@ -18,7 +18,7 @@ import numpy as np
 from PIL import Image
 
 from .data import encoder_preprocessing
-from .roi import GraphedSegmenter, gate_score, load_segmenter, roi_predict
+from .roi import GraphedSegmenter, gate_score, load_segmenter, mask_from, roi_predict
 from .sources import make_source
 
 
@@ -66,10 +66,12 @@ def main() -> None:
     sub = []
     for i, rel in enumerate(rows):
         img = np.asarray(Image.open(io.BytesIO(source.read(args.path_prefix + rel))).convert("RGB"))
-        pa, roi, cls_a, cls_b = roi_predict(img, model_a, size_a, crops, interp,
-                                            select=config["select"], fuse=config["fuse"])
-        prob = pa if base_policy == "A_only" else roi
-        mask = prob >= policy["mask_t"]
+        pa, roi, cls_a, cls_b, covered = roi_predict(img, model_a, size_a, crops, interp,
+                                                     select=config["select"], fuse=config["fuse"])
+        if base_policy == "A_only":
+            mask = pa >= policy["mask_t"]
+        else:
+            mask = mask_from(roi, covered, policy["mask_t"], policy.get("mask_t_out", policy["mask_t"]))
         if gate_score(gate, cls_a, cls_b) < policy["cls_t"]:
             mask[:] = False
         name = Path(rel).stem + "_pred.png"

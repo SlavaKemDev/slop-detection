@@ -183,15 +183,17 @@ class DatasetConfig:
     input_scale: int = 1
     # train only: native-resolution input_size crops instead of a resized full frame (ROI refiner)
     native_crop: bool = False
+    # train only: extra RGB view for a distillation teacher at its own input size
+    teacher_size: int | None = None
 
     def __post_init__(self) -> None:
-        for name in ("size", "augmentation_size", "forensic_size", "input_scale"):
+        for name in ("size", "augmentation_size", "forensic_size", "input_scale", "teacher_size"):
             value = getattr(self, name)
             if value is not None and (not isinstance(value, int) or value <= 0):
                 raise ValueError(f"{name} must be a positive integer")
         if self.augmentation_size is not None and self.augmentation_size < max(
-                self.input_size, self.forensic_size or self.size):
-            raise ValueError("augmentation_size cannot be smaller than either input view")
+                self.input_size, self.forensic_size or self.size, self.teacher_size or self.size):
+            raise ValueError("augmentation_size cannot be smaller than any input view")
 
     @property
     def input_size(self) -> int:
@@ -199,7 +201,8 @@ class DatasetConfig:
 
     @property
     def canvas_size(self) -> int:
-        return self.augmentation_size or max(self.input_size, self.forensic_size or self.size)
+        return self.augmentation_size or max(self.input_size, self.forensic_size or self.size,
+                                             self.teacher_size or self.size)
 
 
 def rgb_views(image: np.ndarray, size: int, forensic_size: int | None,
@@ -317,7 +320,7 @@ class ManipulationDataset(Dataset):
 
         # Нормализация выполняется внутри модели. Так forensic-ветка видит
         # настоящий RGB [0, 1], а encoder — свою model-specific нормализацию.
-        return {
+        item = {
             **rgb_views(img, self.cfg.input_size, self.cfg.forensic_size, self.cfg.interpolation),
             "mask": torch.from_numpy(mask.astype(np.float32)).unsqueeze(0),
             "label": torch.tensor(label),
@@ -325,6 +328,9 @@ class ManipulationDataset(Dataset):
             "orig_h": orig_h,
             "orig_w": orig_w,
         }
+        if self.cfg.train and self.cfg.teacher_size:
+            item["teacher_image"] = rgb_views(img, self.cfg.teacher_size, None, self.cfg.interpolation)["image"]
+        return item
 
     def _native_crop(self, img: np.ndarray, mask: np.ndarray, crop: int, positive: bool,
                      mask_interpolation: int) -> tuple[np.ndarray, np.ndarray]:

@@ -86,7 +86,7 @@ def _window_score(small: np.ndarray, k: int, select: str) -> np.ndarray:
 
 def roi_predict(img: np.ndarray, model_a, size_a: int, crops, interpolation: int,
                 select: str = "mass", fuse: str = "replace", oracle_center: tuple[int, int] | None = None):
-    """RGB uint8 HxWx3 -> (A map, ROI map, cls_A, [cls_B per crop]), maps at native HxW.
+    """RGB uint8 HxWx3 -> (A map, ROI map, cls_A, [cls_B per crop], covered), maps at native HxW.
 
     ``crops`` is a list of (model_b, size_b); windows are taken greedily, each excluding the cells
     already covered, so a second crop looks at the next most suspicious region.
@@ -96,6 +96,7 @@ def roi_predict(img: np.ndarray, model_a, size_a: int, crops, interpolation: int
     pa, cls_a = _run(model_a, cv2.resize(img, (size_a, size_a), interpolation=interpolation))
     pa = cv2.resize(pa, (w, h), interpolation=cv2.INTER_LINEAR)
     roi, cls_b = pa.copy(), []
+    covered = np.zeros((h, w), dtype=bool)  # pixels decided by a B crop (own threshold, see mask_from)
     small = cv2.resize(pa, (w // 8, h // 8), interpolation=cv2.INTER_AREA)
     for model_b, size_b in crops:
         if min(h, w) < size_b:  # no native crop fits: A only
@@ -118,8 +119,14 @@ def roi_predict(img: np.ndarray, model_a, size_a: int, crops, interpolation: int
         else:
             raise ValueError(f"unknown fusion: {fuse}")
         cls_b.append(cb)
+        covered[y0:y0 + size_b, x0:x0 + size_b] = True
         small[y0 // 8:(y0 + size_b) // 8, x0 // 8:(x0 + size_b) // 8] = 0  # next crop looks elsewhere
-    return pa, roi, cls_a, cls_b
+    return pa, roi, cls_a, cls_b, covered
+
+
+def mask_from(roi: np.ndarray, covered: np.ndarray, t_in: float, t_out: float) -> np.ndarray:
+    """Binary mask: B-checked crops at t_in, the rest of A's map at t_out (t_out > 1 drops it)."""
+    return np.where(covered, roi >= t_in, roi >= t_out)
 
 
 def gate_score(policy: str, cls_a: float, cls_b: list[float]) -> float:

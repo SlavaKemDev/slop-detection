@@ -78,6 +78,9 @@ def parse_args() -> argparse.Namespace:
                         help="feed an r*size RGB as pixel_unshuffle(r) channels; mask stays at size")
     parser.add_argument("--native-crop", action="store_true",
                         help="train on native-resolution size crops (ROI refiner); val stays full frame")
+    parser.add_argument("--teacher", default=None,
+                        help="frozen checkpoint to distil from (its own input size, same augmented frame)")
+    parser.add_argument("--kd-weight", type=float, default=0.0)
     parser.add_argument("--drop-path", type=float, default=0.0)
     parser.add_argument("--no-forensic-stem", "--no-forensic-branch",
                         dest="no_forensic_stem", action="store_true")
@@ -622,13 +625,19 @@ def main() -> None:
     train_image_source = make_source(args.train_data) if args.train_data else image_source
     val_image_source = make_source(args.val_data) if args.val_data else image_source
     mask_source = make_source(args.mask_data) if args.mask_data else image_source
+    teacher = teacher_size = None
+    if args.teacher and args.kd_weight > 0:
+        from .roi import load_segmenter
+        teacher, teacher_size, _, _ = load_segmenter(args.teacher, device)
+        teacher.requires_grad_(False)
+        print(f"distillation teacher {args.teacher} at {teacher_size}px, weight {args.kd_weight}", flush=True)
     train_dataset = ManipulationDataset(
         train_index, train_image_source, mask_source,
         DatasetConfig(size=args.size, train=True, aug_preset=args.aug_preset,
                       seed=args.seed, interpolation=preprocessing["interpolation"],
                       soft_mask=args.soft_mask, forensic_size=args.forensic_size,
                       augmentation_size=args.augmentation_size, input_scale=args.input_unshuffle,
-                      native_crop=args.native_crop),
+                      native_crop=args.native_crop, teacher_size=teacher_size),
     )
     val_dataset = ManipulationDataset(
         val_index, val_image_source, mask_source,
@@ -806,6 +815,7 @@ def main() -> None:
             device, scaler, ema, amp_dtype, channels_last=args.channels_last,
             ema_source=model, tracker=tracker, epoch=epoch,
             global_step_start=(epoch - 1) * len(train_loader),
+            teacher=teacher, kd_weight=args.kd_weight,
         )
         eval_model = ema.module if ema is not None else model
         stats = collect_val_stats(

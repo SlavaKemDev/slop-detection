@@ -112,10 +112,10 @@ dominance при фиксированных gates не подтверждает 
 helper после native resize и бинаризации. Дополнительного model forward нет.
 Текущие train run не получают flag и продолжают прежний выбор checkpoint.
 
-После завершения текущей очереди на том же сервере планируется проверка
-четырёх обученных best: base16, v5-core, matched control и MoE2. Каждый
-калибруется независимо на прежней stage2 VAL; затем создаётся один best ZIP.
-Пример для v5-core, с **новыми** output paths:
+После завершения трёх warm run на том же сервере проверены четыре обученных
+best: base16, v5-core, matched control и MoE2. Каждый откалиброван независимо
+на прежней stage2 VAL; затем создан один best ZIP. Команды уже выполнены;
+повтор требует **новых** output paths, существующие результаты защищены:
 
 ```bash
 bash scripts/run_comet.sh scripts/evaluate_final_thresholds.py \
@@ -134,8 +134,8 @@ saved parent gates отдельно проверяются без изменен
 того же forward должен повторить parent AIC с допуском0.002, иначе export
 не выполняется. `policy_reference` показывает эффект нового правила при
 тех же gates; окончательный best выбирается между ним и новым grid.
-Измеренные выше0.86192 пока относятся только к cached пяти thresholds,
-не к этому ещё не выполненному23-column прогону.
+Измеренные выше0.86192 относятся только к первоначальному cached grid из
+пяти thresholds; результаты полного23-column прогона приведены ниже.
 
 Opt-in также принимает завершённые scalar MoE2 и self-contained dual ROI
 на том же frozen manifest. Для ROI собираются совместные native statistics:
@@ -155,3 +155,35 @@ synthetic cases не скачивали реальные данные/веса. 
 Все GPU-проверки выполняются последовательно с обучением и логируются
 в Comet `aiijc26-slava-stage2-eda-moe`. Test читается лишь после фиксации
 весов и gates для подготовки ZIP; его содержание не выбирает policy.
+
+## Завершённая native-калибровка: 15 октября, 15:44 UTC
+
+Все четыре original-reference точно воспроизвели saved parent AIC:
+**replay delta0**. Во всех NPZ2353×23 совпали порядок img/group/label с frozen
+manifest и finite arrays; независимый пересчёт всех сохранённых metric records
+и23 threshold rows совпал до1e-14. Все четыре ZIP скачаны на Mac и прошли
+source/local SHA, CSV coverage/order,1890 PNG L/0–255 и native geometry checks.
+
+| Frozen parent | Original AIC | Keep-small AIC | Dice | FPR | Mask / cls / min-area |
+|---|---:|---:|---:|---:|---|
+| Base16 EMA12 | .848927 | .871735 | .784064 | 8/432 | .60 / .90 / 0 |
+| V5-core EMA5 | .854372 | .877325 | .784310 | 2/432 | .55 / .99 / 0 |
+| Control EMA5 | .856416 | .869055 | .779739 | 8/432 | .50 / .99 / 0 |
+| Hard RGB MoE2 EMA6 | .851962 | .877992 | .782519 | 0/432 | .50 / .99 / 0 |
+
+У v5-core отдельный `policy_reference` при исходных gates .65/.6/0:
+AIC **.868117**, Dice **.781165**, FPR прежний10/432. Это прямой эффект
+нового правила при неизменных порогах. Полные best выше включают также подбор
+gates на прежней VAL; эти два эффекта нельзя смешивать.
+
+Текущий максимум MoE−v5 составляет только+.000668 AIC. Его условный paired
+scene CI95 **[−.005609,+.006914]** включает0; подтверждённого превосходства
+нет. Нулевой observed FPR MoE также не доказывает нулевой FPR вне данных.
+[Scene-bootstrap и threshold-crossfit](validation_calibration_diagnostics.md)
+описывают зависимые clean-примеры и ограничения повторного выбора.
+Это train-validation результаты, качество конкурсного test неизвестно.
+
+Файлы лежат в `artifacts/experiments/<parent>-small-mask-gate/`:
+`best.json`, `summary.json`, `validation_stats.npz`,
+`validation_npz_verification.json`, ZIP и proof коллектора.
+ROI ещё обучается; его joint policy этим sweep не оценена.

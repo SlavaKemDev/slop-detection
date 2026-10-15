@@ -19,6 +19,8 @@ train-данные. Полные датасеты на Mac не скачивал
   частичный аудит похожих кадров и ограничения clean-validation.
 - [План JPEG-аудита](reports/robustness_validation_plan.md): fixed-gate
   original/JPEG90/JPEG75; реального результата пока нет.
+- [Калибровка и неопределённость MaxViT](reports/validation_calibration_diagnostics.md):
+  scene-paired CI и threshold crossfit, без изменения исходного train/VAL split.
 - [EDA отбора](EDA_FINDINGS.md) и [прошлые эксперименты](FINDINGS.md) сохраняются
   как история stage1; их результаты не являются метриками финала.
 

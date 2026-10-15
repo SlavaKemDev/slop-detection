@@ -1,13 +1,14 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import pandas as pd
 import torch
 from torch.utils.data import Dataset
 
-from aic.engine import EPS
+from aic.engine import EPS, ValStats
 from scripts.audit_validation_inference import audit_cases
 
 
@@ -33,6 +34,22 @@ class PixelModel(torch.nn.Module):
 
 
 class ValidationInferenceAuditTest(unittest.TestCase):
+    def test_opt_in_small_mask_gate_matches_metrics_and_exported_rows(self):
+        val = pd.DataFrame(dict(img_path=["edited.png", "clean.png"], group=["scene", "scene"],
+                                source=["ps", "stage2_src"], label=[1, 0], kind=["stage2_pos", "src_neg"]))
+        stats = ValStats(np.array([.95]), np.array([[.8], [0.]]), np.full((2, 1), .005),
+                         np.array([1, 0]), np.array([.1, .1]))
+        expected = 2 * .8 / (1 + .8)
+        best = dict(threshold=.95, cls_threshold=.9, min_area=0, aic=expected)
+        with tempfile.TemporaryDirectory() as temporary, \
+                mock.patch("scripts.audit_validation_inference.collect_val_stats", return_value=stats):
+            report = audit_cases(PixelModel(), NativePair(), val, "cpu", best, temporary, keep_small_masks=True)
+            self.assertEqual(report["results"][0]["aic"], expected)
+            self.assertEqual(report["results"][0]["fpr_neg"], 0.)
+            rows = pd.read_csv(Path(temporary) / "b1_det0.csv")
+            np.testing.assert_array_equal(rows["dice"], [.8, 0.])
+            np.testing.assert_array_equal(rows["area"], [.005, .005])
+
     def test_fixed_native_score_order_exports_and_early_skip(self):
         val = pd.DataFrame(dict(img_path=["edited.png", "clean.png"], group=["scene", "scene"],
                                 source=["ps", "stage2_src"], label=[1, 0], kind=["stage2_pos", "src_neg"]))

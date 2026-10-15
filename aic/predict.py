@@ -21,7 +21,7 @@ from torch.utils.data import DataLoader
 from tqdm.auto import tqdm as _tqdm
 
 from .data import TestDataset
-from .engine import expert_mask_thresholds
+from .engine import expert_mask_thresholds, suppressed_by_gates
 from .model import build_model
 from .roi import infer_native_roi, infer_native_roi_pair, load_roi_coarse, roi_enabled, validate_roi_bundle
 from .sources import make_source
@@ -61,6 +61,9 @@ def main() -> None:
 
     ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     saved = ckpt["args"]
+    keep_small_masks = saved.get("keep_small_masks", False)
+    if type(keep_small_masks) is not bool:
+        raise ValueError("keep_small_masks must be a bool")
     best = ckpt.get("best", {})
     roi_coarse = validate_roi_bundle(ckpt)
     use_roi = roi_enabled(saved)
@@ -144,7 +147,7 @@ def main() -> None:
             mask_threshold = threshold if expert_thresholds is None else expert_thresholds[int(routes[i])]
             m = prob_full >= mask_threshold
             # Кадр признан чистым либо пятно слишком мало — отдаём пустую маску
-            if cls_probs[i] < cls_threshold or m.mean() < min_area:
+            if suppressed_by_gates(cls_probs[i], m.mean(), cls_threshold, min_area, keep_small_masks):
                 m = np.zeros_like(m)
             mask = m.astype(np.uint8) * 255
 

@@ -54,6 +54,30 @@ class RoiIntegrationTest(unittest.TestCase):
             best=dict(aic=.7, threshold=.5, cls_threshold=.5, min_area=0.),
             manifest_sha256="fixed-manifest", amp_dtype="bfloat16", optimizer={"drop": True})
 
+    def test_roi_native_small_mask_uses_saved_gate_policy_without_an_extra_forward(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            Image.fromarray(np.zeros((10,100,3),np.uint8)).save(root/'image.png')
+            (root/'rows.csv').write_text('img_path\nimage.png\n')
+            probability=np.zeros((10,100),np.float32);probability.flat[:9]=1
+            parent=self.parent()
+            for flag in (None,False,True):
+                checkpoint=roi.export_roi(parent,parent['ema'],parent['best'],{})
+                if flag is not None:checkpoint['args']['keep_small_masks']=flag
+                path=root/'best.pth';torch.save(checkpoint,path)
+                args=argparse.Namespace(checkpoint=path,data=str(root),test_csv=root/'rows.csv',
+                    out=root/str(flag),path_prefix='',batch_size=1,num_workers=0,use_ema=True,
+                    threshold=None,cls_threshold=None,min_area=None,zip=False)
+                model=TwoPassModel()
+                with mock.patch.object(predict,'parse_args',return_value=args), \
+                        mock.patch.object(predict.torch.cuda,'is_available',return_value=False), \
+                        mock.patch.object(predict,'build_model',return_value=model), \
+                        mock.patch.object(predict,'infer_native_roi',return_value=(probability,.2)) as native:
+                    predict.main()
+                self.assertEqual(native.call_count,1);self.assertEqual(model.calls,[])
+                mask=np.asarray(Image.open(args.out/'predictions/image_pred.png'))
+                self.assertEqual(np.count_nonzero(mask),9 if flag is True else 0)
+
     def test_native_callback_and_pickle_predict_match_without_a_third_forward(self):
         originals = [np.full((700, 800, 3), 255, np.uint8), np.zeros((17, 23, 3), np.uint8)]
         masks = [np.ones((350, 400), np.uint8), np.zeros((17, 23), np.uint8)]

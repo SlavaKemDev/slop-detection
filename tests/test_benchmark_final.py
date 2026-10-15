@@ -32,6 +32,39 @@ class TinyRouted(torch.nn.Module):
 
 
 class BenchmarkSmokeTest(unittest.TestCase):
+    def test_small_mask_policy_is_measured_and_recorded_without_extra_model_forward(self):
+        class FixedMask(torch.nn.Module):
+            num_experts=1
+            def __init__(self):super().__init__();self.calls=0
+            def forward(self,images):
+                self.calls+=1
+                count=9 if images.mean()<0 else 10
+                mask=images.new_full((1,1,10,100),-5);mask.flatten()[:count]=5
+                return mask,images.new_zeros((1,1))
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            for name,value in (('small.png',0),('boundary.png',255)):
+                Image.fromarray(np.full((10,100,3),value,np.uint8)).save(root/name)
+            index=root/'index.csv'
+            pd.DataFrame([dict(img_path=name,label=label,stage='stage2',split='val',group='heldout')
+                for name,label in (('small.png',1),('boundary.png',0))]).to_csv(index,index=False)
+            args=argparse.Namespace(checkpoint=root/'frozen.pth',data=str(root),index=index,out=root/'report.json',device='cpu')
+            for flag in (None,False,True):
+                saved=dict(encoder='fixture',decoder='unet',size=4,no_forensic_stem=True)
+                if flag is not None:saved['keep_small_masks']=flag
+                checkpoint=dict(args=saved,model={},best=dict(threshold=.5,cls_threshold=.6,min_area=0),
+                    manifest_sha256=hashlib.sha256(index.read_bytes()).hexdigest())
+                model=FixedMask()
+                with mock.patch('scripts.benchmark_final.build_model',return_value=model), \
+                        mock.patch('scripts.benchmark_final.strict_gflops',return_value=1.):
+                    report=benchmark(args,checkpoint)
+                self.assertEqual(model.calls,5)
+                self.assertEqual([s['predicted_area'] for s in report['samples']],[.009,0.] if flag is True else [0.,0.])
+                self.assertEqual(report['model'].get('keep_small_masks'),True if flag is True else None)
+            with mock.patch('scripts.benchmark_final.build_model') as build,self.assertRaisesRegex(ValueError,'bool'):
+                benchmark(args,{**checkpoint,'args':{**saved,'keep_small_masks':1}})
+            build.assert_not_called()
+
     def test_offline_cpu_measures_native_png_and_never_claims_h100(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

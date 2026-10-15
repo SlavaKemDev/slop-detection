@@ -44,6 +44,9 @@ def log_submission(run_dir, submission, validation):
     checkpoint_path = run_dir / "best.pth"
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     best, saved = checkpoint["best"], checkpoint["args"]
+    keep_small_masks = saved.get("keep_small_masks", False)
+    if type(keep_small_masks) is not bool:
+        raise ValueError("keep_small_masks must be a bool")
     roi_coarse = validate_roi_bundle(checkpoint)
     git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[1],
                          capture_output=True, text=True, check=False)
@@ -62,6 +65,8 @@ def log_submission(run_dir, submission, validation):
     thresholds = expert_mask_thresholds(best, saved.get("num_experts", 1))
     if thresholds is not None:
         metadata.update(threshold_expert0=thresholds[0], threshold_expert1=thresholds[1])
+    if keep_small_masks:
+        metadata["keep_small_masks"] = True
     if roi_enabled(saved):
         metadata["roi_policy"] = dict(saved["roi_policy"])
     if roi_coarse is not None:

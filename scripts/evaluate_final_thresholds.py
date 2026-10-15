@@ -1,7 +1,8 @@
-"""Calibrate one frozen completed single-head model on fixed native stage2 validation.
+"""Calibrate one frozen completed model on fixed native stage2 validation.
 
 The tail grid is fixed before evaluation. Run only on the agreed server through
 the Comet launcher: no training, downloads, test access or .env reading.
+The default tail is single-head; the opt-in small-mask gate also supports scalar MoE/dual ROI.
 """
 from __future__ import annotations
 
@@ -20,28 +21,39 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aic.data import DatasetConfig, ManipulationDataset
 from aic.engine import aic_from_stats, collect_val_stats, seed_worker, set_seed, tune_thresholds
 from aic.model import build_model
+from aic.roi import ROI_MANIFEST_SHA256, infer_native_roi_pair, load_roi_coarse, validate_roi_bundle
 from aic.sources import make_source
 from scripts.evaluate_final_experts import final_validation
 from scripts.log_final_submission import sha256
 
 TAIL = np.array([.95, .975, .99, .995, .999])
 CLASS_THRESHOLDS = np.array([0, .1, .2, .3, .4, .5, .6, .7, .8, .9, .95, .98, .99])
+REFERENCE_REPLAY_TOLERANCE = .002
 
 
-def validate_parent(parent: dict, history: list | None = None, summary: dict | None = None) -> None:
+def validate_parent(parent: dict, history: list | None = None, summary: dict | None = None,
+                    allow_advanced: bool = False) -> None:
     saved, best = parent["args"], parent["best"]
-    if saved.get("roi_policy") is not None or "roi_coarse" in parent:
+    if type(saved.get("keep_small_masks", False)) is not bool or saved.get("keep_small_masks", False):
+        raise ValueError("Calibration requires an original class-gate parent policy")
+    dual_roi = saved.get("roi_policy") is not None or "roi_coarse" in parent
+    if dual_roi and (not allow_advanced or validate_roi_bundle(parent) is None):
         raise ValueError("ROI checkpoints require their saved joint policy; scalar threshold-tail is unsupported")
-    if (saved.get("num_experts", 1) != 1 or not saved.get("prepared_index") or not saved.get("native_val")
+    experts = saved.get("num_experts", 1)
+    if ((experts != 1 and not (allow_advanced and experts == 2)) or not saved.get("prepared_index") or not saved.get("native_val")
             or saved.get("limit_train") or saved.get("limit_val") or not parent.get("manifest_sha256")
             or any(key in best for key in ("threshold_expert0", "threshold_expert1"))):
         raise ValueError("Require a single-head, untruncated prepared/native checkpoint with a manifest")
+    if allow_advanced and (dual_roi or experts == 2) and parent["manifest_sha256"] != ROI_MANIFEST_SHA256:
+        raise ValueError("Advanced calibration requires the exact frozen final manifest")
     for key in ("threshold", "cls_threshold", "min_area", "aic"):
         value = best.get(key)
         if (isinstance(value, bool) or not isinstance(value, (int, float))
                 or not np.isfinite(value) or not 0 <= value <= 1):
             raise ValueError(f"Invalid saved validation policy: {key}")
     posthoc = parent.get("posthoc")
+    if posthoc and (dual_roi or experts != 1):
+        raise ValueError("Advanced calibration requires completed trained checkpoints without posthoc")
     if posthoc:
         if (posthoc.get("recipe") != "single_weight_soup05" or posthoc.get("alpha") != .5
                 or parent.get("ema") is not None or not summary
@@ -61,20 +73,26 @@ def validate_parent(parent: dict, history: list | None = None, summary: dict | N
         raise ValueError("Checkpoint must be the completed run's actual best validation epoch")
 
 
-def evaluate_policies(stats, saved_policy: dict) -> dict:
+def evaluate_policies(stats, saved_policy: dict, keep_small_masks: bool = False) -> dict:
     ti = np.flatnonzero(stats.thresholds == saved_policy["threshold"])
     if len(ti) != 1:
         raise ValueError("Validation statistics must include the exact saved mask threshold once")
     gates = {key: saved_policy[key] for key in ("threshold", "cls_threshold", "min_area")}
     reference = {**aic_from_stats(stats, int(ti[0]), gates["cls_threshold"], gates["min_area"], None), **gates}
+    policy_reference = {**aic_from_stats(stats, int(ti[0]), gates["cls_threshold"], gates["min_area"], None,
+                                       keep_small_masks=keep_small_masks), **gates}
     per_threshold = [tune_thresholds(replace(stats, thresholds=stats.thresholds[i:i+1],
                         dice=stats.dice[:, i:i+1], area=stats.area[:, i:i+1]),
-                        cls_thresholds=CLASS_THRESHOLDS, min_areas=np.array([0.]), neg_kinds=None)
+                        cls_thresholds=CLASS_THRESHOLDS, min_areas=np.array([0.]), neg_kinds=None,
+                        keep_small_masks=keep_small_masks)
                      for i in range(len(stats.thresholds))]
     tuned = max(per_threshold, key=lambda row: row["aic"])
-    best = reference if reference["aic"] >= tuned["aic"] else tuned
-    return {"reference": reference, "tuned_best": tuned, "best": best, "per_threshold": per_threshold,
-            "delta_aic_same_pass": best["aic"] - reference["aic"]}
+    best = policy_reference if policy_reference["aic"] >= tuned["aic"] else tuned
+    result = {"reference": reference, "tuned_best": tuned, "best": best, "per_threshold": per_threshold,
+              "delta_aic_same_pass": best["aic"] - reference["aic"]}
+    if keep_small_masks:
+        result["policy_reference"] = policy_reference
+    return result
 
 
 def frozen_model(parent: dict, state: dict, device: str):
@@ -92,14 +110,31 @@ def frozen_model(parent: dict, state: dict, device: str):
 
 
 def export_checkpoint(parent: dict, state: dict, best: dict, metadata: dict) -> dict:
-    return dict(epoch=parent["epoch"], model=state, ema=None, args=dict(parent["args"]), best=best,
+    saved = dict(parent["args"])
+    keep_small_masks = metadata.get("keep_small_masks", False)
+    if type(keep_small_masks) is not bool:
+        raise ValueError("keep_small_masks must be a bool")
+    if keep_small_masks:
+        saved["keep_small_masks"] = True
+    exported = dict(epoch=parent["epoch"], model=state, ema=None, args=saved, best=best,
                 manifest_sha256=parent["manifest_sha256"], amp_dtype=parent.get("amp_dtype", "float16"), posthoc=metadata)
+    coarse = validate_roi_bundle(parent)
+    if coarse is not None:
+        if not keep_small_masks:
+            raise ValueError("ROI export requires the explicit small-mask policy")
+        exported["roi_coarse"] = coarse
+        if "initialization" in parent:
+            exported["initialization"] = parent["initialization"]
+        validate_roi_bundle(exported)
+    return exported
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("checkpoint", "index", "data", "out"):
         parser.add_argument("--" + name, required=True, type=Path)
+    parser.add_argument("--keep-small-masks", action="store_true",
+                        help="Apply the class gate only to candidate masks covering at least 1%% of the image")
     args = parser.parse_args()
     if args.out.exists():
         raise FileExistsError("Use a fresh threshold output directory; results cannot be overwritten")
@@ -108,17 +143,30 @@ def main():
     parent = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     sidecar = "summary.json" if parent.get("posthoc") else "history.json"
     provenance = json.loads(args.checkpoint.with_name(sidecar).read_text())
-    validate_parent(parent, **{"summary" if parent.get("posthoc") else "history": provenance})
+    validate_parent(parent, allow_advanced=args.keep_small_masks,
+                    **{"summary" if parent.get("posthoc") else "history": provenance})
     val, saved = final_validation(args.index, parent), parent["args"]
+    roi_coarse = validate_roi_bundle(parent) if args.keep_small_masks else None
     source_state = "ema" if parent.get("ema") else "model"
     state, digest = parent[source_state], sha256(args.checkpoint)
     thresholds = np.unique(np.append(TAIL, parent["best"]["threshold"]))
-    metadata = dict(recipe="single_threshold_tail", parent_checkpoint=str(args.checkpoint.resolve()),
+    if args.keep_small_masks:
+        thresholds = np.unique(np.r_[np.round(np.arange(.05, .96, .05), 3), thresholds])
+    metadata = dict(recipe="single_small_mask_class_gate" if args.keep_small_masks else "single_threshold_tail",
+        parent_checkpoint=str(args.checkpoint.resolve()),
         parent_checkpoint_sha256=digest, parent_epoch=parent["epoch"], source_state=source_state,
         parent_posthoc=parent.get("posthoc"), manifest_sha256=parent["manifest_sha256"],
         fixed_tail=TAIL.tolist(), evaluated_thresholds=thresholds.tolist(),
         cls_grid=CLASS_THRESHOLDS.tolist(), min_area_grid=[0.], stage2_val_rows=len(val),
         epoch_semantics="parent_anchor_only; threshold calibration has no trained epoch")
+    if args.keep_small_masks:
+        metadata.update(keep_small_masks=True, class_gate_min_candidate_area=.01)
+        if roi_coarse is not None or saved.get("num_experts", 1) > 1:
+            metadata["num_experts"] = saved.get("num_experts", 1)
+            metadata["recipe"] = "trained_roi_small_mask_class_gate" if roi_coarse is not None else "moe_small_mask_class_gate"
+        if roi_coarse is not None:
+            metadata.update(roi_policy=dict(saved["roi_policy"]),
+                roi_coarse_source_sha256=roi_coarse["source_checkpoint_sha256"])
     set_seed(saved["seed"])
     torch.multiprocessing.set_sharing_strategy("file_system")
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -133,7 +181,7 @@ def main():
         auto_metric_logging=False, auto_param_logging=False, auto_output_logging=False, log_code=False,
         log_env_details=False, log_env_host=False, log_env_gpu=False, log_env_cpu=False,
         log_git_metadata=False, log_git_patch=False)
-    experiment.set_name(args.checkpoint.parent.name + "-threshold-tail")
+    experiment.set_name(args.checkpoint.parent.name + ("-small-mask-gate" if args.keep_small_masks else "-threshold-tail"))
     try:
         experiment.log_parameters({**metadata, "encoder": saved["encoder"], "size": saved["size"],
             "decoder_channels": saved.get("decoder_channels", [256, 128, 64, 32, 16]),
@@ -142,12 +190,20 @@ def main():
             "channels_last": saved.get("channels_last", False), "amp_dtype": parent.get("amp_dtype", "float16")})
         model = frozen_model(parent, state, device)
         amp = torch.bfloat16 if parent.get("amp_dtype") == "bfloat16" else torch.float16
+        native_options = {}
+        if roi_coarse is not None:
+            coarse_model = load_roi_coarse(roi_coarse, device)
+            native_options["native_predict"] = lambda fine, rgb, dev, dtype, nhwc: infer_native_roi_pair(
+                coarse_model, fine, rgb, dev, dtype, nhwc)
         stats = collect_val_stats(model, loader, device, thresholds, amp, desc="threshold-tail",
-            kind=val["kind"].to_numpy(), channels_last=saved.get("channels_last", False), native_masks=True)
-        result = evaluate_policies(stats, parent["best"])
+            kind=val["kind"].to_numpy(), channels_last=saved.get("channels_last", False), native_masks=True,
+            **native_options)
+        result = evaluate_policies(stats, parent["best"], keep_small_masks=args.keep_small_masks)
+        if args.keep_small_masks and abs(result["reference"]["aic"] - parent["best"]["aic"]) > REFERENCE_REPLAY_TOLERANCE:
+            raise ValueError("Original class-gate reference does not reproduce the saved parent validation score")
         summary = {**metadata, **result, "parent_saved_best": parent["best"], "comet_url": experiment.url,
                    "reference_replay_delta_aic": result["reference"]["aic"] - parent["best"]["aic"]}
-        for name in ("reference", "tuned_best", "best"):
+        for name in ("reference", "tuned_best", "best") + (("policy_reference",) if args.keep_small_masks else ()):
             experiment.log_metrics({name + "/" + key: value for key, value in result[name].items()})
         for step, row in enumerate(result["per_threshold"]):
             experiment.log_metrics({"per_threshold/" + key: value for key, value in row.items()}, step=step)

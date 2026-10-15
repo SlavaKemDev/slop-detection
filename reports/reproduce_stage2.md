@@ -7,7 +7,9 @@
 AIC **0.8543721598536124**, Dice 0.7591840980026275, FPR 0.023148148148148147,
 пороги **0.65/0.6/0**. Last6 AIC 0.8524032309684301. SHA256 `best.pth` —
 `307e95835ea91fb4c955f1678bad5082a6d9f6b36625ccda43c128724a039784`.
-Checkpoint доступен на сервере; новые веса пока не скачаны на Mac.
+Оба checkpoint скачаны и проверены на Mac в
+`artifacts/experiments/maxvit-576-fusion-posdice-warm-v5-core/checkpoints/`;
+best5 —495431374 bytes, last6 —495432014 bytes.
 Локально проверены ZIP 3731539 bytes и малые метаданные; ZIP SHA256 —
 `b31454e9b1e815bbc3f61c6fd11145c0aa4421701c4a29d5c5263cb9cd2eb733`.
 Выбор независим от test-содержимого и внешнего score. Control начат в 13:52 UTC
@@ -135,6 +137,13 @@ RGB до её применения. Используются NHWC и CUDA autoca
 Код выбирает BF16, когда сохранён `amp_dtype=bfloat16`, иначе FP16. На CPU
 autocast отключён. На вход модели передаётся только нормализованное RGB.
 Для MoE маршрут выбирает RGB-router, без GT, original или source-family.
+
+Новая frozen policy явно сохраняет `args.keep_small_masks=True`: class gate
+обнуляет только candidate masks площадью≥1%, min-area gate остаётся прежним.
+При отсутствии flag воспроизводится legacy-поведение всех ZIP выше.
+Нового model forward нет; флаг одинаково обрабатывают predict и benchmark.
+Пока проверены код и cached VAL, будущие native exports не объявлены готовыми.
+[Метрика, граница и команда калибровки](small_mask_class_gate.md).
 
 ### Самодостаточный warm ROI checkpoint
 

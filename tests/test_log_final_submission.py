@@ -42,12 +42,24 @@ class SubmissionLoggingTest(unittest.TestCase):
                 self.assertTrue(result["forensic_fusion"])
                 self.assertEqual(result["decoder_channels"], [64, 32, 16, 8, 8])
                 self.assertEqual(result["batch_size"], 1)
+                self.assertNotIn("keep_small_masks", result)
                 self.assertTrue(all(name.startswith("submission/submission/") for name in experiment.log_parameters.call_args.args[0]))
                 experiment.log_metrics.assert_not_called()
                 experiment.set_name.assert_not_called()
                 self.assertEqual(experiment.log_asset.call_count, 2)
                 self.assertEqual(json.loads(Path(str(submission) + ".comet.json").read_text()), result)
                 calibrated = torch.load(root / "best.pth", map_location="cpu", weights_only=False)
+                calibrated["args"]["keep_small_masks"] = True
+                torch.save(calibrated, root / "best.pth")
+                metadata = log_submission(root, submission, validation)
+                self.assertIs(metadata["keep_small_masks"], True)
+                for flag in (None, 0, 1, "True"):
+                    calibrated["args"]["keep_small_masks"] = flag
+                    torch.save(calibrated, root / "best.pth"); constructor.reset_mock()
+                    with self.assertRaisesRegex(ValueError, "bool"):
+                        log_submission(root, submission, validation)
+                    constructor.assert_not_called()
+                calibrated["args"].pop("keep_small_masks")
                 calibrated["args"]["num_experts"] = 2
                 calibrated["args"]["forensic_fusion"] = False
                 calibrated["best"].update(threshold_expert0=.7, threshold_expert1=.9)

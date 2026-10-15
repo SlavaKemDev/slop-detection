@@ -34,7 +34,53 @@ class FixedRgbRoutes(torch.nn.Module):
         return (*outputs, logits) if return_router else outputs
 
 
+class FixedSmallMasks(FixedRgbRoutes):
+    def forward(self, images, return_router=False):
+        self.return_router_calls.append(return_router)
+        strength = images[:, 0].mean((1, 2))
+        counts = torch.where(strength < 0, 9, torch.where(strength < 1, 10, 11))
+        masks = images.new_full((len(images), 1, 10, 100), -5)
+        for i, count in enumerate(counts): masks[i].flatten()[:int(count)] = 5
+        outputs = masks, images.new_zeros((len(images), 1))
+        return (*outputs, self.router(images.mean((2, 3)))) if return_router else outputs
+
+
 class CalibratedInferenceTest(unittest.TestCase):
+    def test_saved_small_mask_policy_replays_scalar_and_rgb_routes_at_native_one_percent_boundary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name, value in (("small", 0), ("boundary", 128), ("large", 255)):
+                Image.fromarray(np.full((10, 100, 3), value, np.uint8)).save(root / f"{name}.png")
+            (root / "rows.csv").write_text("img_path\nsmall.png\nboundary.png\nlarge.png\n")
+            for routed in (False, True):
+                for flag, minimum in ((None, 0), (False, 0), (True, 0), (True, .0095)):
+                    with self.subTest(routed=routed, flag=flag, minimum=minimum):
+                        saved = dict(encoder="fixture", decoder="unet", no_forensic_stem=True, size=4,
+                                     num_experts=2 if routed else 1)
+                        if flag is not None: saved["keep_small_masks"] = flag
+                        best = dict(threshold=.5, cls_threshold=.6, min_area=minimum)
+                        if routed: best.update(threshold_expert0=.25, threshold_expert1=.75)
+                        checkpoint = dict(args=saved, model=FixedSmallMasks().state_dict(), best=best)
+                        path = root / "frozen.pth"; torch.save(checkpoint, path)
+                        args = argparse.Namespace(checkpoint=path, threshold=None, cls_threshold=None, min_area=None,
+                            use_ema=True, data=str(root), test_csv=root / "rows.csv", path_prefix="",
+                            out=root / f"out-{routed}-{flag}-{minimum}", batch_size=3, num_workers=0, zip=False)
+                        model = FixedSmallMasks()
+                        with mock.patch.object(predict, "parse_args", return_value=args), \
+                                mock.patch.object(predict.torch.cuda, "is_available", return_value=False), \
+                                mock.patch.object(predict, "build_model", return_value=model): predict.main()
+                        self.assertEqual(model.return_router_calls, [routed])
+                        for name in ("small", "boundary", "large"):
+                            mask = np.asarray(Image.open(args.out / f"predictions/{name}_pred.png"))
+                            self.assertEqual(mask.shape, (10, 100))
+                            self.assertEqual(np.count_nonzero(mask), 9 if flag is True and minimum == 0 and name == "small" else 0)
+        for flag in (None, 0, 1, "True"):
+            with mock.patch.object(predict, "parse_args", return_value=argparse.Namespace(checkpoint="unused")), \
+                    mock.patch.object(predict.torch, "load", return_value={"args": {"keep_small_masks": flag}}), \
+                    mock.patch.object(predict, "build_model") as build, self.assertRaisesRegex(ValueError, "bool"):
+                predict.main()
+            build.assert_not_called()
+
     def test_predict_replays_rgb_thresholds_at_batch1_and_batch2_and_keeps_shared_gate(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

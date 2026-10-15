@@ -244,12 +244,23 @@ def collect_val_stats(
     )
 
 
+def suppressed_by_gates(cls_probability, area, cls_threshold, min_area, keep_small_masks=False):
+    """Optionally preserve masks below the metric's false-alarm boundary despite the class gate."""
+    if type(keep_small_masks) is not bool:
+        raise ValueError("keep_small_masks must be a bool")
+    class_suppressed = cls_probability < cls_threshold
+    if keep_small_masks:
+        class_suppressed = class_suppressed & (area >= FPR_AREA_THRESHOLD)
+    return class_suppressed | (area < min_area)
+
+
 def aic_from_stats(
     stats: ValStats,
     thr_idx: int,
     cls_thr: float,
     min_area: float,
     neg_kinds: tuple[str, ...] | None = None,
+    keep_small_masks: bool = False,
 ) -> dict[str, float]:
     """AIC для конкретной комбинации порогов — без повторного прогона сети.
 
@@ -261,7 +272,7 @@ def aic_from_stats(
     area = stats.area[:, thr_idx].copy()
 
     # Кадр признан чистым: маска обнуляется целиком
-    suppressed = (stats.cls_prob < cls_thr) | (area < min_area)
+    suppressed = suppressed_by_gates(stats.cls_prob, area, cls_thr, min_area, keep_small_masks)
     dice[suppressed] = 0.0
     area[suppressed] = 0.0
 
@@ -293,6 +304,7 @@ def tune_thresholds(
     cls_thresholds: np.ndarray | None = None,
     min_areas: np.ndarray | None = None,
     neg_kinds: tuple[str, ...] | None = ("stage1_neg",),
+    keep_small_masks: bool = False,
 ) -> dict:
     """Перебрать пороги и вернуть лучшую по AIC комбинацию.
 
@@ -312,7 +324,8 @@ def tune_thresholds(
     for ti in range(len(stats.thresholds)):
         for ct in cls_thresholds:
             for ma in min_areas:
-                r = aic_from_stats(stats, ti, float(ct), float(ma), neg_kinds)
+                r = aic_from_stats(stats, ti, float(ct), float(ma), neg_kinds,
+                                   keep_small_masks=keep_small_masks)
                 if r["aic"] > best["aic"]:
                     best = {
                         **r,

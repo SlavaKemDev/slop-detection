@@ -25,7 +25,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aic.data import TestDataset
-from aic.engine import expert_mask_thresholds
+from aic.engine import expert_mask_thresholds, suppressed_by_gates
 from aic.flops_check import LIMIT_GFLOPS, LIMIT_MS, strict_gflops
 from aic.model import build_model
 from aic.roi import (ROI_POLICY, infer_native_roi, infer_native_roi_pair, load_roi_coarse,
@@ -47,6 +47,9 @@ class SelectedExpert(torch.nn.Module):
 @torch.no_grad()
 def benchmark(args, checkpoint):
     saved = checkpoint["args"]
+    keep_small_masks = saved.get("keep_small_masks", False)
+    if type(keep_small_masks) is not bool:
+        raise ValueError("keep_small_masks must be a bool")
     roi_coarse = validate_roi_bundle(checkpoint)
     use_roi = roi_enabled(saved)
     best = checkpoint.get("best", {})
@@ -144,7 +147,7 @@ def benchmark(args, checkpoint):
             mask_threshold = threshold if expert_thresholds is None else expert_thresholds[int(router_logits.argmax(1).item())]
             names = ("read_preprocess", "h2d", "forward", "d2h", "postprocess", "png_save")
         mask = probability >= mask_threshold
-        if cls_probability < cls_threshold or mask.mean() < min_area:
+        if suppressed_by_gates(cls_probability, mask.mean(), cls_threshold, min_area, keep_small_masks):
             mask = np.zeros_like(mask)
         mask = mask.astype(np.uint8) * 255
         marks.append(time.perf_counter())
@@ -209,6 +212,8 @@ def benchmark(args, checkpoint):
     }
     if expert_thresholds is not None:
         report["model"].update(threshold_expert0=expert_thresholds[0], threshold_expert1=expert_thresholds[1])
+    if keep_small_masks:
+        report["model"]["keep_small_masks"] = True
     if use_roi:
         report["model"]["roi_policy"] = dict(saved["roi_policy"])
         report["strict_gflops_roi_passes"] = roi_gflops

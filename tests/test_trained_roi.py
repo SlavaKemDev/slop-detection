@@ -1,16 +1,23 @@
 import copy
 import io
+import json
+import sys
+import tempfile
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import cv2
 import numpy as np
+import pandas as pd
 import torch
 
 from aic.data import IMAGENET_MEAN, IMAGENET_STD
 from aic.roi import (DUAL_ROI_POLICY, ROI_MANIFEST_SHA256, ROI_POLICY,
                      create_roi_coarse_payload, infer_native_roi_pair, load_roi_coarse,
                      roi_enabled, select_roi_window, validate_roi_bundle)
+from scripts import evaluate_final_thresholds as calibration
 
 
 def parent_fixture():
@@ -50,6 +57,89 @@ def warm_parent_fixture():
 
 
 class TrainedRoiTest(unittest.TestCase):
+    def test_small_mask_advanced_parent_guards_allow_only_completed_scalar_moe_or_dual_roi(self):
+        parent, history = parent_fixture()
+        parent['args'].update(num_experts=2, size=576)
+        with self.assertRaises(ValueError): calibration.validate_parent(parent, history=history)
+        calibration.validate_parent(parent, history=history, allow_advanced=True)
+        for bad, rows in ((parent, history[:-1]),
+                ({**parent, 'manifest_sha256':'wrong'}, history),
+                ({**parent, 'best':{**parent['best'], 'threshold_expert0':.5}}, history),
+                ({**parent, 'posthoc':{'recipe':'unknown'}}, history),
+                ({**parent, 'args':{**parent['args'], 'keep_small_masks':True}}, history)):
+            with self.subTest(bad=bad.keys()),self.assertRaises(ValueError):
+                calibration.validate_parent(bad,history=rows,allow_advanced=True)
+        with patch.object(calibration,'build_model') as build:
+            model=build.return_value;model.to.return_value=model;model.eval.return_value=model
+            calibration.frozen_model(parent,parent['ema'],'cpu')
+            self.assertEqual(build.call_args.kwargs['num_experts'],2)
+            model.load_state_dict.assert_called_once_with(parent['ema'],strict=True)
+        malformed={**parent,'args':{**parent['args'],'num_experts':1,'roi_policy':dict(ROI_POLICY)}}
+        with self.assertRaises(ValueError):
+            calibration.validate_parent(malformed,history=history,allow_advanced=True)
+
+    def test_small_mask_dual_roi_calibration_uses_two_passes_and_exports_self_contained_warm_or_cold_bundle(self):
+        class Pass(torch.nn.Conv2d):
+            num_experts=1
+            def __init__(self,size):super().__init__(3,1,2);self.size=size;self.calls=[]
+            def forward(self,image):
+                self.calls.append(image.shape[-1])
+                if image.shape[-1]!=self.size:raise AssertionError('Unexpected full-frame B forward')
+                return super().forward(image),image.new_full((len(image),1),6. if self.size==448 else -20.)
+        class Loader(list):pass
+        rgb=[np.full((17,23,3),255,np.uint8),np.zeros((17,23,3),np.uint8)]
+        loader=Loader([dict(image=object(),mask=object(),index=torch.tensor([0,1]),label=torch.tensor([1.,0.]))])
+        loader.dataset=SimpleNamespace(_load_image=lambda i:rgb[i],
+            _load_mask=lambda i,shape:np.full(shape,1-i,np.uint8))
+        val=pd.DataFrame(dict(group=['heldout','heldout'],img_path=['edit.png','clean.png'],kind=['stage2_pos','src_neg']))
+        for warm in (False,True):
+            with self.subTest(warm=warm),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary)
+                a,history=warm_parent_fixture() if warm else parent_fixture()
+                payload=create_roi_coarse_payload(a,history,'a'*64)
+                args={**a['args'],'size':384,'native_crop':True,'roi_policy':dict(DUAL_ROI_POLICY),'seed':42}
+                b=dict(args=args,roi_coarse=payload,model=a['model'],ema=a['ema'],epoch=3,
+                    manifest_sha256=ROI_MANIFEST_SHA256,amp_dtype='bfloat16',best={**a['best'],'aic':1.})
+                if warm:b['initialization']={**a['initialization'],'target_size':384}
+                history=[{**row,'aic':1. if row['epoch']==3 else row['aic']} for row in history]
+                with self.assertRaisesRegex(ValueError,'ROI checkpoints'):
+                    calibration.validate_parent(b,history=history)
+                calibration.validate_parent(b,history=history,allow_advanced=True)
+                bad=copy.deepcopy(b);bad['roi_coarse']['source_checkpoint_sha256']='bad'
+                with self.assertRaises(ValueError):calibration.validate_parent(bad,history=history,allow_advanced=True)
+                path=root/'best.pth';torch.save(b,path)
+                (root/'history.json').write_text(json.dumps(history))
+                sdk=MagicMock();sdk.Experiment.return_value.url='offline';sdk.Experiment.return_value.get_key.return_value='fixture'
+                fine,coarse=Pass(384),Pass(448)
+                command=['calibrate','--checkpoint',str(path),'--index','unused','--data','unused',
+                    '--out',str(root/'out'),'--keep-small-masks']
+                with patch.object(sys,'argv',command),patch.dict(sys.modules,comet_ml=sdk), \
+                        patch.object(calibration.os,'environ',{'COMET_API_KEY':'fixture','COMET_WORKSPACE':'fixture'}), \
+                        patch.object(calibration.torch.cuda,'is_available',return_value=False), \
+                        patch.object(calibration,'final_validation',return_value=val), \
+                        patch.object(calibration,'make_source'),patch.object(calibration,'ManipulationDataset'), \
+                        patch.object(calibration,'DataLoader',return_value=loader), \
+                        patch.object(calibration,'build_model',return_value=fine), \
+                        patch('aic.model.build_model',return_value=coarse),patch('builtins.print'):
+                    calibration.main()
+                self.assertEqual(fine.calls,[384,384]);self.assertEqual(coarse.calls,[448,448])
+                exported=torch.load(root/'out/best.pth',map_location='cpu',weights_only=False)
+                self.assertIsNone(exported['ema']);self.assertTrue(exported['args']['keep_small_masks'])
+                self.assertEqual(exported.get('initialization'),b.get('initialization'))
+                self.assertEqual(validate_roi_bundle(exported)['source_checkpoint_sha256'],'a'*64)
+                torch.testing.assert_close(exported['model']['bias'],b['ema']['bias'],rtol=0,atol=0)
+                summary=json.loads((root/'out/summary.json').read_text())
+                self.assertEqual(summary['num_experts'],1);self.assertEqual(summary['roi_policy'],DUAL_ROI_POLICY)
+                self.assertEqual(summary['roi_coarse_source_sha256'],'a'*64)
+                self.assertLess(abs(summary['reference_replay_delta_aic']),calibration.REFERENCE_REPLAY_TOLERANCE)
+                with np.load(root/'out/validation_stats.npz',allow_pickle=False) as stats:
+                    self.assertTrue(np.all(stats['cls_prob']>.99))  # A gate, while B's class probability is near zero.
+                restored=Pass(448)
+                with patch('aic.model.build_model',return_value=restored):
+                    load_roi_coarse(exported['roi_coarse'],'cpu')
+                with self.assertRaises(ValueError):
+                    calibration.validate_parent(exported,history=history,allow_advanced=True)
+
     def test_warm_bundle_retains_same_base_ancestry_without_external_paths(self):
         parent, history = warm_parent_fixture()
         payload = create_roi_coarse_payload(parent, history, "a" * 64)

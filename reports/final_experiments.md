@@ -12,12 +12,23 @@ mask/class/min-area **0.65/0.6/0**. Last6 AIC **0.8524032309684301**.
 ZIP **3731539 bytes**, SHA256
 `b31454e9b1e815bbc3f61c6fd11145c0aa4421701c4a29d5c5263cb9cd2eb733`:
 source SHA/size, все 1890 native PNG L/0–255 и CSV coverage/order проверены.
-Выбранный `best.pth` доступен на сервере, SHA256
-`307e95835ea91fb4c955f1678bad5082a6d9f6b36625ccda43c128724a039784`;
-его веса пока не скачаны на Mac — ожидается сравнение завершённых кандидатов.
+Оба checkpoint уже скачаны в локальный `checkpoints/` и проверены по source
+SHA/size и CPU metadata: best5 —495431374 bytes,
+SHA256 `307e95835ea91fb4c955f1678bad5082a6d9f6b36625ccda43c128724a039784`;
+last6 —495432014 bytes,
+SHA256 `e858d86da9661fd0d52596d5e8e8c41ab5009509cde8afa4d9039ab9f316bd72`.
 Это текущий VAL-выбор, не окончательное решение после всей очереди и не
 результат leaderboard. Архитектура/инференс прежние; `v5_core_loss` меняет
 только обучение. Сравнение с ещё выполняющимся matched control не завершено.
+
+Проверено [новое правило class gate для маленьких масок](small_mask_class_gate.md):
+при фиксированных gates сохранение candidate area<1% не уменьшает ни один
+positive Dice и не меняет negative false-alarm bits. На cached base16 VAL
+с пятью mask thresholds AIC вырос0.848927→0.861921; это не результат v5-core
+и ещё не новый готовый submission. Реализация opt-in для frozen single/MoE2/
+dual-ROI прошла188 CPU tests:184 PASS/4 CUDA skip и независимый review.
+После трёх warm run планируется native-калибровка четырёх завершённых
+best с23 thresholds и по одному ZIP, затем обучаемый ROI.
 
 ## Завершённый parent base16 и его threshold-tail
 

@@ -63,12 +63,34 @@ class FinalThresholdTest(unittest.TestCase):
         self.assertEqual(result["tuned_best"]["threshold"], .95)
         self.assertEqual(result["tuned_best"]["cls_threshold"], 0.)
 
+    def test_small_mask_policy_rescues_positive_and_preserves_reference_and_export(self):
+        stats = ValStats(TAIL, np.tile([[.9], [.8], [0.]], (1, 5)),
+                         np.tile([[.005], [.2], [.2]], (1, 5)), np.array([1, 1, 0]),
+                         np.array([.1, .8, .1]))
+        saved = dict(threshold=.95, cls_threshold=.5, min_area=0.)
+        legacy = evaluate_policies(stats, saved)
+        result = evaluate_policies(stats, saved, keep_small_masks=True)
+        self.assertEqual(result["reference"], legacy["reference"])
+        self.assertEqual(result["policy_reference"]["fpr_neg"], result["reference"]["fpr_neg"])
+        self.assertAlmostEqual(result["policy_reference"]["dice_pos"], .85)
+        self.assertGreater(result["best"]["aic"], legacy["best"]["aic"])
+        parent = self.parent()
+        exported = export_checkpoint(parent, {"w": torch.tensor([1.])}, result["best"],
+                                     dict(recipe="single_small_mask_class_gate", keep_small_masks=True))
+        self.assertIs(exported["args"]["keep_small_masks"], True)
+        self.assertNotIn("keep_small_masks", parent["args"])
+        with self.assertRaisesRegex(ValueError, "bool"):
+            export_checkpoint(parent, {}, {}, dict(keep_small_masks="true"))
+        with self.assertRaisesRegex(ValueError, "bool"):
+            evaluate_policies(stats, saved, keep_small_masks=1)
+
     def test_completed_best_native_manifest_and_policy_guards(self):
         parent = self.parent()
         history = [dict(epoch=1, aic=.7), dict(epoch=2, aic=.6)]
         validate_parent(parent, history=history)
         for key, value in [("prepared_index", False), ("native_val", False), ("num_experts", 2),
-                           ("limit_train", 4), ("limit_val", 4), ("epochs", True)]:
+                           ("limit_train", 4), ("limit_val", 4), ("epochs", True),
+                           ("keep_small_masks", True), ("keep_small_masks", "yes")]:
             bad = copy.deepcopy(parent)
             bad["args"][key] = value
             with self.subTest(key=key), self.assertRaises(ValueError):
@@ -148,17 +170,25 @@ class FinalThresholdTest(unittest.TestCase):
                                 kind=["positive", "src_neg"]))
         stats = ValStats(TAIL, np.tile([[.7], [0.]], (1, 5)),
                          np.tile([[.1], [0.]], (1, 5)), np.array([1, 0]), np.ones(2))
-        for source in ("ema", "model"):
+        for source, keep_small_masks, mismatch in (("ema", False, False), ("model", False, False),
+                                                  ("ema", True, False), ("ema", True, True)):
             checkpoint = copy.deepcopy(parent)
             if source == "model":
                 checkpoint["ema"] = None
+            thresholds = np.unique(np.r_[np.round(np.arange(.05, .96, .05), 3), TAIL]) if keep_small_masks else TAIL
+            case_stats = ValStats(thresholds, np.tile([[.7], [0.]], (1, len(thresholds))),
+                                 np.tile([[.1], [0.]], (1, len(thresholds))), np.array([1, 0]), np.ones(2))
+            if keep_small_masks and not mismatch:
+                checkpoint["best"]["aic"] = 2 * .7 / (1 + .7)
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 path = root / "best.pth"
                 path.write_bytes(b"synthetic header only, torch.load mocked")
-                (root / "history.json").write_text(json.dumps([dict(epoch=1, aic=.7), dict(epoch=2, aic=.6)]))
+                (root / "history.json").write_text(json.dumps([dict(epoch=1, aic=checkpoint["best"]["aic"]), dict(epoch=2, aic=.6)]))
                 argv = ["evaluate_final_thresholds", "--checkpoint", str(path), "--index", "unused",
                         "--data", "unused", "--out", str(root / "tail")]
+                if keep_small_masks:
+                    argv.append("--keep-small-masks")
                 sdk = mock.MagicMock()
                 sdk.Experiment.return_value.url = "offline-mocked-run"
                 sdk.Experiment.return_value.get_key.return_value = "offline-key"
@@ -170,19 +200,30 @@ class FinalThresholdTest(unittest.TestCase):
                         mock.patch("scripts.evaluate_final_thresholds.ManipulationDataset"), \
                         mock.patch("scripts.evaluate_final_thresholds.DataLoader"), \
                         mock.patch("scripts.evaluate_final_thresholds.frozen_model") as builder, \
-                        mock.patch("scripts.evaluate_final_thresholds.collect_val_stats", return_value=stats) as collect, \
+                        mock.patch("scripts.evaluate_final_thresholds.collect_val_stats", return_value=case_stats) as collect, \
                         mock.patch("builtins.print"):
-                    main()
+                    if mismatch:
+                        with self.assertRaisesRegex(ValueError, "reference"):
+                            main()
+                    else:
+                        main()
+                if mismatch:
+                    self.assertFalse((root / "tail/best.pth").exists())
+                    sdk.Experiment.return_value.end.assert_called_once()
+                    continue
                 self.assertIs(builder.call_args.args[1], checkpoint[source])
                 self.assertTrue(collect.call_args.kwargs["native_masks"])
+                np.testing.assert_array_equal(collect.call_args.args[3], thresholds)
                 exported = torch.load(root / "tail/best.pth", weights_only=False)
                 self.assertTrue(torch.equal(exported["model"]["weight"], checkpoint[source]["weight"]))
                 self.assertIsNone(exported["ema"])
+                self.assertEqual(exported["args"].get("keep_small_masks", False), keep_small_masks)
+                self.assertEqual("keep_small_masks" in exported["args"], keep_small_masks)
                 self.assertEqual(exported["posthoc"]["source_state"], source)
                 self.assertEqual(len(exported["posthoc"]["parent_checkpoint_sha256"]), 64)
                 with np.load(root / "tail/validation_stats.npz", allow_pickle=False) as arrays:
                     for key in ("thresholds", "dice", "area", "label", "cls_prob"):
-                        np.testing.assert_array_equal(arrays[key], getattr(stats, key))
+                        np.testing.assert_array_equal(arrays[key], getattr(case_stats, key))
                     np.testing.assert_array_equal(arrays["group"], val["group"])
                     np.testing.assert_array_equal(arrays["img_path"], val["img_path"])
                 self.assertTrue(all((root / "tail" / name).is_file() for name in

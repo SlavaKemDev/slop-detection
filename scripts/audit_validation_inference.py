@@ -21,7 +21,7 @@ from torch.utils.data import DataLoader
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aic.data import DatasetConfig, ManipulationDataset
-from aic.engine import FPR_AREA_THRESHOLD, seed_worker, set_seed
+from aic.engine import FPR_AREA_THRESHOLD, seed_worker, set_seed, suppressed_by_gates
 from aic.model import build_model
 from aic.sources import make_source
 from aic.train import aic_from_stats, collect_val_stats
@@ -32,7 +32,7 @@ AIC_REPLAY_TOLERANCE = 0.002
 
 
 def audit_cases(model, dataset, val, device, best, out, *, num_workers=0,
-                amp_dtype=torch.float16, channels_last=False):
+                amp_dtype=torch.float16, channels_last=False, keep_small_masks=False):
     """Stop after inference defaults agree with the saved validation score."""
     if {"threshold_expert0", "threshold_expert1"}.intersection(best):
         raise ValueError("Unsupported expert thresholds in scalar baseline audit")
@@ -55,9 +55,11 @@ def audit_cases(model, dataset, val, device, best, out, *, num_workers=0,
                                       channels_last=channels_last, native_masks=True)
             if len(stats.label) != len(val) or not np.array_equal(stats.label, val["label"]):
                 raise ValueError("Validation rows/labels differ from the fixed manifest order")
-            metrics = aic_from_stats(stats, 0, best["cls_threshold"], best["min_area"], neg_kinds=None)
+            metrics = aic_from_stats(stats, 0, best["cls_threshold"], best["min_area"], neg_kinds=None,
+                                     keep_small_masks=keep_small_masks)
             dice, area = stats.dice[:, 0].copy(), stats.area[:, 0].copy()
-            suppressed = (stats.cls_prob < best["cls_threshold"]) | (area < best["min_area"])
+            suppressed = suppressed_by_gates(stats.cls_prob, area, best["cls_threshold"], best["min_area"],
+                                             keep_small_masks=keep_small_masks)
             dice[suppressed], area[suppressed] = 0.0, 0.0
             rows = val[["img_path", "group", "source", "label"]].copy()
             rows["dice"], rows["area"], rows["cls_prob"] = dice, area, stats.cls_prob
@@ -107,6 +109,9 @@ def main():
         raise FileExistsError("Use an empty output directory; audit results will not be overwritten")
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     saved, best = checkpoint["args"], checkpoint["best"]
+    keep_small_masks = saved.get("keep_small_masks", False)
+    if type(keep_small_masks) is not bool:
+        raise ValueError("keep_small_masks must be a bool")
     if saved.get("roi_policy") is not None or "roi_coarse" in checkpoint:
         raise ValueError("Unsupported ROI policy in scalar baseline audit")
     if {"threshold_expert0", "threshold_expert1"}.intersection(best):
@@ -136,6 +141,8 @@ def main():
                 "cuda_version": torch.version.cuda, "cudnn_version": torch.backends.cudnn.version(),
                 "cudnn_allow_tf32": torch.backends.cudnn.allow_tf32,
                 "matmul_allow_tf32": torch.backends.cuda.matmul.allow_tf32}
+    if keep_small_masks:
+        metadata["keep_small_masks"] = True
     set_seed(saved["seed"])
     torch.multiprocessing.set_sharing_strategy("file_system")
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -163,7 +170,7 @@ def main():
     try:
         report = audit_cases(model, dataset, val, device, best, args.out, num_workers=args.num_workers,
                              amp_dtype=torch.bfloat16 if metadata["amp_dtype"] == "bfloat16" else torch.float16,
-                             channels_last=metadata["channels_last"])
+                             channels_last=metadata["channels_last"], keep_small_masks=keep_small_masks)
         report.update(metadata)
         report["comet_url"] = experiment.url
         for step, record in enumerate(report["results"]):

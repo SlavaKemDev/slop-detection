@@ -1,11 +1,14 @@
 # Stage2: architecture decision, 15 October 2026
 
-Status at 15 October 2026, 09:27 UTC: the completed B4@768 warm-single remains
+Status at 15 October 2026, 10:22 UTC: the completed B4@768 warm-single remains
 the validation leader, AIC **0.7254006577463293**. The matched warm-MoE and
 official-negative control completed six epochs without exceeding it. A separate
-B4 lightfreq run is in epoch1 with no validation result reported at 09:26 UTC.
-The next planned checks are a whole-model EMA soup with alpha 0.5 and fresh MaxViT@576
-with a slim decoder and forensic fusion. All use the same fixed grouped
+B4 lightfreq run continues its ten-epoch budget: epoch7 reported AIC0.10214,
+with best epoch5 AIC0.11005, in the 10:17 UTC snapshot.
+The next checks are the frozen warm-single threshold tail, full-frame832 and
+native ROI448+640, followed by fresh MaxViT@576 with a slim decoder and forensic
+fusion; EMA soup0.5 and the remaining expert policies follow that training.
+All use the same fixed grouped
 manifest; checkpoint and threshold selection uses held-out stage2 training
 groups, with no contest-test signal.
 
@@ -179,6 +182,10 @@ The next fresh MaxViT recipe uses **576 pixels and UNet widths
 branch feeds the decoder through zero-initialized fusion; the encoder receives
 its expected TF-normalized RGB. Positive-only Dice retains BCE/classification
 on clean samples, and stage2 uses lightfreq. The budget is 16×16,000 draws.
+The encoder uses LR 4e-5 while decoder/classifier/forensic use 2e-4, retaining
+the 0.2 ratio from the old `slava-fix1` optimizer. This is an opt-in recipe
+choice; scale 1 keeps the legacy single AdamW group unchanged. Both groups
+receive the existing common warmup/cosine factor, with their LR logged explicitly.
 This combines several historically motivated changes; it is not a causal
 ablation of forensic placement, resolution, loss, augmentation or duration.
 Only ImageNet initialization is used, with no competition-trained ancestor.

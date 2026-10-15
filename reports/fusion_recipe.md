@@ -36,12 +36,22 @@ classification продолжают обучаться на clean-примера
 
 `bash scripts/train_final_maxvit_fusion.sh` на согласованном GPU-сервере:
 MaxViT-T@576, slim UNet `(64,32,16,8,8)`, 16×16 000 samples,
-batch8/workers6, LR2e-4, EMA0.99,
+batch8/workers6, decoder/classifier/forensic LR2e-4,
+encoder LR4e-5 (`encoder_lr_scale=0.2`), EMA0.99,
 75% stage2 / 30% clean, тот же grouped manifest SHA
 `2cda35ff539da10f9ef57c195f7ed0e5d2679105117c504d65904634d82ff329`.
 Существующий output не перезаписывается; при отсутствии index launcher
 останавливается, а не скачивает данные. Comet project:
 `aiijc26-slava-stage2-eda-moe`, run `maxvit-576-fusion-posdice`.
+
+Меньший encoder LR перенесён из `slava-fix1`: старые `_make_optimizer` и
+`configs/train_best.yaml` использовали то же отношение0.2 и base LR2e-4.
+Новый decoder/forensic начинает со случайных весов, encoder — с ImageNet;
+разные скорости дают новым слоям больше свободы при сохранении pretrained
+признаков. Это часть совместного рецепта, не доказанный самостоятельный выигрыш:
+пониженный LR может замедлить освоение stage2-признаков. При default scale1
+legacy AdamW сохраняет прежнюю единственную группу и порядок параметров;
+существующий LambdaLR умножает обе новые base LR на один warmup/cosine factor.
 
 Длиннее обучаем только этот ещё не запущенный fresh-рецепт: 256 000 draws
 вместо 120 000 у пилота дают в ожидании около 6.9 прохода по stage2 positives

@@ -29,6 +29,7 @@ from aic.engine import clip_gradients, cosine_scheduler_with_warmup, seed_worker
 from aic.losses import SegmentationLoss
 from aic.model import BayarConv2d, build_model
 from aic.sources import make_source
+from aic.train import build_optimizer
 from scripts.log_final_submission import sha256
 
 
@@ -194,6 +195,7 @@ def main():
               "fp32_batchnorm": args.fp32_batchnorm,
               "encoder_normalization": saved.get("encoder_normalization", False),
               "forensic_fusion": saved.get("forensic_fusion", False),
+              "encoder_lr_scale": saved.get("encoder_lr_scale", 1.),
               "decoder_channels": list(saved.get("decoder_channels", (256, 128, 64, 32, 16))),
               "test_accessed": False, "validation_evaluated": False, "fresh_optimizer_policy": "saved LR and schedule, reset moments", "cases": {}}
     from comet_ml import Experiment
@@ -225,7 +227,7 @@ def main():
                 model.load_state_dict(checkpoint[state], strict=True)
                 if args.fp32_batchnorm:
                     bn_hooks = fp32_batchnorm_hooks(model)
-                optimizer = torch.optim.AdamW(model.parameters(), lr=saved["lr"], weight_decay=saved["weight_decay"])
+                optimizer = build_optimizer(model, saved["lr"], saved["weight_decay"], saved.get("encoder_lr_scale", 1.))
                 parent_samples = len(sampler) if sampler is not None else len(dataset)
                 total = (parent_samples // saved["batch_size"]) * saved["epochs"]
                 scheduler = cosine_scheduler_with_warmup(optimizer, total, int(total * saved["warmup_ratio"]))

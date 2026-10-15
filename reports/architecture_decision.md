@@ -1,12 +1,15 @@
 # Stage2: architecture decision, 15 October 2026
 
-Status at 15 October 2026, 10:22 UTC: the completed B4@768 warm-single remains
-the validation leader, AIC **0.7254006577463293**. The matched warm-MoE and
+Status at 15 October 2026, 10:57 UTC: the frozen B4 warm-single at inference832
+is the validation leader, AIC **0.731650429792479**, versus
+**0.7254006577463293** at its training resolution768. Both use exactly the
+same completed warm EMA epoch5 weights. The matched warm-MoE and
 official-negative control completed six epochs without exceeding it. A separate
-B4 lightfreq run continues its ten-epoch budget: epoch7 reported AIC0.10214,
-with best epoch5 AIC0.11005, in the 10:17 UTC snapshot.
-The next checks are the frozen warm-single threshold tail, full-frame832 and
-native ROI448+640, followed by fresh MaxViT@576 with a slim decoder and forensic
+B4 lightfreq run completed all ten epochs: best5 AIC0.11005, last10 AIC0.09899.
+The frozen warm-single threshold tail retained mask0.95 without improvement
+at768; full-frame832 selected mask0.975. The resolution increase accounts for
+most of its observed +0.00625 AIC; threshold tuning at832 adds0.000427.
+The next check is native ROI448+640, followed by fresh MaxViT@576 with a slim decoder and forensic
 fusion; EMA soup0.5 and the remaining expert policies follow that training.
 All use the same fixed grouped
 manifest; checkpoint and threshold selection uses held-out stage2 training

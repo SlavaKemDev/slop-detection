@@ -59,7 +59,7 @@ srun --ntasks=1 --cpus-per-task="${SLURM_CPUS_PER_TASK:-8}" \
   --num-workers 8 \
   --seed 42 \
   --neg-fraction 0.20 \
-  --stage2-fraction 0.75 \
+  --stage2-fraction "${S2FRAC:-0.75}" \
   --fpr-neg-kinds src_neg,stage1_neg \
   --small-boost 0.0 \
   --input-unshuffle "${UNSHUFFLE:-1}" \

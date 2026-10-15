@@ -71,6 +71,7 @@ def main() -> None:
         encoder=saved["encoder"], decoder=saved["decoder"],
         encoder_weights=None, use_forensic_stem=not saved["no_forensic_stem"],
         num_experts=saved.get("num_experts", 1),
+        encoder_normalization=saved.get("encoder_normalization", False),
     )
     state = ckpt["ema"] if (args.use_ema and ckpt.get("ema")) else ckpt["model"]
     model.load_state_dict(state)

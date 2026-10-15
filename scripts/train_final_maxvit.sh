@@ -10,6 +10,7 @@ output="$run_dir/$run_name"
 [[ ! -e "$output" ]] || { echo 'Run output already exists; preserve its checkpoints.' >&2; exit 1; }
 bash scripts/run_comet.sh -m aic.train --data "$data_dir" --index "$data_dir/index.csv" \
   --prepared-index --native-val --encoder tu-maxvit_tiny_tf_512.in1k --encoder-weights imagenet \
+  --encoder-normalization \
   --decoder unet --size 512 --epochs 10 --batch-size 8 --epoch-samples 12000 \
   --num-workers 6 --channels-last --lr 0.0002 --ema-decay 0.99 \
   --neg-fraction 0.3 --stage2-fraction 0.75 --aug-preset base --num-experts 1 \

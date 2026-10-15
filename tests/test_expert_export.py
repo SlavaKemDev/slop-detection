@@ -111,7 +111,7 @@ class ExpertExportTest(unittest.TestCase):
                  "extra_segmentation_heads.0.weight": torch.tensor([8.0]),
                  "router.weight": torch.tensor([3.0])}
         parent = {"epoch": 8, "model": {key: value + 100 for key, value in state.items()}, "ema": state,
-                  "args": {"num_experts": 2}, "manifest_sha256": "same-manifest", "amp_dtype": "bfloat16"}
+                  "args": {"num_experts": 2, "encoder_normalization": True}, "manifest_sha256": "same-manifest", "amp_dtype": "bfloat16"}
         best = {"aic": 0.6, "threshold": 0.9, "cls_threshold": 0.3, "min_area": 0.0}
         metadata = {"stage2_val_rows": 2353, "parent_checkpoint_sha256": "parent-checkpoint"}
         comet = {"url": "https://www.comet.com/example/policy-sweep", "key": "shared-sweep-key"}
@@ -128,6 +128,7 @@ class ExpertExportTest(unittest.TestCase):
                 expected = {"rgb_hard": 2, "head0": 2, "head1": 6, "soup05": 4}[policy]
                 self.assertEqual(exported["model"]["net.decoder.weight"].item(), expected)
                 self.assertEqual(exported["args"]["num_experts"], 2 if policy == "rgb_hard" else 1)
+                self.assertTrue(exported["args"]["encoder_normalization"])
                 self.assertEqual(json.loads((run / "best.json").read_text()), best)
                 self.assertEqual(json.loads((run / "split.json").read_text()),
                                  {"manifest_sha256": "same-manifest", "val_rows": 2353})

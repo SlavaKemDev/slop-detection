@@ -79,6 +79,7 @@ class CometResumeTest(unittest.TestCase):
             experiment.end.assert_called_once()
             saved = torch.load(resume, map_location="cpu", weights_only=False)
             self.assertEqual(saved["epoch"], 2)
+            self.assertFalse(saved["args"]["encoder_normalization"])
             self.assertEqual([r["epoch"] for r in saved["history"]], [1, 2])
             self.assertTrue(all(s["step"].item() == 2 for s in saved["optimizer"]["state"].values()))
 

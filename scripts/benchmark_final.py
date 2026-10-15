@@ -64,7 +64,8 @@ def benchmark(args, checkpoint):
     device = args.device
     model = build_model(encoder=saved["encoder"], decoder=saved["decoder"],
                         encoder_weights=None, use_forensic_stem=not saved["no_forensic_stem"],
-                        num_experts=saved.get("num_experts", 1))
+                        num_experts=saved.get("num_experts", 1),
+                        encoder_normalization=saved.get("encoder_normalization", False))
     use_ema = bool(checkpoint.get("ema"))
     model.load_state_dict(checkpoint["ema"] if use_ema else checkpoint["model"])
     model = model.to(device).eval()
@@ -154,6 +155,7 @@ def benchmark(args, checkpoint):
         "manifest_sha256": manifest_hash, "batch_size": 1, "warmups": 3, "samples_count": len(samples),
         "model": {"encoder": saved["encoder"], "decoder": saved["decoder"], "size": saved["size"],
                   "num_experts": model.num_experts, "use_ema": use_ema, "channels_last": channels_last,
+                  "encoder_normalization": saved.get("encoder_normalization", False),
                   "autocast_dtype": str(amp_dtype) if device == "cuda" else None,
                   "threshold": threshold, "cls_threshold": cls_threshold, "min_area": min_area},
         "hardware": {"device": device, "gpu": gpu_name, "gpu_memory_gib": gpu_memory,

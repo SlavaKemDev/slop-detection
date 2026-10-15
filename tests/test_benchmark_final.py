@@ -48,7 +48,7 @@ class BenchmarkSmokeTest(unittest.TestCase):
             ema = {key: torch.zeros_like(value) for key, value in model.state_dict().items()}
             checkpoint_path = root / "fixture.pth"
             torch.save(dict(args=dict(encoder="resnet18", decoder="unet", size=32,
-                                      no_forensic_stem=True, num_experts=2, channels_last=True),
+                                      no_forensic_stem=True, num_experts=2, channels_last=True, encoder_normalization=True),
                             model=raw, ema=ema, amp_dtype="bfloat16",
                             best=dict(threshold=.4, cls_threshold=.6, min_area=.0005),
                             manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest()), checkpoint_path)
@@ -58,10 +58,12 @@ class BenchmarkSmokeTest(unittest.TestCase):
             with mock.patch("scripts.benchmark_final.build_model", return_value=TinyRouted()) as builder:
                 report = benchmark(args, checkpoint)
             self.assertIsNone(builder.call_args.kwargs["encoder_weights"])
+            self.assertTrue(builder.call_args.kwargs["encoder_normalization"])
             self.assertEqual(report["samples_count"], 2)
             self.assertEqual(report["warmups"], 3)
             self.assertTrue(report["model"]["use_ema"])
             self.assertTrue(report["model"]["channels_last"])
+            self.assertTrue(report["model"]["encoder_normalization"])
             self.assertFalse(report["hardware"]["h100_80gb"])
             self.assertIsNone(report["calibration"]["h100_80gb_full_p95_le50ms"])
             self.assertEqual([(r["height"], r["width"]) for r in report["samples"]], [(61, 75), (83, 69)])

@@ -152,6 +152,7 @@ def main() -> None:
     metadata = {"parent_checkpoint": str(args.checkpoint.resolve()),
                 "parent_checkpoint_sha256": digest.hexdigest(), "parent_epoch": checkpoint["epoch"],
                 "source_state": "ema" if checkpoint.get("ema") else "model",
+                "encoder_normalization": saved.get("encoder_normalization", False),
                 "manifest_sha256": checkpoint["manifest_sha256"], "stage2_val_rows": len(val),
                 "stage2_val_positives": int(val["label"].sum()),
                 "stage2_val_clean": int((val["label"] == 0).sum())}
@@ -183,7 +184,8 @@ def main() -> None:
             candidate = export_checkpoint(checkpoint, policy, {}, metadata)
             model = build_model(encoder=saved["encoder"], decoder=saved["decoder"],
                                 encoder_weights=None, use_forensic_stem=not saved["no_forensic_stem"],
-                                num_experts=candidate["args"]["num_experts"])
+                                num_experts=candidate["args"]["num_experts"],
+                                encoder_normalization=saved.get("encoder_normalization", False))
             model.load_state_dict(candidate["model"])
             model = model.to(device)
             if saved.get("channels_last"):

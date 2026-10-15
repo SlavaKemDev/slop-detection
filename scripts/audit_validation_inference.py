@@ -124,6 +124,7 @@ def main():
                 "stage2_val_clean": int((val["label"] == 0).sum()), "stage2_val_scenes": val["group"].nunique(),
                 "size": saved["size"], "amp_dtype": checkpoint.get("amp_dtype", "float16"),
                 "channels_last": saved.get("channels_last", False), "torch_version": torch.__version__,
+                "encoder_normalization": saved.get("encoder_normalization", False),
                 "cuda_version": torch.version.cuda, "cudnn_version": torch.backends.cudnn.version(),
                 "cudnn_allow_tf32": torch.backends.cudnn.allow_tf32,
                 "matmul_allow_tf32": torch.backends.cuda.matmul.allow_tf32}
@@ -132,7 +133,8 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     metadata["device"] = device
     model = build_model(encoder=saved["encoder"], decoder=saved["decoder"], encoder_weights=None,
-                        use_forensic_stem=not saved["no_forensic_stem"], num_experts=1)
+                        use_forensic_stem=not saved["no_forensic_stem"], num_experts=1,
+                        encoder_normalization=saved.get("encoder_normalization", False))
     model.load_state_dict(checkpoint["ema"], strict=True)
     model = model.to(device).eval()
     if saved.get("channels_last"):

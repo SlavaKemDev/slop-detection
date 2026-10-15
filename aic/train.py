@@ -47,6 +47,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--encoder", default="timm-efficientnet-b4")
     p.add_argument("--encoder-weights", default="imagenet",
                    help="веса энкодера; 'none' отключает скачивание (для smoke)")
+    p.add_argument("--encoder-normalization", action="store_true",
+                   help="преобразовать legacy ImageNet input в нормализацию encoder weights перед stem")
     p.add_argument("--decoder", default="unet")
     p.add_argument("--no-forensic-stem", action="store_true")
     p.add_argument("--size", type=int, default=512)
@@ -264,6 +266,7 @@ def main() -> None:
                          else args.encoder_weights),
         use_forensic_stem=not args.no_forensic_stem,
         num_experts=args.num_experts,
+        encoder_normalization=args.encoder_normalization,
     ).to(device)
     if args.channels_last:
         # NHWC заметно ускоряет свёрточные энкодеры в fp16 на тензорных ядрах
@@ -297,6 +300,8 @@ def main() -> None:
     ckpt_path = args.resume or args.init_from
     if ckpt_path:
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if ckpt.get("args", {}).get("encoder_normalization", False) != args.encoder_normalization:
+            raise ValueError("Checkpoint uses different encoder_normalization; pass the matching training flag")
         if args.resume and ckpt.get("manifest_sha256", split_hash) != split_hash:
             raise ValueError("resume checkpoint belongs to a different training manifest/split")
         warm_start = (not args.resume and (args.init_from_ema or (args.num_experts == 2

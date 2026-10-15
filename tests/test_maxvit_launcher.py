@@ -44,7 +44,7 @@ class MaxvitLauncherTest(unittest.TestCase):
             self.assertEqual(json.loads((root / "calls.json").read_text()), [
                 "-m", "aic.train", "--data", str(root / "data"), "--index", str(root / "data/index.csv"),
                 "--prepared-index", "--native-val", "--encoder", "tu-maxvit_tiny_tf_512.in1k",
-                "--encoder-weights", "imagenet", "--decoder", "unet", "--size", "512", "--epochs", "10",
+                "--encoder-weights", "imagenet", "--encoder-normalization", "--decoder", "unet", "--size", "512", "--epochs", "10",
                 "--batch-size", "8", "--epoch-samples", "12000", "--num-workers", "6", "--channels-last",
                 "--lr", "0.0002", "--ema-decay", "0.99", "--neg-fraction", "0.3", "--stage2-fraction", "0.75",
                 "--aug-preset", "base", "--num-experts", "1", "--out", str(root / "runs/maxvit-512-single"),

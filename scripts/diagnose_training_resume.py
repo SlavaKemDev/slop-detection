@@ -159,6 +159,7 @@ def main():
               "checkpoint_epoch": checkpoint["epoch"], "train_rows": len(train),
               "batch_size": batch_size, "parent_batch_size": saved["batch_size"], "steps": args.steps,
               "amp_dtype": checkpoint["amp_dtype"], "device": device, "num_workers": args.num_workers, "seed": saved["seed"],
+              "encoder_normalization": saved.get("encoder_normalization", False),
               "test_accessed": False, "validation_evaluated": False, "fresh_optimizer_policy": "saved LR and schedule, reset moments", "cases": {}}
     from comet_ml import Experiment
     experiment = Experiment(project_name=args.comet_project, workspace=os.environ["COMET_WORKSPACE"],
@@ -178,7 +179,8 @@ def main():
                     num_workers=args.num_workers, pin_memory=True, drop_last=True, persistent_workers=args.num_workers > 0,
                     worker_init_fn=seed_worker, generator=torch.Generator().manual_seed(saved["seed"]))
                 model = build_model(encoder=saved["encoder"], decoder=saved["decoder"], encoder_weights=None,
-                    use_forensic_stem=not saved["no_forensic_stem"], num_experts=saved["num_experts"]).to(device)
+                    use_forensic_stem=not saved["no_forensic_stem"], num_experts=saved["num_experts"],
+                    encoder_normalization=saved.get("encoder_normalization", False)).to(device)
                 if saved["channels_last"]:
                     model = model.to(memory_format=torch.channels_last)
                 model.load_state_dict(checkpoint[state], strict=True)

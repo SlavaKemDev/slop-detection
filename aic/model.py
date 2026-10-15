@@ -19,6 +19,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .data import IMAGENET_MEAN, IMAGENET_STD
+
 # Три классических остаточных фильтра SRM
 _SRM_KERNELS = [
     [[0, 0, 0, 0, 0], [0, -1, 2, -1, 0], [0, 2, -4, 2, 0], [0, -1, 2, -1, 0], [0, 0, 0, 0, 0]],
@@ -95,6 +97,7 @@ class ManipulationSegmenter(nn.Module):
         use_forensic_stem: bool = True,
         decoder_channels: tuple[int, ...] = (256, 128, 64, 32, 16),
         num_experts: int = 1,
+        encoder_normalization: bool = False,
     ):
         super().__init__()
         if num_experts not in (1, 2, 3):
@@ -118,6 +121,17 @@ class ManipulationSegmenter(nn.Module):
         else:
             raise ValueError(f"неизвестный декодер: {decoder}")
 
+        self.encoder_normalization = encoder_normalization
+        if encoder_normalization:
+            # SMP's tu registry is local; its ordinary helper can fetch HF config.
+            params = (smp.encoders.get_preprocessing_params(encoder, pretrained="imagenet")
+                      if encoder.startswith("tu-") else smp.encoders.pretrained_settings[encoder]["imagenet"])
+            mean = torch.tensor(params["mean"], dtype=torch.float32).view(1, 3, 1, 1)
+            std = torch.tensor(params["std"], dtype=torch.float32).view(1, 3, 1, 1)
+            self.register_buffer("normalization_gain", torch.as_tensor(IMAGENET_STD).view(1, 3, 1, 1) / std,
+                                 persistent=False)
+            self.register_buffer("normalization_bias", (torch.as_tensor(IMAGENET_MEAN).view(1, 3, 1, 1) - mean) / std,
+                                 persistent=False)
         self.stem = ForensicStem() if use_forensic_stem else None
         self.num_experts = num_experts
         self.router = (nn.Linear(self.net.encoder.out_channels[-1], num_experts)
@@ -141,6 +155,8 @@ class ManipulationSegmenter(nn.Module):
                     or expert_index.dtype not in (torch.int32, torch.int64)
                     or (expert_index < 0).any() or (expert_index >= self.num_experts).any()):
                 raise ValueError("expert_index: один целочисленный маршрут [0, num_experts) на кадр")
+        if self.encoder_normalization:
+            x = x * self.normalization_gain + self.normalization_bias
         if self.stem is not None:
             x = self.stem(x)
         if self.router is None:
@@ -181,6 +197,9 @@ def init_experts_from_single(model: ManipulationSegmenter, checkpoint: dict,
     for key in ("encoder", "decoder", "no_forensic_stem", "size"):
         if key not in saved or key not in target_args or saved[key] != target_args[key]:
             raise ValueError(f"Warm-start architecture differs: {key}")
+    if (saved.get("encoder_normalization", False) != target_args.get("encoder_normalization", False)
+            or model.encoder_normalization != target_args.get("encoder_normalization", False)):
+        raise ValueError("Warm-start architecture differs: encoder_normalization")
     source = "ema" if checkpoint.get("ema") else "model"
     state = checkpoint[source]
     target = model.state_dict()

@@ -47,6 +47,7 @@ def log_submission(run_dir, submission, validation):
                 "weight_source": "ema" if checkpoint.get("ema") else "model", "encoder": saved["encoder"],
                 "decoder": saved["decoder"], "size": saved["size"], "num_experts": saved.get("num_experts", 1),
                 "amp_dtype": checkpoint.get("amp_dtype"), "channels_last": saved.get("channels_last", False),
+                "encoder_normalization": saved.get("encoder_normalization", False),
                 "code_commit": git.stdout.strip() if git.returncode == 0 else None,
                 **{flag: verified[flag] for flag in flags}}
     from comet_ml import ExistingExperiment

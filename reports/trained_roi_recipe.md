@@ -63,25 +63,34 @@ tiny Dice на0.019399. Одновременно source-clean FPR вырос с6
 относится только к фактическому raw best1; она не доказывает, что best1 также
 лучший среди всех эпох при ином deployment gate.
 
-Поэтому после текущего focus-run запланирована одна отдельная оценка
-**завершённого last6 EMA**, без нового обучения и без перебора промежуточных
-эпох. `evaluate_final_thresholds.py --completed-last --keep-small-masks`
-принимает только полный six-epoch native ROI endpoint: adjacent и сохранённая
-в checkpoint history1..6 должны совпадать по конечным AIC; checkpoint epoch6
-и его policy обязаны соответствовать последней строке. Обычный guard
-фактического best не ослаблен. Полный fold2353, embedded A, fixed23×13/min0
-и replay исходных gates остаются обязательными. Provenance явно сохраняет
-`completed_last_epoch`, прежние best1/AIC и SHA источника. Новый output —
-`maxvit-384-roi-native-fine-last6-small-mask-gate`; результата пока нет.
-
-Для проверки этого различия подготовлен отдельный frozen endpoint experiment:
+Отдельный frozen endpoint experiment **завершён** после focus:
+`maxvit-384-roi-native-fine-last6-small-mask-gate`. Explicit
 `evaluate_final_thresholds.py --keep-small-masks --completed-last` принимает
-только завершённый six-epoch ROI `last.pth` с совпадающими full histories1..6
-и финальными metrics. Default best-parent guard не ослаблен. Он сохраняет
-`anchor_semantics=completed_last_epoch`, прежний best epoch/AIC, SHA и source EMA;
-нового обучения или sweep по эпохам нет. Run
-`maxvit-384-roi-native-fine-last6-small-mask-gate` пока не запускался и ждёт
-завершения текущего focus; результат не следует из таблицы выше.
+только завершённый six-epoch ROI `last.pth` с совпадающими полными histories 1..6
+и финальными metrics. Полный fold 2353, embedded A, фиксированная сетка
+23×13/min0 и replay исходных gates оставались обязательными.
+Default best-parent guard не ослаблен; нового обучения
+или sweep по эпохам нет. Metadata подтверждает
+`anchor_semantics=completed_last_epoch`, parent epoch 6, source EMA,
+прежний best epoch 1 / AIC 0.8783972196300925 и фактический raw-last SHA
+`c71667b0bcee0a2874a69b9e810d7f4b8ddb68b39463c8ca1bf68b65c5657fab`.
+
+Last6 calibration выбрала gates **0.85 / 0.2 / 0**, keep-small=True:
+AIC **0.8743723589367567**, Dice 0.791353148573546, FPR **10/432**.
+Это на 0.0111266588 выше legacy last6, но ниже raw best1 (0.8783972196)
+и завершённого focus (0.8865790541). Endpoint не заменяет выбранный focus.
+Таким образом, отдельная проверка last6 была содержательной, но не улучшила
+лучшее решение. Параметры выбирались только на прежнем stage2 train-validation.
+
+[Comet last6 calibration](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/71ded0fb04734a17a74801f958f8d138).
+Единственный ZIP после завершения оценки сохранён локально: **4415342 bytes**,
+SHA256 `b74534bba9896ce14227e4bc2cf9c9607a89d5ff49d06232e4e981469c01c2db`.
+Source/local SHA и bytes всех 8 small artifacts проверены; все 1890 PNG,
+CSV coverage/order и native sizes подтверждены collector. Cached NPZ 2353×23
+finite, точный порядок совпал с manifest 2cda35ff…; CPU replay AIC/Dice/FPR
+дал **нулевую ошибку**, proof — `cpu_metric_replay.json` в run directory.
+Frozen endpoint weights как худший вариант не скачивались; trained best/last
+ROI отдельно сохранены root. Дополнительного test feedback не использовали.
 
 [Comet B training](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/4ceb2c31300c428aa6d52f417de914c1),
 [Comet frozen best1 calibration](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/f410bc0296f34fb89feac89492aa2915).
@@ -137,7 +146,8 @@ RGB/GT pixels и веса для этого CPU-аудита не читалис
 CSV coverage/order и 1890 PNG L, только 0/255, проверены локально;
 серверная native-size validation подтверждена, все размеры совпали с
 проверенным baseline. Proof — `maxvit_collection_verification.json`.
-Веса A на Mac не скачивались; серверный best SHA256 из проверенного Comet sidecar:
+Отдельный checkpoint A на Mac не скачивался; его веса встроены в сохранённые
+best/last B bundles. Серверный best SHA256 A из проверенного Comet sidecar:
 `0b92496146f0775897203bdd1c703db7a73f7386815f1f2789717115efa4275e`.
 
 Actual `initial.json` подтверждает `maxvit576_ema_to_roi`, parent EMA12 из
@@ -145,7 +155,7 @@ Actual `initial.json` подтверждает `maxvit576_ema_to_roi`, parent EM
 source576→target448, 22 resized bias tables и прежний manifest2cda35ff….
 `validation_semantics=geometry_changed_no_parent_AIC_replay`: равенство с
 parent при смене геометрии не заявлялось. A448 после шести эпох ниже выбранного
-576-parent (AIC0.8489271396621427) и текущей frozen MoE policy (AIC0.8779924549775528).
+576-parent (AIC0.8489271396621427) и прежней frozen MoE policy (AIC0.8779924549775528).
 Различаются геометрия и дообученные веса; это не изолированная оценка эффекта
 разрешения. A отдельно не заменяет joint B policy; полное B-обучение завершено выше.
 

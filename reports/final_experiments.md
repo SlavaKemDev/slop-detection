@@ -1,5 +1,100 @@
 # Финальные эксперименты: slava-stage2-eda-moe
 
+## Итог обучения и сохранения артефактов 16 октября 2026, 00:40 МСК
+
+Выбран **`maxvit-576-fusion-posdice-warm-stage2-99-smallmask`**, EMA epoch 6:
+native stage2 VAL AIC **0.8865790540505394**, Dice **0.796265830345518**,
+FPR **0/432**. Обучение завершено 6/6; best и last относятся к шестой эпохе.
+До целевых 0.91 не дошли. Нового результата в конкурсной системе пока нет.
+
+Один и тот же manifest
+`2cda35ff539da10f9ef57c195f7ed0e5d2679105117c504d65904634d82ff329`
+сохраняет группы train/VAL. Основной objective: 2353 stage2 VAL rows,
+1921 edits и 432 source-clean на 156 сценах. Полный manifest содержит
+3364 VAL rows с дополнительными stage1-стратами; они не входят в основной AIC.
+Максимум среди четырёх завершённых политик зафиксирован до JPEG-аудита:
+
+| Политика | AIC на исходном stage2 VAL |
+|---|---:|
+| MoE, RGB routing и отдельные пороги экспертов | 0.878208651955 |
+| Обученный native ROI, best1 | 0.878397219630 |
+| **Stage2 99%, deployment-aligned selection, best6** | **0.886579054051** |
+| Обученный native ROI, completed last6 + calibration | 0.874372358937 |
+
+У лидера один normalized MaxViT-T encoder @576, slim UNet `(64,32,16,8,8)`,
+forensic RGB fusion и image classifier. Сохранены BF16/channels-last,
+mask/class/min-area **0.75/0.99/0**, `keep_small_masks=True`.
+Модельный forward — **93.005325888 GFLOPs**; H100 latency по просьбе пользователя
+не измерялась. На инференсе достаточно одного RGB-изображения.
+[Полная история и протокол](maxvit_stage2_focus_recipe.md),
+[Comet](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/b5b0285f3b354d9b9727c69707ac4591).
+
+ZIP лидера уже на Mac, **2618664 bytes**, все 1890 масок и CSV проверены:
+`artifacts/experiments/maxvit-576-fusion-posdice-warm-stage2-99-smallmask/`.
+SHA256: `93ca2f9eb4145e85924586c3c79c8c01a863c37383dbe2a2f291b0fd73256eb0`.
+Best/last скачаны и прошли source/local SHA, проверку полной истории, инициализации,
+рецепта и конечности 628 model + 628 EMA tensors. Оба файла по **495431886 bytes**:
+
+| Файл | SHA256 |
+|---|---|
+| `checkpoints/best.pth` | `7e544eeebbffeaf2722209c18883fd162b8634f13f1d510274d7d4ce1cbf8973` |
+| `checkpoints/last.pth` | `10c887df5d4949842147defdb4118099c4486070d83d6e12c320113e1747e314` |
+
+FPR 0 относится к наблюдавшимся source-clean VAL строкам, а не к новым доменам.
+На отдельной official stage1-negative страте у best6 — 8/256 ложных тревог.
+Tiny Dice равен 0.561231; локализация малых изменений остаётся слабым местом.
+Повторный выбор моделей и порогов по одному holdout сохраняет selection optimism.
+Устранение val/test-разрыва этими числами не доказано.
+
+### Проверка JPEG-устойчивости с фиксированными порогами
+
+Оба аудита завершены в Comet. Source/local SHA и CPU replay всех трёх режимов
+совпали точно: AIC/Dice/FPR и gated arrays, 2353 строки и 156 сцен в прежнем порядке.
+GT, веса и пороги не менялись; test не использовался.
+
+| Native RGB regime | Focus best6 AIC | Base16 small-mask AIC |
+|---|---:|---:|
+| Исходный | 0.886302 | 0.871758 |
+| JPEG quality 90 | 0.592120 | 0.631745 |
+| JPEG quality 75 | 0.466697 | 0.534830 |
+
+Focus лучше на исходной VAL, но хуже reference на обоих JPEG-режимах.
+Его raw Dice до class gate падает 0.802691 → 0.519299/0.420133;
+с gate — 0.795820 → 0.421399/0.305684. Это не только ошибка калибровки
+classifier: снятие gate не восстанавливает исходную сегментацию.
+Следующий осмысленный training-контроль — JPEG до resize; он не запускался.
+Эти результаты не доказывают JPEG-сдвиг конкурсного test и не служат его оценкой.
+[Подробная EDA-находка](../EDA_FINDINGS_STAGE2.md).
+
+### Воспроизводимый релиз и завершение аренды
+
+`artifacts/releases/final-selected/source.zip` собран из точных Git objects
+коммита `01130f614414b23755f763bcf2febc334bb1faf4`; его `aic/` побитно совпадает
+с training source `4d6b610`. В архиве 19 файлов по явному whitelist, без данных,
+весов, `.env`, ключей и интерфейса. SHA256 исходников:
+`eb66a5eab8fea3e2d19f66d4289c11f265e8ce9921b210f0a954a5d2fa9e5088`.
+
+Архив передан на сервер и распакован в новую папку. Инференс выполнен из неё
+с сохранённым best EMA6, выбранными gates, batch1 и тем же runtime, без обучения
+или повторного создания ZIP. **CSV совпал побайтно, все 1890 декодированных PNG
+совпали точно**, включая размер, L-mode и значения 0/255. Proof сохранён на Mac:
+`artifacts/releases/final-selected/reproduction_verification.json`, SHA256
+`ef303ed7ebcefe449f85a8fa5cf96060365ce2ae9b8a9a1e9671a7aecb2beabf`.
+`manifest.json` обновлён на verified status. README внутри неизменённого ZIP
+описывает момент сборки до replay; актуальное подтверждение хранится рядом.
+Это проверка воспроизведения в записанном runtime, не H100 latency benchmark
+и не гарантия побитного совпадения на другом backend.
+
+После сохранения всех нужных артефактов Vast **56007062 удалён** через MCP
+16 октября в **00:39:47 МСК**; в 00:39:58 `list_instances` вернул пустой список.
+Proof: `artifacts/final-metrics/vast-final-cleanup.json`. Платных инстансов
+по этому ключу не осталось. Консервативная оценка расходов на момент удаления —
+**$19.8831, включая $1 резерва**, proxy-сценарий — $16.7633; это расчётные сценарии,
+не проверенный invoice. Лимит $20 не увеличивался. Реестр содержит 27 сохранённых
+сабмитов; losing last6-cal веса повторно на Mac не скачивались.
+
+## Архив: состояние 15 октября, 15:57 UTC
+
 Статус на 15 октября 2026, 15:57 UTC: текущий выбор по прежней stage2
 VAL — **`maxvit-576-fusion-posdice-warm-moe-small-mask-gate`**:
 AIC **0.8779924549775528**, Dice **0.782519207533482**, FPR **0**,

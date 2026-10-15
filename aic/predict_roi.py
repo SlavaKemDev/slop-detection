@@ -37,6 +37,8 @@ def main() -> None:
 
     summary = json.loads(Path(args.policy_json).read_text())
     policy, config = summary[args.policy], summary["config"]
+    if config.get("oracle"):
+        raise SystemExit("oracle (GT-placed) evaluations are diagnostics, not deployable policies")
     base_policy = args.policy.removesuffix("_safe")
     gate = {"A_only": "A", "roi_gateA": "A", "roi_gateB": "B", "roi_gateAB": "AB"}[base_policy]
     model_a, size_a, gf_a, saved = load_segmenter(config["a"])

@@ -36,6 +36,8 @@ p.add_argument("--b", action="append", required=True, help="B checkpoint per cro
 p.add_argument("--select", default="mass", choices=["mass", "peak"])
 p.add_argument("--fuse", default="replace", choices=["replace", "max", "mean"])
 p.add_argument("--out", required=True)
+p.add_argument("--oracle", action="store_true",
+               help="diagnostic upper bound: first crop centred on the GT bbox of positives")
 args = p.parse_args()
 
 A, SA, FA, sa = load_segmenter(args.a)
@@ -57,10 +59,16 @@ root = W / "data_stage2"
 rec = {"A": [], "roi": [], "ca": [], "cb": [], "pos": [], "area": [], "source": []}
 for i, r in enumerate(val.itertuples(index=False)):
     img = cv2.cvtColor(cv2.imread(str(root / r.img_path)), cv2.COLOR_BGR2RGB)
-    pa, proi, ca, cb = roi_predict(img, A, SA, crops, INTERP, select=args.select, fuse=args.fuse)
+    gt, center = None, None
     if r.label == 1:
         gt = cv2.imread(str(root / r.mask_path), cv2.IMREAD_GRAYSCALE)
         gt = cv2.resize(gt, (img.shape[1], img.shape[0]), interpolation=cv2.INTER_NEAREST) > 128
+        ys, xs = np.nonzero(gt)
+        if args.oracle and len(ys):
+            center = ((ys.min() + ys.max()) // 2, (xs.min() + xs.max()) // 2)
+    pa, proi, ca, cb = roi_predict(img, A, SA, crops, INTERP, select=args.select, fuse=args.fuse,
+                                   oracle_center=center)
+    if gt is not None:
         g = gt.sum()
         for key, prob in (("A", pa), ("roi", proi)):
             rec[key].append([2 * ((prob >= t) & gt).sum() / ((prob >= t).sum() + g + 1e-6) for t in MASK_T])
@@ -79,7 +87,7 @@ out = Path(args.out)
 pos, area = np.array(rec["pos"]), np.array(rec["area"])
 np.savez_compressed(out.with_suffix(".npz"), **{k: np.array(v) for k, v in rec.items()}, mask_t=MASK_T)
 summary = {"config": {"a": args.a, "b": args.b, "sizes": [SA] + [c[1] for c in crops], "select": args.select,
-                      "fuse": args.fuse},
+                      "fuse": args.fuse, "oracle": args.oracle},
            "gflops": {"A": round(FA, 4), "total": round(total, 4)}}
 gates = (("A_only", "A", np.array(rec["ca"])), ("roi_gateA", "roi", np.array(rec["ca"])),
          ("roi_gateB", "roi", np.array(rec["cb"])), ("roi_gateAB", "roi", np.maximum(rec["ca"], rec["cb"])))

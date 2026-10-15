@@ -85,11 +85,12 @@ def _window_score(small: np.ndarray, k: int, select: str) -> np.ndarray:
 
 
 def roi_predict(img: np.ndarray, model_a, size_a: int, crops, interpolation: int,
-                select: str = "mass", fuse: str = "replace"):
+                select: str = "mass", fuse: str = "replace", oracle_center: tuple[int, int] | None = None):
     """RGB uint8 HxWx3 -> (A map, ROI map, cls_A, [cls_B per crop]), maps at native HxW.
 
     ``crops`` is a list of (model_b, size_b); windows are taken greedily, each excluding the cells
     already covered, so a second crop looks at the next most suspicious region.
+    ``oracle_center`` (validation diagnostics only) places the first crop at a given native (y, x).
     """
     h, w = img.shape[:2]
     pa, cls_a = _run(model_a, cv2.resize(img, (size_a, size_a), interpolation=interpolation))
@@ -101,6 +102,8 @@ def roi_predict(img: np.ndarray, model_a, size_a: int, crops, interpolation: int
             continue
         k = size_b // 8
         cy, cx = np.unravel_index(int(_window_score(small, k, select).argmax()), small.shape)
+        if oracle_center is not None and not cls_b:
+            cy, cx = oracle_center[0] // 8, oracle_center[1] // 8
         y0 = int(np.clip(cy * 8 - size_b // 2, 0, h - size_b))
         x0 = int(np.clip(cx * 8 - size_b // 2, 0, w - size_b))
         pb, cb = _run(model_b, np.ascontiguousarray(img[y0:y0 + size_b, x0:x0 + size_b]))

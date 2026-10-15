@@ -316,7 +316,7 @@ def main() -> None:
             if experiment is not None:
                 experiment.log_parameters(initialization)
             initial_stats = collect_val_stats(ema.module if ema is not None else model,
-                val_loader, device, thresholds, amp_dtype, desc="initial transfer",
+                val_loader, device, np.array([ckpt["best"]["threshold"]]), amp_dtype, desc="initial transfer",
                 kind=val_idx["kind"].to_numpy(), channels_last=args.channels_last, native_masks=True)
             initial_metrics = warmstart_validation(initial_stats, val_idx, ckpt["best"])
             initial_path = out_dir / "initial.json"

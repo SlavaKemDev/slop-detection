@@ -346,6 +346,8 @@ def train_one_epoch(
         _sync()
         phase["fwd"] += time.time() - t0
 
+        if not torch.isfinite(loss):
+            raise FloatingPointError(f"Non-finite training loss at batch {step + 1}: {parts}")
         t0 = time.time()
         scaler.scale(loss).backward()
         _sync()
@@ -353,7 +355,9 @@ def train_one_epoch(
         t0 = time.time()
         if grad_clip:
             scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+            # FP16 GradScaler handles overflow by skipping the optimizer step itself.
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip,
+                                           error_if_nonfinite=not scaler.is_enabled())
         scaler.step(optimizer)
         scaler.update()
         if scheduler is not None:

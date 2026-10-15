@@ -31,9 +31,10 @@ from .engine import (
 )
 from .index import build_index, describe_split, split_index
 from .losses import SegmentationLoss
-from .model import ModelEma, build_model, init_experts_from_single
+from .model import ModelEma, build_model, init_experts_from_single, init_roi_from_576
 from .roi import (DUAL_ROI_POLICY, create_roi_coarse_payload, infer_native_roi_pair,
-                  load_roi_coarse, roi_enabled, validate_roi_bundle)
+                  load_roi_coarse, roi_enabled, validate_roi_bundle,
+                  _validate_pair_architecture, _validate_training_recipe)
 from .sources import make_source
 
 
@@ -59,6 +60,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--size", type=int, default=512)
     p.add_argument("--native-crop", action="store_true", help="train B384 on native crops; VAL uses frozen A448+B384")
     p.add_argument("--roi-coarse-checkpoint", default=None, help="completed A448 best EMA for cold B384 training")
+    p.add_argument("--roi-warm-start", action="store_true",
+                   help="initialize fixed A448/B384 ROI from the same completed576 EMA, resizing relative biases")
 
     p.add_argument("--epochs", type=int, default=12)
     p.add_argument("--batch-size", type=int, default=16)
@@ -180,10 +183,18 @@ def _check_roi_coarse(model, payload, source_path):
 def main() -> None:
     args = parse_args()
     validate_encoder_lr_scale(args.encoder_lr_scale)
+    if args.roi_warm_start:
+        _validate_pair_architecture(vars(args), args.size, args.native_crop)
+        if (args.encoder_weights.lower() != "none" or not args.prepared_index or not args.native_val
+                or args.limit_train or args.limit_val or args.epochs != 6 or args.ema_decay <= 0
+                or (args.size, args.native_crop) not in ((448, False), (384, True))):
+            raise ValueError("ROI warm start requires fixed full prepared/native A448 or B384, six epochs, EMA and encoder-weights none")
+        if (not args.resume and (not args.init_from or not args.init_from_ema)) or (args.resume and args.init_from):
+            raise ValueError("ROI warm start requires --init-from P --init-from-ema; resume uses embedded provenance only")
     if args.roi_coarse_checkpoint and (not args.native_crop or args.resume):
-        raise ValueError("--roi-coarse-checkpoint requires cold --native-crop; resume uses embedded A")
+        raise ValueError("--roi-coarse-checkpoint requires --native-crop; resume uses embedded A")
     if args.native_crop:
-        if (not args.roi_coarse_checkpoint and not args.resume) or args.init_from:
+        if (not args.roi_coarse_checkpoint and not args.resume) or (args.init_from and not args.roi_warm_start):
             raise ValueError("Native ROI requires a coarse checkpoint or embedded-A resume, without --init-from")
         args.roi_policy = dict(DUAL_ROI_POLICY)
         roi_enabled(vars(args))
@@ -366,6 +377,8 @@ def main() -> None:
     ckpt_path = args.resume or args.init_from
     if ckpt_path:
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if args.resume and ckpt.get("args", {}).get("roi_warm_start", False) != args.roi_warm_start:
+            raise ValueError("Resume checkpoint uses different roi_warm_start; pass the matching training flag")
         roi_coarse = validate_roi_bundle(ckpt)
         if args.resume and ckpt.get("args", {}).get("roi_policy") is not None and roi_coarse is None:
             raise ValueError("Resume requires the self-contained trained ROI bundle")
@@ -390,7 +403,14 @@ def main() -> None:
             raise ValueError("resume checkpoint belongs to a different training manifest/split")
         warm_start = (not args.resume and (args.init_from_ema or (args.num_experts == 2
                       and ckpt.get("args", {}).get("num_experts", 1) == 1)))
-        if warm_start:
+        if args.roi_warm_start and not args.resume:
+            initialization = init_roi_from_576(model, ckpt, vars(args), split_hash,
+                json.loads(Path(ckpt_path).with_name("history.json").read_text()))
+            initialization = {**initialization, "parent_checkpoint_sha256": _file_sha256(ckpt_path),
+                              "validation_semantics": "geometry_changed_no_parent_AIC_replay"}
+            if ema is not None:
+                ema.module.load_state_dict(model.state_dict())
+        elif warm_start:
             if not args.prepared_index or not args.native_val:
                 raise ValueError("EMA warm start requires fixed final manifest and native validation")
             source_state = init_experts_from_single(model, ckpt, vars(args), split_hash)
@@ -418,6 +438,15 @@ def main() -> None:
             model.load_state_dict(ckpt["model"])
             if ema is not None and ckpt.get("ema"):
                 ema.module.load_state_dict(ckpt["ema"])
+        if args.roi_warm_start:
+            if args.resume:
+                initialization = ckpt.get("initialization")
+            _validate_training_recipe(vars(args), initialization)
+            initial_path = out_dir / "initial.json"
+            initial_path.write_text(json.dumps(initialization, indent=2))
+            if experiment is not None:
+                experiment.log_parameters(initialization)
+                experiment.log_asset(str(initial_path))
         print(f"загружены веса из {ckpt_path} (эпоха {ckpt.get('epoch', '?')})", flush=True)
 
         if args.resume:
@@ -442,7 +471,7 @@ def main() -> None:
                 json.loads(coarse_path.with_name("history.json").read_text()), _file_sha256(coarse_path))
             del coarse_parent
         validate_roi_bundle(dict(args=vars(args), manifest_sha256=split_hash, roi_coarse=roi_coarse,
-                                 amp_dtype=str(amp_dtype).split(".")[-1]))
+                                 amp_dtype=str(amp_dtype).split(".")[-1], initialization=initialization))
         coarse_model = load_roi_coarse(roi_coarse, device)
         _check_roi_coarse(coarse_model, roi_coarse, args.roi_coarse_checkpoint)
         if experiment is not None:

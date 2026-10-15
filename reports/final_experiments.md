@@ -1,7 +1,27 @@
 # Финальные эксперименты: slava-stage2-eda-moe
 
-На 15 октября 2026 текущий выбор среди завершённых run по прежней stage2 VAL —
-**raw `maxvit-576-fusion-posdice`**: все 16 эпох завершены, лучшая EMA epoch12,
+Статус на 15 октября 2026, 13:55 UTC: текущий выбор среди завершённых run
+по прежней stage2 VAL — **`maxvit-576-fusion-posdice-warm-v5-core`**.
+Все 6 эпох завершены, лучшая EMA epoch5: AIC **0.8543721598536124**,
+Dice **0.7591840980026275**, FPR **0.023148148148148147**,
+mask/class/min-area **0.65/0.6/0**. Last6 AIC **0.8524032309684301**.
+[Comet v5-core](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/ed988a492e0a47b6a17a848a0e89d4db).
+
+На Mac скачаны ZIP и малые метаданные — 9 файлов источника и проверки коллектора в
+`artifacts/experiments/maxvit-576-fusion-posdice-warm-v5-core/`.
+ZIP **3731539 bytes**, SHA256
+`b31454e9b1e815bbc3f61c6fd11145c0aa4421701c4a29d5c5263cb9cd2eb733`:
+source SHA/size, все 1890 native PNG L/0–255 и CSV coverage/order проверены.
+Выбранный `best.pth` доступен на сервере, SHA256
+`307e95835ea91fb4c955f1678bad5082a6d9f6b36625ccda43c128724a039784`;
+его веса пока не скачаны на Mac — ожидается сравнение завершённых кандидатов.
+Это текущий VAL-выбор, не окончательное решение после всей очереди и не
+результат leaderboard. Архитектура/инференс прежние; `v5_core_loss` меняет
+только обучение. Сравнение с ещё выполняющимся matched control не завершено.
+
+## Завершённый parent base16 и его threshold-tail
+
+**Raw `maxvit-576-fusion-posdice`**: все 16 эпох завершены, лучшая EMA epoch12,
 AIC **0.8489271396621427**, Dice **0.7678980238813498**, FPR
 **0.05092592592592592**, mask/class/min-area **0.95/0/0**. Последняя epoch16:
 AIC **0.847298246073623**. Это train-validation, score платформы неизвестен.
@@ -27,6 +47,7 @@ metadata best12/history1..16 и формат submission проверены:
 После завершения 16 эпох выполнен фиксированный VAL threshold-tail. Replay delta
 и прирост AIC — **0**; остаются 0.95/0/0 и та же AIC 0.8489271396621427.
 При равенстве выбран raw с более простым provenance, независимо от test.
+Это выбор между двумя политиками завершённого base, не текущий глобальный лидер.
 [Comet tail](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/4844091f09ad4dce9b00f2c54b5a9fce).
 Tail ZIP 3079008 bytes, SHA256
 `96151dfac1721035bc9d3213c80054bd064a517df1a1e1d6da4186906e5ab149`,
@@ -36,19 +57,20 @@ Tail ZIP 3079008 bytes, SHA256
 **одинаковые CSV bytes и все 1890 декодированных PNG arrays**; доказательство —
 `raw_tail_reproduction_verification.json` в tail-каталоге. Из этой проверки
 не извлекались признаки/распределения test для выбора параметров.
+Raw source bundle `artifacts/releases/maxvit-576-fusion-posdice/` из commit
+`1126980` остаётся замороженным релизом этого completed base; он не объявлен
+релизом текущего v5-core выбора. Raw best/last остаются сохранены на Mac.
 
 ## Выполняющиеся warm follow-ups и ожидающий ROI
 
 [Три matched warm run](maxvit_loss_recipe.md) запущены около 13:03 UTC,
-operator PID23770, source `e98ba73acb5d663c9a2c7ec06b67721c2cfc79c6`,
 лог `/workspace/maxvit-warm-followups.log`. Порядок **v5-core → общий
 single-head control → family MoE2**; каждый независимо начинает с той же
 base EMA12, seed42, 6×16 000, LR3e-5 всех параметров и EMA0.99.
-В доступном промежуточном снимке v5-core initial AIC точно повторила parent
-(delta0), epoch1 AIC 0.83616084, epoch2 AIC 0.84708606 — пока ниже завершённого
-base. Это **не завершённый эксперимент** и не новый выбранный checkpoint.
-[Comet v5-core](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/ed988a492e0a47b6a17a848a0e89d4db).
-Control/MoE ещё не имеют новых заявленных результатов; [MoE-рецепт](maxvit_moe_recipe.md).
+V5-core завершён; initial AIC точно повторила base 0.8489271396621427,
+delta0. Control начат в 13:52 UTC и также повторил base EMA12/eec0137… с
+initial delta0; его завершённых результатов пока нет. MoE ещё не стартовал.
+[MoE-рецепт](maxvit_moe_recipe.md).
 
 Обучаемый warm ROI **не запущен**: A448+B384 следует только после exit0
 всех трёх warm run. Обе модели получают ту же base EMA576, затем 6×16 000
@@ -65,6 +87,12 @@ JSON `artifacts/final-metrics/maxvit-roi-warm-preflight.json` также сох�
 в Comet base; GPU, данные и скачивания для preflight не использовались.
 Это проверка переноса, не train/VAL результат ROI. Общий synthetic suite
 перед deploy: 174 tests, 170 PASS/4 CUDA skip.
+
+Подготовлен отдельный [stage2-focus](maxvit_stage2_focus_recipe.md), source
+`5b41560`: тот же warm-single от base EMA12, только sampling stage2 fraction
+0.75→0.99 (остаётся 1% stage1). **Не запущен, результатов нет**; возможен
+после warm3 и ROI при достаточном бюджете и времени до целевых 17:00 UTC.
+Резерв по текущему темпу — 46–48 минут и около $0.35.
 
 Старая очередь отменена и её процессы/таймер удалены; EXIT-trap0 обозначает
 последний статус до отмены, **не выполнение снятых шагов**. B4 soup, десять
@@ -273,6 +301,12 @@ approval service возвращал HTTP403 и блокировал также �
 удалены, а текущий перезапущен с сохранёнными подготовленными данными.
 Лимит всех расходов **$20**; оценка около **$7** на 07:15 UTC включает этот
 простой, storage и переносы, а не является выпиской точного биллинга Vast.
+Повторный сценарный расчёт на13:33 UTC даёт около **$13.18**;
+осторожный вариант с обоими новыми серверами, начисляемыми уже с начала
+сессии, и дополнительным резервом$1 — **$16.30**. В нём к17:00 ожидается
+$17.82. Начало двух новых аренд не подтверждено доступными ответами API,
+поэтому это сценарии, не точный счёт. Старый сервер после23:25 учитывается
+по disk-only. Расчёт сохранён в `artifacts/final-metrics/rental-cost-scenarios.json`.
 Окончательная оценка и очистка текущего инстанса фиксируются после скачивания
 результатов. Старые записи о ценах ниже описывают хронологию поиска.
 

@@ -2,16 +2,26 @@
 
 Инструкция для ветки `slava-stage2-eda-moe`, актуальна на 15 октября 2026.
 Повторный инференс использует существующий `best.pth` без обучения и без
-скачивания encoder weights. Текущий выбор по VAL — **raw
-`maxvit-576-fusion-posdice`**, завершённые 16 эпох, лучшая EMA epoch12:
-AIC **0.8489271396621427**, пороги **0.95/0/0**. SHA256 `best.pth` —
-`eec0137d859d7ffc301a9fc9c2d079e7811b882df07c4ec59a2ecbaec72db9e3`.
-Raw ZIP SHA256 — `275f2bcc04e94020686a672e2aa002c6872e67be60fc7218d748d8ef61c74db1`.
-Threshold-tail дал ту же VAL AIC; при равенстве выбран raw с более простым
-provenance. CSV и все 1890 декодированных PNG raw/tail совпали при проверке
-воспроизведения. Выбор независим от test-содержимого и внешнего score.
-Три новых warm-run ещё выполняются/ожидают; их промежуточные метрики не
-заменяют выбранный завершённый run. `RUN_DIR` ниже указан явно.
+скачивания encoder weights. На 15 октября, 13:55 UTC текущий выбор по VAL —
+**`maxvit-576-fusion-posdice-warm-v5-core`**, завершённые 6 эпох, лучшая EMA5:
+AIC **0.8543721598536124**, Dice 0.7591840980026275, FPR 0.023148148148148147,
+пороги **0.65/0.6/0**. Last6 AIC 0.8524032309684301. SHA256 `best.pth` —
+`307e95835ea91fb4c955f1678bad5082a6d9f6b36625ccda43c128724a039784`.
+Checkpoint доступен на сервере; новые веса пока не скачаны на Mac.
+Локально проверены ZIP 3731539 bytes и малые метаданные; ZIP SHA256 —
+`b31454e9b1e815bbc3f61c6fd11145c0aa4421701c4a29d5c5263cb9cd2eb733`.
+Выбор независим от test-содержимого и внешнего score. Control начат в 13:52 UTC
+с initial AIC base 0.8489271396621427/delta0; MoE ещё не стартовал, ROI ждёт
+завершения всех трёх warm-run. Это текущий выбор среди завершённых run, не обещание
+победителя всей очереди. `RUN_DIR` ниже указан явно.
+
+Завершённый raw base16/EMA12 имеет AIC 0.8489271396621427 и gates 0.95/0/0;
+его threshold-tail дал ту же AIC. Все 1890 декодированных PNG и CSV raw/tail
+совпали в проверке воспроизведения. Raw best/last и исходный bundle commit
+`1126980` остаются сохранены как completed-base артефакты, не текущий лидер.
+[Comet base](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/cda2c064e37044c0881ad4111fe1fce0),
+[Comet base tail](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/4844091f09ad4dce9b00f2c54b5a9fce),
+[Comet текущего v5-core](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/ed988a492e0a47b6a17a848a0e89d4db).
 
 Архивы, подготовка полных данных, обучение и полный test-инференс выполняются
 на согласованном GPU-сервере. На Mac эти команды не запускать: локально
@@ -56,11 +66,11 @@ V100-профиль не заменяет приведённый снимок о
 
 ```bash
 set -euo pipefail
-RUN_DIR=/workspace/final-runs/maxvit-576-fusion-posdice
+RUN_DIR=/workspace/final-runs/maxvit-576-fusion-posdice-warm-v5-core
 CHECKPOINT="$RUN_DIR/best.pth"
 TEST_ARCHIVE=/workspace/test_stage2.zip
 TEST_CSV=/workspace/test.csv
-OUT=/workspace/submissions/frozen-stage2
+OUT=/workspace/submissions/frozen-stage2-v5-core
 MANIFEST_SHA=2cda35ff539da10f9ef57c195f7ed0e5d2679105117c504d65904634d82ff329
 export OMP_NUM_THREADS=4 NO_ALBUMENTATIONS_UPDATE=1
 [[ -f "$CHECKPOINT" && -f "$TEST_ARCHIVE" && -f "$TEST_CSV" ]]
@@ -120,7 +130,9 @@ train-validation. `--use-ema` берёт `checkpoint["ema"]`, если оно е
 `(64,32,16,8,8)`, normalized encoder и forensic fusion от исходного RGB0..1.
 Encoder получает ожидаемую TF-нормализацию; forensic branch восстанавливает
 RGB до её применения. Используются NHWC и CUDA autocast BF16;
-код выбирает BF16, когда сохранён `amp_dtype=bfloat16`, иначе FP16. На CPU
+сохранённый `v5_core_loss=True` относится к train criterion и не добавляет
+операций или новых входов в inference.
+Код выбирает BF16, когда сохранён `amp_dtype=bfloat16`, иначе FP16. На CPU
 autocast отключён. На вход модели передаётся только нормализованное RGB.
 Для MoE маршрут выбирает RGB-router, без GT, original или source-family.
 
@@ -243,9 +255,10 @@ Comet credentials; launcher загружает их на сервере, не п
 | `bash scripts/train_final_warm_officialneg.sh` | Warm-single; единственное изменение — 50% official negatives внутри stage1 clean-страты. |
 | `bash scripts/train_final_lightfreq.sh 1` / `2` | Scratch-контроль выбранной архитектуры: только stage2 frequency aug заменяется на JPEG85–100 p0.2. |
 | `bash scripts/train_final_maxvit.sh` | MaxViT-T@512 single, ImageNet encoder, без stage1-trained ancestor; прочие controls исходного B4 pilot сохранены. |
-| `bash scripts/train_final_maxvit_fusion.sh` | Завершённый base MaxViT576 fusion/slim64/positive-Dice, 16×16 000, batch8, ImageNet encoder, LR2e-4, EMA0.99, stage2 lightfreq. Best12 — текущий VAL-выбор. |
+| `bash scripts/train_final_maxvit_fusion.sh` | Завершённый base MaxViT576 fusion/slim64/positive-Dice, 16×16 000, batch8, ImageNet encoder, LR2e-4, EMA0.99, stage2 lightfreq. Best12 — общий parent warm-run. |
 | `bash scripts/train_final_maxvit_followups.sh` | Три независимых warm-run от одной base EMA12: v5-core → shared single-control → MoE2; каждый6×16 000, seed42, LR3e-5 всех параметров, EMA0.99. После каждого завершённого run — один best ZIP. |
 | `bash scripts/train_final_native_roi.sh` | После успешного завершения трёх warm follow-ups: A448 → native-crop B384, каждый6×16 000 от той же EMA576, LR3e-5/encoder scale1; только22 relative-position tables меняют размер. B выбирается по совместной native A+B VAL. |
+| `bash scripts/train_final_maxvit_stage2_focus.sh` | Подготовлен, не запущен: один matched warm-single, stage2 sampling 0.99 вместо 0.75. Только после warm3 и ROI при бюджете/времени до 17:00 UTC; резерв 46–48 минут/~$0.35. |
 | `bash scripts/resume_final_moe.sh` | Продолжение конкретного MoE `last.pth` с optimizer/scheduler, не новый scratch-run. Известный численный сбой resume описан в [диагностике](resume_nan_diagnostic.md); этот launcher не нужен для инференса. |
 
 Warm/MaxViT/lightfreq launchers защищают существующий output. Первичные pilot

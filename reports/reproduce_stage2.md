@@ -2,18 +2,18 @@
 
 Инструкция для ветки `slava-stage2-eda-moe`, актуальна на 15 октября 2026.
 Повторный инференс использует существующий `best.pth` без обучения и без
-скачивания encoder weights. На 15 октября, 13:55 UTC текущий выбор по VAL —
-**`maxvit-576-fusion-posdice-warm-v5-core`**, завершённые 6 эпох, лучшая EMA5:
-AIC **0.8543721598536124**, Dice 0.7591840980026275, FPR 0.023148148148148147,
-пороги **0.65/0.6/0**. Last6 AIC 0.8524032309684301. SHA256 `best.pth` —
-`307e95835ea91fb4c955f1678bad5082a6d9f6b36625ccda43c128724a039784`.
+скачивания encoder weights. На 15 октября, 14:54 UTC текущий выбор по VAL —
+**`maxvit-576-fusion-posdice-warm-control`**, завершённые 6 эпох, лучшая EMA5:
+AIC **0.8564160487103016**, Dice 0.7771397460192603, FPR 0.046296296296296294,
+пороги **0.9/0/0**. Last6 AIC 0.8533486575541045. SHA256 `best.pth` —
+`4a44884d3d9d0c62bf5259ba165c6132de00d43ff4f7012993642051f978e8e7`.
 Оба checkpoint скачаны и проверены на Mac в
-`artifacts/experiments/maxvit-576-fusion-posdice-warm-v5-core/checkpoints/`;
-best5 —495431374 bytes, last6 —495432014 bytes.
-Локально проверены ZIP 3731539 bytes и малые метаданные; ZIP SHA256 —
-`b31454e9b1e815bbc3f61c6fd11145c0aa4421701c4a29d5c5263cb9cd2eb733`.
-Выбор независим от test-содержимого и внешнего score. Control начат в 13:52 UTC
-с initial AIC base 0.8489271396621427/delta0; MoE ещё не стартовал, ROI ждёт
+`artifacts/experiments/maxvit-576-fusion-posdice-warm-control/checkpoints/`;
+best5 —495431182 bytes, last6 —495431822 bytes.
+Локально проверены ZIP 3738250 bytes и малые метаданные; ZIP SHA256 —
+`0548d19bb38dd35465d21448eb42ed380ef4877138366698a482926884195071`.
+Выбор независим от test-содержимого и внешнего score. Control воспроизвёл
+initial AIC base 0.8489271396621427/delta0; MoE уже обучается, ROI ждёт
 завершения всех трёх warm-run. Это текущий выбор среди завершённых run, не обещание
 победителя всей очереди. `RUN_DIR` ниже указан явно.
 
@@ -23,7 +23,7 @@ best5 —495431374 bytes, last6 —495432014 bytes.
 `1126980` остаются сохранены как completed-base артефакты, не текущий лидер.
 [Comet base](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/cda2c064e37044c0881ad4111fe1fce0),
 [Comet base tail](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/4844091f09ad4dce9b00f2c54b5a9fce),
-[Comet текущего v5-core](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/ed988a492e0a47b6a17a848a0e89d4db).
+[Comet текущего control](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/ae236f03b67a46f5a96e656591bf705a).
 
 Архивы, подготовка полных данных, обучение и полный test-инференс выполняются
 на согласованном GPU-сервере. На Mac эти команды не запускать: локально
@@ -68,11 +68,11 @@ V100-профиль не заменяет приведённый снимок о
 
 ```bash
 set -euo pipefail
-RUN_DIR=/workspace/final-runs/maxvit-576-fusion-posdice-warm-v5-core
+RUN_DIR=/workspace/final-runs/maxvit-576-fusion-posdice-warm-control
 CHECKPOINT="$RUN_DIR/best.pth"
 TEST_ARCHIVE=/workspace/test_stage2.zip
 TEST_CSV=/workspace/test.csv
-OUT=/workspace/submissions/frozen-stage2-v5-core
+OUT=/workspace/submissions/frozen-stage2-control
 MANIFEST_SHA=2cda35ff539da10f9ef57c195f7ed0e5d2679105117c504d65904634d82ff329
 export OMP_NUM_THREADS=4 NO_ALBUMENTATIONS_UPDATE=1
 [[ -f "$CHECKPOINT" && -f "$TEST_ARCHIVE" && -f "$TEST_CSV" ]]
@@ -132,8 +132,8 @@ train-validation. `--use-ema` берёт `checkpoint["ema"]`, если оно е
 `(64,32,16,8,8)`, normalized encoder и forensic fusion от исходного RGB0..1.
 Encoder получает ожидаемую TF-нормализацию; forensic branch восстанавливает
 RGB до её применения. Используются NHWC и CUDA autocast BF16;
-сохранённый `v5_core_loss=True` относится к train criterion и не добавляет
-операций или новых входов в inference.
+`v5_core_loss` относится к train criterion и не добавляет операций или новых
+входов в inference; у текущего control он False.
 Код выбирает BF16, когда сохранён `amp_dtype=bfloat16`, иначе FP16. На CPU
 autocast отключён. На вход модели передаётся только нормализованное RGB.
 Для MoE маршрут выбирает RGB-router, без GT, original или source-family.

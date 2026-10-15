@@ -15,6 +15,10 @@ train-данные. Полные датасеты на Mac не скачивал
 - [Аудит метрики и инференса](reports/metric_inference_audit.md) и
   [неопределённость validation](reports/validation_uncertainty.md): реальный
   replay baseline и совместный bootstrap связанных сцен без test-сигнала.
+- [Изоляция train/val](reports/validation_leakage_audit.md): точные SHA-проверки,
+  частичный аудит похожих кадров и ограничения clean-validation.
+- [План JPEG-аудита](reports/robustness_validation_plan.md): fixed-gate
+  original/JPEG90/JPEG75; реального результата пока нет.
 - [EDA отбора](EDA_FINDINGS.md) и [прошлые эксперименты](FINDINGS.md) сохраняются
   как история stage1; их результаты не являются метриками финала.
 

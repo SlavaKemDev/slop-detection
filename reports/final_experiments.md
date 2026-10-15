@@ -1,25 +1,47 @@
 # Финальные эксперименты: slava-stage2-eda-moe
 
-Статус на 15 октября 2026, 13:55 UTC: текущий выбор среди завершённых run
-по прежней stage2 VAL — **`maxvit-576-fusion-posdice-warm-v5-core`**.
-Все 6 эпох завершены, лучшая EMA epoch5: AIC **0.8543721598536124**,
-Dice **0.7591840980026275**, FPR **0.023148148148148147**,
-mask/class/min-area **0.65/0.6/0**. Last6 AIC **0.8524032309684301**.
-[Comet v5-core](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/ed988a492e0a47b6a17a848a0e89d4db).
+Статус на 15 октября 2026, 14:54 UTC: текущий выбор среди завершённых run
+по прежней stage2 VAL — **`maxvit-576-fusion-posdice-warm-control`**.
+Все 6 эпох завершены, лучшая EMA epoch5: AIC **0.8564160487103016**,
+Dice **0.7771397460192603**, FPR **0.046296296296296294**,
+mask/class/min-area **0.9/0/0**. Last6 AIC **0.8533486575541045**.
+[Comet control](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/ae236f03b67a46f5a96e656591bf705a).
 
-На Mac скачаны ZIP и малые метаданные — 9 файлов источника и проверки коллектора в
+На Mac сохранены 9 файлов источника (включая ZIP), проверки коллектора и оба checkpoint в
+`artifacts/experiments/maxvit-576-fusion-posdice-warm-control/`.
+Все source/local SHA и размеры, CPU mmap metadata, best5 и полная history1..6
+проверены. ZIP прошёл coverage/order CSV и 1890 native PNG L/0–255;
+`checkpoint_verification.json` подтверждает best/last без оставшихся partial:
+
+| Файл | Bytes | SHA256 |
+|---|---:|---|
+| `checkpoints/best.pth` | 495431182 | `4a44884d3d9d0c62bf5259ba165c6132de00d43ff4f7012993642051f978e8e7` |
+| `checkpoints/last.pth` | 495431822 | `0108b22e38de936b09f0c090a3d262a68585b54cc54379c0d66d51b4093cb234` |
+| `maxvit-576-fusion-posdice-warm-control.zip` | 3738250 | `0548d19bb38dd35465d21448eb42ed380ef4877138366698a482926884195071` |
+
+Контроль независимо начал с той же base EMA12/eec0137… и initial delta0,
+6×16 000, LR3e-5 всех параметров, seed42, EMA0.99. Это исходный BCE +
+positive-only Dice, `v5_core_loss=False`; архитектура и инференс прежние.
+Выбор сделан на VAL, не по test или leaderboard; MoE и следующие политики
+ещё могут изменить текущий рекорд. Один seed не доказывает причинный эффект
+отдельных компонентов loss.
+
+## Завершённый v5-core: 6/6
+
+Предыдущий рекорд `maxvit-576-fusion-posdice-warm-v5-core`: лучшая EMA5,
+AIC **0.8543721598536124**, Dice **0.7591840980026275**,
+FPR **0.023148148148148147**, gates **0.65/0.6/0**;
+last6 AIC **0.8524032309684301**.
+[Comet v5-core](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/ed988a492e0a47b6a17a848a0e89d4db).
+На Mac сохранены и проверены ZIP/метаданные и оба checkpoint в
 `artifacts/experiments/maxvit-576-fusion-posdice-warm-v5-core/`.
-ZIP **3731539 bytes**, SHA256
-`b31454e9b1e815bbc3f61c6fd11145c0aa4421701c4a29d5c5263cb9cd2eb733`:
-source SHA/size, все 1890 native PNG L/0–255 и CSV coverage/order проверены.
-Оба checkpoint уже скачаны в локальный `checkpoints/` и проверены по source
-SHA/size и CPU metadata: best5 —495431374 bytes,
-SHA256 `307e95835ea91fb4c955f1678bad5082a6d9f6b36625ccda43c128724a039784`;
-last6 —495432014 bytes,
-SHA256 `e858d86da9661fd0d52596d5e8e8c41ab5009509cde8afa4d9039ab9f316bd72`.
-Это текущий VAL-выбор, не окончательное решение после всей очереди и не
-результат leaderboard. Архитектура/инференс прежние; `v5_core_loss` меняет
-только обучение. Сравнение с ещё выполняющимся matched control не завершено.
+ZIP 3731539 bytes SHA256
+`b31454e9b1e815bbc3f61c6fd11145c0aa4421701c4a29d5c5263cb9cd2eb733`;
+best5 495431374 bytes SHA256
+`307e95835ea91fb4c955f1678bad5082a6d9f6b36625ccda43c128724a039784`;
+last6 495432014 bytes SHA256
+`e858d86da9661fd0d52596d5e8e8c41ab5009509cde8afa4d9039ab9f316bd72`.
+`v5_core_loss` меняет только train criterion, не архитектуру/инференс.
 
 Проверено [новое правило class gate для маленьких масок](small_mask_class_gate.md):
 при фиксированных gates сохранение candidate area<1% не уменьшает ни один
@@ -70,7 +92,7 @@ Tail ZIP 3079008 bytes, SHA256
 не извлекались признаки/распределения test для выбора параметров.
 Raw source bundle `artifacts/releases/maxvit-576-fusion-posdice/` из commit
 `1126980` остаётся замороженным релизом этого completed base; он не объявлен
-релизом текущего v5-core выбора. Raw best/last остаются сохранены на Mac.
+релизом текущего control выбора. Raw best/last остаются сохранены на Mac.
 
 ## Выполняющиеся warm follow-ups и ожидающий ROI
 
@@ -79,8 +101,9 @@ Raw source bundle `artifacts/releases/maxvit-576-fusion-posdice/` из commit
 single-head control → family MoE2**; каждый независимо начинает с той же
 base EMA12, seed42, 6×16 000, LR3e-5 всех параметров и EMA0.99.
 V5-core завершён; initial AIC точно повторила base 0.8489271396621427,
-delta0. Control начат в 13:52 UTC и также повторил base EMA12/eec0137… с
-initial delta0; его завершённых результатов пока нет. MoE ещё не стартовал.
+delta0. Control также завершил 6 эпох от той же base EMA12/eec0137… с
+initial delta0; его best5 сейчас выше v5-core по этой VAL. MoE выполняется;
+его завершённых результатов ещё нет.
 [MoE-рецепт](maxvit_moe_recipe.md).
 
 Обучаемый warm ROI **не запущен**: A448+B384 следует только после exit0
@@ -102,7 +125,7 @@ JSON `artifacts/final-metrics/maxvit-roi-warm-preflight.json` также сох�
 Подготовлен отдельный [stage2-focus](maxvit_stage2_focus_recipe.md), source
 `5b41560`: тот же warm-single от base EMA12, только sampling stage2 fraction
 0.75→0.99 (остаётся 1% stage1). **Не запущен, результатов нет**; возможен
-после warm3 и ROI при достаточном бюджете и времени до целевых 17:00 UTC.
+после warm3 и ROI при достаточном бюджете и времени до целевых 18:00 UTC.
 Резерв по текущему темпу — 46–48 минут и около $0.35.
 
 Старая очередь отменена и её процессы/таймер удалены; EXIT-trap0 обозначает

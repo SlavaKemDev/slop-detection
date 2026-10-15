@@ -86,6 +86,28 @@ class ForensicStem(nn.Module):
         return self.mix(torch.cat([x, residual_srm, residual_bayar], dim=1))
 
 
+class ForensicFeatures(nn.Module):
+    """Absolute SRM/Bayar residuals of raw RGB, pooled before decoder fusion."""
+
+    def __init__(self):
+        super().__init__()
+        srm = torch.zeros(9, 3, 5, 5)
+        for i, (kernel, scale) in enumerate(zip(_SRM_KERNELS, _SRM_SCALES)):
+            for c in range(3):
+                srm[i * 3 + c, c] = torch.tensor(kernel, dtype=torch.float32) / scale
+        self.register_buffer("srm", srm)
+        self.bayar = BayarConv2d(3, 3, 5)
+        with torch.no_grad():
+            self.bayar.weight.fill_(1. / 24)
+            self.bayar.weight[:, :, 2, 2] = 0.
+        self.project = nn.Sequential(nn.Conv2d(12, 16, 3, padding=1, bias=False),
+                                     nn.BatchNorm2d(16), nn.SiLU(inplace=True))
+
+    def forward(self, raw: torch.Tensor) -> torch.Tensor:
+        residuals = torch.cat([F.conv2d(raw, self.srm, padding=2), self.bayar(raw)], dim=1).abs()
+        return self.project(F.avg_pool2d(residuals, kernel_size=4, stride=4))
+
+
 class ManipulationSegmenter(nn.Module):
     """Сегментатор с дополнительной головой «есть ли правка на кадре»."""
 
@@ -98,10 +120,13 @@ class ManipulationSegmenter(nn.Module):
         decoder_channels: tuple[int, ...] = (256, 128, 64, 32, 16),
         num_experts: int = 1,
         encoder_normalization: bool = False,
+        forensic_fusion: bool = False,
     ):
         super().__init__()
         if num_experts not in (1, 2, 3):
             raise ValueError("num_experts должен быть 1, 2 или 3")
+        if forensic_fusion and (decoder != "unet" or num_experts != 1 or not use_forensic_stem):
+            raise ValueError("forensic_fusion requires UNet, one expert and an enabled forensic branch")
         aux_params = {"classes": 1, "dropout": 0.2, "pooling": "avg"}
         common = dict(
             encoder_name=encoder,
@@ -132,7 +157,15 @@ class ManipulationSegmenter(nn.Module):
                                  persistent=False)
             self.register_buffer("normalization_bias", (torch.as_tensor(IMAGENET_MEAN).view(1, 3, 1, 1) - mean) / std,
                                  persistent=False)
-        self.stem = ForensicStem() if use_forensic_stem else None
+        self.forensic_fusion = forensic_fusion
+        self.stem = ForensicStem() if use_forensic_stem and not forensic_fusion else None
+        self.forensic = ForensicFeatures() if forensic_fusion else None
+        self.forensic_mix = nn.Conv2d(16, decoder_channels[-1], 1) if forensic_fusion else None
+        if forensic_fusion:
+            nn.init.zeros_(self.forensic_mix.weight)
+            nn.init.zeros_(self.forensic_mix.bias)
+            self.register_buffer("raw_mean", torch.as_tensor(IMAGENET_MEAN).view(1, 3, 1, 1).clone(), persistent=False)
+            self.register_buffer("raw_std", torch.as_tensor(IMAGENET_STD).view(1, 3, 1, 1).clone(), persistent=False)
         self.num_experts = num_experts
         self.router = (nn.Linear(self.net.encoder.out_channels[-1], num_experts)
                        if num_experts > 1 else None)
@@ -155,8 +188,18 @@ class ManipulationSegmenter(nn.Module):
                     or expert_index.dtype not in (torch.int32, torch.int64)
                     or (expert_index < 0).any() or (expert_index >= self.num_experts).any()):
                 raise ValueError("expert_index: один целочисленный маршрут [0, num_experts) на кадр")
+        if self.forensic_fusion:
+            raw = x * self.raw_std + self.raw_mean
         if self.encoder_normalization:
             x = x * self.normalization_gain + self.normalization_bias
+        if self.forensic_fusion:
+            self.net.check_input_shape(x)
+            features = self.net.encoder(x)
+            decoded = self.net.decoder(features)
+            noise = F.interpolate(self.forensic(raw), size=decoded.shape[-2:], mode="bilinear", align_corners=False)
+            decoded = decoded + self.forensic_mix(noise)
+            outputs = self.net.segmentation_head(decoded), self.net.classification_head(features[-1])
+            return (*outputs, None) if return_router else outputs
         if self.stem is not None:
             x = self.stem(x)
         if self.router is None:
@@ -200,6 +243,9 @@ def init_experts_from_single(model: ManipulationSegmenter, checkpoint: dict,
     if (saved.get("encoder_normalization", False) != target_args.get("encoder_normalization", False)
             or model.encoder_normalization != target_args.get("encoder_normalization", False)):
         raise ValueError("Warm-start architecture differs: encoder_normalization")
+    if (saved.get("forensic_fusion", False) != target_args.get("forensic_fusion", False)
+            or model.forensic_fusion != target_args.get("forensic_fusion", False)):
+        raise ValueError("Warm-start architecture differs: forensic_fusion")
     source = "ema" if checkpoint.get("ema") else "model"
     state = checkpoint[source]
     target = model.state_dict()

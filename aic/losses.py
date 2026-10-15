@@ -19,11 +19,17 @@ class SoftDiceLoss(nn.Module):
     предсказании благодаря сглаживанию, то есть негативы не ломают лосс.
     """
 
-    def __init__(self, smooth: float = 1.0):
+    def __init__(self, smooth: float = 1.0, pos_only: bool = False):
         super().__init__()
         self.smooth = smooth
+        self.pos_only = pos_only
 
     def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        if self.pos_only:
+            positive = target.sum(dim=(1, 2, 3)) > 0
+            if not positive.any():
+                return logits.sum() * 0.
+            logits, target = logits[positive], target[positive]
         probs = torch.sigmoid(logits)
         dims = (1, 2, 3)
         inter = (probs * target).sum(dims)
@@ -57,10 +63,11 @@ class SegmentationLoss(nn.Module):
         dice_weight: float = 1.0,
         cls_weight: float = 0.5,
         use_focal: bool = False,
+        positive_only_dice: bool = False,
     ):
         super().__init__()
         self.pixel = FocalLoss() if use_focal else nn.BCEWithLogitsLoss()
-        self.dice = SoftDiceLoss()
+        self.dice = SoftDiceLoss(pos_only=positive_only_dice)
         self.cls = nn.BCEWithLogitsLoss()
         self.bce_weight = bce_weight
         self.dice_weight = dice_weight

@@ -51,6 +51,8 @@ def parse_args() -> argparse.Namespace:
                    help="преобразовать legacy ImageNet input в нормализацию encoder weights перед stem")
     p.add_argument("--decoder", default="unet")
     p.add_argument("--no-forensic-stem", action="store_true")
+    p.add_argument("--forensic-fusion", action="store_true",
+                   help="single UNet: raw-RGB SRM/Bayar features fused into decoder instead of RGB stem")
     p.add_argument("--size", type=int, default=512)
 
     p.add_argument("--epochs", type=int, default=12)
@@ -71,6 +73,8 @@ def parse_args() -> argparse.Namespace:
 
     p.add_argument("--cls-weight", type=float, default=0.5)
     p.add_argument("--dice-weight", type=float, default=1.0)
+    p.add_argument("--positive-only-dice", action="store_true",
+                   help="усреднять Dice loss только по непустым GT; BCE/classification сохраняют негативы")
     p.add_argument("--bce-weight", type=float, default=1.0)
     p.add_argument("--focal", action="store_true")
     p.add_argument("--ema-decay", type=float, default=0.999)
@@ -267,6 +271,7 @@ def main() -> None:
         use_forensic_stem=not args.no_forensic_stem,
         num_experts=args.num_experts,
         encoder_normalization=args.encoder_normalization,
+        forensic_fusion=args.forensic_fusion,
     ).to(device)
     if args.channels_last:
         # NHWC заметно ускоряет свёрточные энкодеры в fp16 на тензорных ядрах
@@ -277,6 +282,7 @@ def main() -> None:
     criterion = SegmentationLoss(
         bce_weight=args.bce_weight, dice_weight=args.dice_weight,
         cls_weight=args.cls_weight, use_focal=args.focal,
+        positive_only_dice=args.positive_only_dice,
     )
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr,
                                   weight_decay=args.weight_decay)
@@ -302,6 +308,10 @@ def main() -> None:
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         if ckpt.get("args", {}).get("encoder_normalization", False) != args.encoder_normalization:
             raise ValueError("Checkpoint uses different encoder_normalization; pass the matching training flag")
+        if ckpt.get("args", {}).get("forensic_fusion", False) != args.forensic_fusion:
+            raise ValueError("Checkpoint uses different forensic_fusion; pass the matching training flag")
+        if args.resume and ckpt.get("args", {}).get("positive_only_dice", False) != args.positive_only_dice:
+            raise ValueError("Resume checkpoint uses different positive_only_dice; pass the matching training flag")
         if args.resume and ckpt.get("manifest_sha256", split_hash) != split_hash:
             raise ValueError("resume checkpoint belongs to a different training manifest/split")
         warm_start = (not args.resume and (args.init_from_ema or (args.num_experts == 2

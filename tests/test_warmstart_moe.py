@@ -103,6 +103,8 @@ class WarmstartMoeTest(unittest.TestCase):
                  (checkpoint, {**self.args, "no_forensic_stem": True}, "fixed-manifest"),
                  (checkpoint, {**self.args, "size": 32}, "fixed-manifest"),
                  (checkpoint, {**self.args, "encoder_normalization": True}, "fixed-manifest"),
+                 (checkpoint, {**self.args, "forensic_fusion": True}, "fixed-manifest"),
+                 ({**checkpoint, "args": {**checkpoint["args"], "forensic_fusion": True}}, self.args, "fixed-manifest"),
                  ({**checkpoint, "args": {**checkpoint["args"], "encoder_normalization": True}}, self.args, "fixed-manifest"),
                  (checkpoint, self.args, "different-manifest")]
         for change in ("missing", "shape", "dtype", "meta"):

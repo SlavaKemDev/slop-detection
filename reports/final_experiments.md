@@ -1,11 +1,16 @@
 # Финальные эксперименты: slava-stage2-eda-moe
 
-Статус на 15 октября 2026, после 08:21 UTC: baseline завершил 10/10 эпох,
-warm-single и warm-MoE — 6/6. Cold-MoE сохранён после 6 полных эпох;
-guarded resume в epoch7 завершился ошибкой нечисловой нормы градиента до
-сохранения новой эпохи. MaxViT@512 с ImageNet normalization начал обучение
-08:15 UTC; первая эпоха дала AIC0.37220012347 около08:21 UTC, это не итог run.
-Итоговое сравнение и калибровка политик ещё не завершены.
+Статус на 15 октября 2026, 09:27 UTC: лучший завершённый run по прежней
+stage2 validation — warm-single, best epoch5 AIC **0.7254006577463293**.
+Official-negative warm-control завершил 6/6 эпох: best3
+**0.7243904108832353**, last6 **0.720333535188851**; он не превзошёл этот
+контроль. Baseline завершил 10/10 эпох, warm-MoE — 6/6; cold-MoE заморожен
+после 6 полных эпох, MaxViT@512 остановлен в epoch2 после числового сбоя.
+
+Отдельный B4 lightfreq запущен в 09:22 UTC на 10 эпох; по состоянию на 09:26
+шла epoch1, validation ещё нет. Следом планируется whole-model soup0.5
+между warm-single и official-negative EMA; подготовлен MaxViT@576 со slim decoder.
+Результаты этих проверок и posthoc MoE-калибровки пока не получены.
 Метрики ниже получены на выделенной stage2 train-validation, не на leaderboard.
 Comet project: `aiijc26-slava-stage2-eda-moe`.
 
@@ -117,8 +122,8 @@ holdout и сдвиг clean-домена не покрыты. Alternate RGB/scen
 `tests/test_model_ema.py`, включая CUDA FP32: после каждого из 50 меняющихся
 обновлений все параметры и buffers побитно совпали со старой реализацией
 (`torch.equal`), dtype сохранены. Проверены также fallback для низкой точности,
-общих storage и преобразования dtype. Уже запущенный baseline использует
-прежний код до конца, его состояние не меняется.
+общих storage и преобразования dtype. Baseline завершён с прежней реализацией,
+загруженной в его процесс в начале обучения.
 
 Два PS/stage1 и FLUX experts используют общий encoder и clean/fake classifier;
 RGB router выбирает один decoder. Запуск следует после single-head на том же
@@ -131,7 +136,10 @@ Dice0.5617665989265426, FPR0.10185185185185185, mask/class/min-area
 напечатать loss0.9842 на step4 и1.0495 на step21, затем завершилась exit1:
 `RuntimeError` nonfinite total gradient norm в `clip_grad_norm_`. Исходные
 best/last6 защищены, epoch7 не сохранён. Это подтверждённая повторная числовая
-ошибка, но не установленная её причина; guard сохраняется включённым.
+ошибка; guard сохраняется включённым. Последующая 128-step TRAIN-диагностика
+разделила два случая: настоящие NaN/Inf gradients у raw/restored-optimizer
+и переполнение FP32 L2 norm при конечных отдельных gradients в двух других
+случаях. FP64 fallback исправляет только второе; remedy для первого не доказан.
 [Разбор диагностики и ограничений](resume_nan_diagnostic.md).
 
 Frozen best6 EMA checkpoint SHA256:
@@ -270,12 +278,54 @@ Best3 EMA checkpoint SHA256:
 `artifacts/experiments/b4-768-moe-warm/b4-768-moe-warm.zip`, SHA256
 `a5641b8092fdabc5e0eae1428461a6eab012208bc46d6fc8a0415717e35da739`.
 
-### MaxViT@512: обучение началось, результат предварительный
+### Завершённый official-negative warm-control: 6/6
+
+[Comet official-negative control](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/9cc46d0ebf31462eb60057147d380032).
+Тот же baseline EMA epoch8, manifest, 6×12 000 draws, LR5e-5, batch8,
+EMA0.99 и base-аугментации. Меняется только доля official negatives внутри
+stage1-negative страты: 0.5, то есть ожидаемые 3.75% всех draws вместо 0.406%.
+Локальные `initial.json`/`split.json` подтверждают тот же SHA manifest и
+начальный AIC **0.7133679440795548**, delta 0 к parent.
+
+| Epoch | Native stage2 AIC | Dice positive | FPR clean | Mask / class / min-area |
+|---|---:|---:|---:|---|
+| 1 | 0.7110955090301053 | 0.6033249861776923 | 0.13425925925925927 | 0.95 / 0 / 0 |
+| 2 | 0.7164131023940373 | 0.6064913032922007 | 0.12500000000000000 | 0.95 / 0.2 / 0 |
+| **3, best** | **0.7243904108832353** | **0.6227185497047477** | **0.13425925925925927** | **0.95 / 0 / 0** |
+| 4 | 0.7220464376729190 | 0.6216529332376546 | 0.13888888888888890 | 0.95 / 0 / 0 |
+| 5 | 0.7233656860512077 | 0.6236113066276815 | 0.13888888888888890 | 0.95 / 0 / 0 |
+| 6, last | 0.7203335351888510 | 0.6215333901220357 | 0.14351851851851852 | 0.95 / 0.2 / 0 |
+
+Best AIC ниже warm-single на **0.0010102468630940331** на том же holdout:
+Dice выше, но source FPR также выше. Это наблюдение не подтверждает
+самостоятельное улучшение objective или переносимость на другой домен.
+История всех шести эпох сохранена в
+`artifacts/experiments/b4-768-single-warm-officialneg/history.json`, SHA256
+`06277660254cd1972e713671cce647f19c33490cb7935b6d08009d3f128f8f7e`.
+
+Best3 EMA checkpoint остаётся на сервере, SHA256
+`22217a2d7a1ac2066debdffe4574db84e67653c0f8279829cebabdd1e8fb4cda`.
+Веса этого не выигравшего контроля на Mac не скачаны. После завершения run
+его frozen best submission создан и привязан к тому же Comet около 09:22 UTC.
+На Mac скачаны только небольшие JSON и
+`artifacts/experiments/b4-768-single-warm-officialneg/b4-768-single-warm-officialneg.zip`
+(1 536 955 bytes), SHA256
+`ef583b662fa33c87172da31ae136d3a8ed3ce1c0c967442f61b1bb8428732f1f`.
+Локальный `.validation.json`, SHA256
+`64a6a8cf3e927f1d100b271a7f036d70357f20e3ba13966a8eb4fc7bdb3b1fa8`,
+подтверждает 1 890 PNG, точное покрытие/порядок, L/0–255 и native-размеры.
+SHA ZIP и validation совпали с `.zip.comet.json`; test использован только для
+frozen inference, не для оценки гипотезы.
+
+### MaxViT@512: остановлен в epoch2
 
 После завершившегося ошибкой cold-MoE resume в08:15 UTC запущен
 `scripts/train_final_maxvit.sh`. Первая эпоха около08:21 UTC:
-**AIC0.37220012347003567**. Это промежуточная validation, не финальный результат
-и не основание выбирать победителя. Рецепт использует `tu-maxvit_tiny_tf_512.in1k`,
+**AIC0.37220012347003567**, Dice0.2667098239622024, FPR0.38425925925925924.
+В epoch2 после step821 run остановлен по nonfinite total gradient norm;
+новой эпохи не сохранено. Это прерванная попытка из запланированных 10 эпох,
+а не полный бюджет сравнения. Её best1 ZIP сохранён отдельно; losing weights
+на Mac не скачаны. Рецепт использует `tu-maxvit_tiny_tf_512.in1k`,
 ImageNet initialization и `--encoder-normalization`, добавленный в commit
 `c4ba2b5`. Dataset сохраняет legacy ImageNet mean/std, а внутри модели перед
 forensic stem применяется аффинное преобразование к ожидаемым TF mean/std
@@ -287,6 +337,29 @@ forensic stem применяется аффинное преобразовани
 преобразования нет, state keys сохранены. CPU-регрессия на загруженном
 warm-single best при размере32 подтвердила побитно прежнее поведение B4.
 Эта проверка не подтверждает итоговую точность MaxViT или H100 latency.
+
+### Текущая очередь: lightfreq, soup и MaxViT@576
+
+`scripts/train_final_lightfreq.sh` запустил B4@768 single-head с ImageNet
+в 09:22 UTC: те же 10×12 000, sampler и manifest, только stage2 frequency
+augmentation заменена на JPEG85–100 p0.2 без blur/noise/downscale. По состоянию
+на 09:26 UTC шла epoch1 без validation; улучшение ещё не измерено.
+
+До следующего обучения планируется whole-model soup с коэффициентом 0.5
+между EMA завершённых warm-single и official-negative control. Это локально
+подготавливаемая posthoc-гипотеза, **не выполненная оценка**. Проверка должна
+использовать прежнюю train-validation и сохранённые группы; test не выбирает
+состав смеси или её пороги.
+
+Следующий fresh-рецепт `scripts/train_final_maxvit_fusion.sh`:
+MaxViT-T@576, UNet widths `(64,32,16,8,8)`, отдельная SRM/Bayar decoder-fusion,
+positive-only Dice и stage2 lightfreq, 16×16 000 draws. Это совместная проверка
+исторически мотивированного рецепта, без старых stage1-trained weights и без
+претензии выделить вклад каждого изменения. Source `3531a24` отправлен и
+получен GPU-сервером. Статический полный model forward: **93.005325888 GFLOPs**,
+**30 887 835 параметров**. В 09:19 UTC CPU-preflight на Vast загрузил ImageNet
+из существующего кэша офлайн и получил конечные outputs без GPU/скачивания.
+Полное обучение ещё не запущено; H100 timing не измерен.
 
 Присланные образцы submission содержат 1 890 строк img_path/prediction_path;
 формат соответствует predictions/<stem>_pred.png и текущему aic.predict. Прочитаны
@@ -351,9 +424,9 @@ weights none, поэтому дополнительного скачивания
 Последующая guarded попытка на56007062 завершилась nonfinite-gradient ошибкой;
 эти настройки описывают план/попытку resume, а не успешное завершение epoch7.
 
-После пилота сравниваем контроль single-head warm и MoE warm от одной
+После пилота завершены контроль single-head warm и MoE warm от одной
 **baseline EMA epoch8**,6×12000,LR5e-5, одинаковые split/seed/аугментации.
-Отдельный warm single-control меняет только баланс official/source
+Завершённый отдельный warm single-control меняет только баланс official/source
 негативов внутри stage1-negative страты: official получают3.75% всех draws
 вместо0.406%, остальные массы неизменны. Проверка мотивирована TRAIN
 аудитом редкости official-negative examples, не анализом test/внешнего score.

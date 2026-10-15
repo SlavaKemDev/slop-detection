@@ -14,12 +14,10 @@ calibrate() {
   bash scripts/prepare_final_submission.sh "$runs/$model-threshold-tail" "$model-threshold-tail"
 }
 calibrate b4-768-single-warm
-bash scripts/run_comet.sh scripts/evaluate_single_soup.py \
-  --checkpoint-a "$runs/b4-768-single-warm/best.pth" \
-  --checkpoint-b "$runs/b4-768-single-warm-officialneg/best.pth" \
-  --index /workspace/final-data/index.csv --data /workspace/final-data --out "$runs/b4-warm-soup05"
-bash scripts/prepare_final_submission.sh "$runs/b4-warm-soup05" b4-warm-soup05
-calibrate b4-warm-soup05
+bash scripts/run_comet.sh scripts/evaluate_final_resolution.py \
+  --checkpoint "$runs/b4-768-single-warm/best.pth" --index /workspace/final-data/index.csv \
+  --data /workspace/final-data --out "$runs/b4-768-single-warm-resolution832"
+bash scripts/prepare_final_submission.sh "$runs/b4-768-single-warm-resolution832" b4-768-single-warm-resolution832
 
 bash scripts/run_comet.sh scripts/evaluate_final_roi.py \
   --checkpoint "$runs/b4-768-single-warm/best.pth" --index /workspace/final-data/index.csv \
@@ -29,6 +27,13 @@ bash scripts/prepare_final_submission.sh "$runs/b4-768-single-warm-roi448-640" b
 bash scripts/train_final_maxvit_fusion.sh
 bash scripts/prepare_final_submission.sh "$runs/maxvit-576-fusion-posdice" maxvit-576-fusion-posdice
 calibrate maxvit-576-fusion-posdice
+
+bash scripts/run_comet.sh scripts/evaluate_single_soup.py \
+  --checkpoint-a "$runs/b4-768-single-warm/best.pth" \
+  --checkpoint-b "$runs/b4-768-single-warm-officialneg/best.pth" \
+  --index /workspace/final-data/index.csv --data /workspace/final-data --out "$runs/b4-warm-soup05"
+bash scripts/prepare_final_submission.sh "$runs/b4-warm-soup05" b4-warm-soup05
+calibrate b4-warm-soup05
 
 for model in b4-768-moe b4-768-moe-warm; do
   comparison="$runs/$model-posthoc"

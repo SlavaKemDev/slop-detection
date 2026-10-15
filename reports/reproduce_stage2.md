@@ -66,10 +66,12 @@ python - "$CHECKPOINT" "$MANIFEST_SHA" <<'PY'
 import json, math, sys, torch
 checkpoint = torch.load(sys.argv[1], map_location="cpu", weights_only=False)
 assert checkpoint["manifest_sha256"] == sys.argv[2]
-assert checkpoint.get("ema"), "Expected frozen EMA weights"
+state = checkpoint.get("ema") or checkpoint["model"]
+assert state, "Expected frozen weights"
 assert all(math.isfinite(checkpoint["best"][k]) and 0 <= checkpoint["best"][k] <= 1
            for k in ("threshold", "cls_threshold", "min_area"))
 print(json.dumps({"epoch": checkpoint["epoch"], "best": checkpoint["best"],
+                  "weight_source": "ema" if checkpoint.get("ema") else "model",
                   "amp_dtype": checkpoint.get("amp_dtype"),
                   "channels_last": checkpoint["args"].get("channels_last", False)}, indent=2))
 PY
@@ -91,8 +93,12 @@ sha256sum "$CHECKPOINT" "$TEST_ARCHIVE" "$TEST_CSV" "$OUT.zip" \
 `--path-prefix test_stage2/` обязателен: исторический default `aic.predict`
 равен `test_stage1/`. Пороги `--threshold`, `--cls-threshold`, `--min-area`
 не переопределяются: берутся `checkpoint["best"]`, выбранные на stage2
-train-validation. `--use-ema` берёт `checkpoint["ema"]`; предварительная
-проверка выше запрещает незаметный fallback на raw weights. Отдельный
+train-validation. `--use-ema` берёт `checkpoint["ema"]`, если оно есть,
+иначе `checkpoint["model"]`, как реализовано в `aic.predict`. У checkpoint
+из `scripts/evaluate_final_experts.py` экспортированная frozen policy уже
+содержит EMA-derived веса в `model`, а `ema=None`; повторное обучение не нужно.
+Для такого экспорта `RUN_DIR` — каталог выбранной policy с её `best.pth`.
+Проверка выше принимает оба формата. Отдельный
 `best.json` не является входом `aic.predict`, authoritative значения находятся
 в самом `.pth`.
 
@@ -179,15 +185,18 @@ Warm/MaxViT/lightfreq launchers защищают существующий output
 
 ## Границы воспроизводимости
 
-Freeze включает код, checkpoint EMA, сохранённые пороги, размер, AMP/layout и
+Freeze включает код, checkpoint EMA либо экспортированной policy, сохранённые пороги, размер, AMP/layout и
 исходный CSV. Test используется только для финального инференса и проверки
 формата; ни GT test, ни public score, ни распределения test-предсказаний не
 используются для обучения, выбора весов или порогов. В этой документационной
 задаче выполнены только локальные `--help` для predict/validate/prepare/train
 и чтение server package metadata; инференс и обучение не запускались.
 
-Побитовое равенство PNG/ZIP между GPU/backend и повторными упаковками не
-обещается: near-threshold арифметика и metadata ZIP могут различаться.
+ZIP timestamps могут менять SHA контейнера при повторной упаковке даже
+одинаковых предсказаний. Для сравнения результата проверяют имена и bytes
+PNG/CSV entries внутри ZIP, а не только SHA всего архива. Побитовое равенство
+PNG между разными GPU/backend не обещается: near-threshold арифметика может
+различаться.
 Сохранять исходные freeze-артефакты, SHA и JSON проверки. Полный end-to-end
 лимит 50 ms на H100 80 GB **не измерен по просьбе пользователя не арендовать
 дорогой H100**; FLOPs не подтверждают время. Соответствие hardware deadline

@@ -27,6 +27,7 @@ from .engine import (
     cosine_scheduler_with_warmup,
     seed_worker,
     set_seed,
+    suppressed_by_gates,
     train_one_epoch,
     tune_thresholds,
 )
@@ -118,6 +119,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--num-experts", type=int, choices=[1, 2], default=1)
     p.add_argument("--router-weight", type=float, default=0.2)
     p.add_argument("--native-val", action="store_true")
+    p.add_argument("--keep-small-masks", action="store_true",
+                   help="select epochs/thresholds using the frozen small-mask class gate on full native stage2 VAL")
     p.add_argument("--comet-project", default=None)
     p.add_argument("--comet-name", default=None)
     p.add_argument("--stage2-fraction", type=float, default=0.75)
@@ -126,7 +129,7 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def warmstart_validation(stats, index, baseline):
+def warmstart_validation(stats, index, baseline, keep_small_masks=False):
     """Check transferred predictions at the parent's thresholds before any training."""
     from dataclasses import replace
     selected = index["stage"].eq("stage2").to_numpy()
@@ -138,7 +141,8 @@ def warmstart_validation(stats, index, baseline):
     ti = int(np.argmin(abs(stats.thresholds - baseline["threshold"])))
     if not np.isclose(stats.thresholds[ti], baseline["threshold"]):
         raise ValueError("parent threshold is outside the validation grid")
-    metrics = aic_from_stats(final_stats, ti, baseline["cls_threshold"], baseline["min_area"], neg_kinds=None)
+    metrics = aic_from_stats(final_stats, ti, baseline["cls_threshold"], baseline["min_area"], neg_kinds=None,
+                             keep_small_masks=keep_small_masks)
     metrics["parent_aic"] = baseline["aic"]
     metrics["aic_delta"] = metrics["aic"] - baseline["aic"]
     if abs(metrics["aic_delta"]) > 0.01:
@@ -186,6 +190,9 @@ def _check_roi_coarse(model, payload, source_path):
 def main() -> None:
     args = parse_args()
     validate_encoder_lr_scale(args.encoder_lr_scale)
+    if args.keep_small_masks and (not args.prepared_index or not args.native_val or args.limit_train
+                                 or args.limit_val or args.native_crop or args.roi_warm_start):
+        raise ValueError("--keep-small-masks requires full prepared/native validation without ROI or limits")
     if args.capture_training_failure and (not args.resume or not args.prepared_index or args.limit_train or args.limit_val):
         raise ValueError("--capture-training-failure requires full prepared-index resume without limits")
     if args.roi_warm_start:
@@ -370,6 +377,8 @@ def main() -> None:
     )
 
     thresholds = np.round(np.arange(0.05, 0.96, 0.05), 3)
+    if args.keep_small_masks:
+        thresholds = np.unique(np.r_[thresholds, .975, .99, .995, .999])
     history = []
     best_aic = -1.0
     start_epoch = 1
@@ -382,6 +391,9 @@ def main() -> None:
     ckpt_path = args.resume or args.init_from
     if ckpt_path:
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        parent_keep_small = ckpt.get("args", {}).get("keep_small_masks", False)
+        if type(parent_keep_small) is not bool or (args.resume and parent_keep_small != args.keep_small_masks):
+            raise ValueError("Resume checkpoint uses different keep_small_masks; pass the matching training flag")
         if type(ckpt.get("args", {}).get("mean_experts", False)) is not bool or ckpt.get("args", {}).get("mean_experts", False):
             raise ValueError("mean_experts checkpoints are inference-only; training/resume is forbidden")
         if args.resume and ckpt.get("args", {}).get("roi_warm_start", False) != args.roi_warm_start:
@@ -434,7 +446,8 @@ def main() -> None:
             initial_stats = collect_val_stats(ema.module if ema is not None else model,
                 val_loader, device, np.array([ckpt["best"]["threshold"]]), amp_dtype, desc="initial transfer",
                 kind=val_idx["kind"].to_numpy(), channels_last=args.channels_last, native_masks=True)
-            initial_metrics = warmstart_validation(initial_stats, val_idx, ckpt["best"])
+            initial_metrics = warmstart_validation(initial_stats, val_idx, ckpt["best"],
+                                                   keep_small_masks=parent_keep_small)
             initial_path = out_dir / "initial.json"
             initial_path.write_text(json.dumps({**initialization, **initial_metrics}, indent=2))
             print(f"До обучения ({args.num_experts} heads): {initial_metrics}", flush=True)
@@ -534,14 +547,17 @@ def main() -> None:
                                   kind=stats.kind[selected])
             best = tune_thresholds(final_stats, neg_kinds=None,
                                    cls_thresholds=np.array([0, .1, .2, .3, .4, .5, .6, .7, .8, .9, .95, .98, .99]),
-                                   min_areas=np.array([0.0, 0.0001, 0.0005]))
+                                   min_areas=np.array([0.0] if args.keep_small_masks else [0.0, 0.0001, 0.0005]),
+                                   keep_small_masks=args.keep_small_masks)
             ti = int(np.argmin(abs(stats.thresholds - best["threshold"])))
-            all_metrics = aic_from_stats(stats, ti, best["cls_threshold"], best["min_area"])
+            all_metrics = aic_from_stats(stats, ti, best["cls_threshold"], best["min_area"],
+                                         keep_small_masks=args.keep_small_masks)
             best["fpr_stage1_neg"] = all_metrics.get("fpr_stage1_neg", float("nan"))
+            kept = ~suppressed_by_gates(stats.cls_prob, stats.area[:, ti], best["cls_threshold"],
+                                       best["min_area"], args.keep_small_masks)
             for source in sorted(val_idx["source"].unique()):
                 positive = (val_idx["source"].eq(source).to_numpy() & (stats.label > 0.5))
                 if positive.any():
-                    kept = (stats.cls_prob >= best["cls_threshold"]) & (stats.area[:, ti] >= best["min_area"])
                     best[f"dice_{source}"] = float((stats.dice[:, ti] * kept)[positive].mean())
             area = val_idx["area_frac"].to_numpy()
             for name, low, high in (("lt1pct", 0, 0.01), ("1to5pct", 0.01, 0.05), ("ge5pct", 0.05, 1.01)):

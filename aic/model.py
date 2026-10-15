@@ -13,6 +13,7 @@ positive и (1 - FPR) по negative, а ложной тревогой счита
 from __future__ import annotations
 
 import copy
+import math
 
 import segmentation_models_pytorch as smp
 import torch
@@ -279,6 +280,86 @@ def init_experts_from_single(model: ManipulationSegmenter, checkpoint: dict,
     # Validate every tensor before copying; load_state_dict keeps independent head storage.
     model.load_state_dict(expanded, strict=True)
     return source
+
+
+@torch.no_grad()
+def init_roi_from_576(model: ManipulationSegmenter, checkpoint: dict, target_args: dict,
+                      manifest_sha256: str, history: list) -> dict:
+    """Transfer one completed EMA576 to fixed ROI448/384, resizing only its 22 bias tables."""
+    fixed = "2cda35ff539da10f9ef57c195f7ed0e5d2679105117c504d65904634d82ff329"
+    if manifest_sha256 != fixed or checkpoint.get("manifest_sha256") != fixed:
+        raise ValueError("ROI transfer requires the exact frozen final manifest")
+    saved = checkpoint.get("args", {})
+    common = dict(encoder="tu-maxvit_tiny_tf_512.in1k", decoder="unet", num_experts=1,
+                  no_forensic_stem=False, encoder_normalization=True, forensic_fusion=True,
+                  positive_only_dice=True, prepared_index=True, native_val=True)
+    for args in (saved, target_args):
+        widths = args.get("decoder_channels") if isinstance(args, dict) else None
+        if (not isinstance(args, dict)
+                or any(type(args.get(key)) is not type(value) or args[key] != value for key, value in common.items())
+                or not isinstance(widths, (tuple, list)) or tuple(widths) != (64, 32, 16, 8, 8)
+                or any(type(width) is not int for width in widths)
+                or args.get("v5_core_loss", False) is not False or args.get("limit_train") or args.get("limit_val")):
+            raise ValueError("ROI transfer requires single normalized fusion MaxViT/slim64 positive-Dice native runs")
+    if (type(saved.get("size")) is not int or saved["size"] != 576
+            or type(saved.get("epochs")) is not int or saved["epochs"] != 16
+            or saved.get("encoder_weights") != "imagenet" or saved.get("native_crop", False) is not False
+            or saved.get("roi_warm_start", False) is not False or saved.get("roi_policy") is not None
+            or saved.get("init_from") or saved.get("init_from_ema", False)
+            or checkpoint.get("initialization") is not None or checkpoint.get("posthoc") is not None
+            or "roi_coarse" in checkpoint):
+        raise ValueError("ROI parent must be the cold ImageNet single576 sixteen-epoch run, without ROI/warm/v5")
+    size = target_args.get("size")
+    if (type(size) is not int or size not in (448, 384)
+            or target_args.get("native_crop", False) is not (size == 384)
+            or type(target_args.get("epochs")) is not int or target_args["epochs"] != 6
+            or target_args.get("roi_warm_start") is not True or target_args.get("encoder_weights") != "none"
+            or model.num_experts != 1 or not model.encoder_normalization or not model.forensic_fusion):
+        raise ValueError("ROI target must be warm single A448 or native-crop B384, six epochs and encoder_weights=none")
+    epoch, best = checkpoint.get("epoch"), checkpoint.get("best", {})
+    if (not isinstance(history, list) or len(history) != 16
+            or any(not isinstance(row, dict) or type(row.get("epoch")) is not int or row["epoch"] != i
+                   or type(row.get("aic")) not in (int, float) or not math.isfinite(row["aic"])
+                   or not 0 <= row["aic"] <= 1 for i, row in enumerate(history, 1))
+            or type(epoch) is not int or not 1 <= epoch <= 16
+            or not isinstance(best, dict)
+            or any(type(best.get(key)) not in (int, float) or not math.isfinite(best[key]) or not 0 <= best[key] <= 1
+                   for key in ("aic", "threshold", "cls_threshold", "min_area"))
+            or any(key in best for key in ("threshold_expert0", "threshold_expert1"))
+            or max(history, key=lambda row: row["aic"])["epoch"] != epoch
+            or history[epoch - 1]["aic"] != best["aic"]):
+        raise ValueError("ROI parent requires complete adjacent history1..16 and its actual best validation EMA")
+    state, target = checkpoint.get("ema"), model.state_dict()
+    if not isinstance(state, dict) or not state or set(state) != set(target):
+        raise ValueError("ROI transfer requires EMA with exactly the target state keys")
+    bias_heads = {f"net.encoder.model.stages_{stage}.blocks.{block}.attn_{kind}.attn.rel_pos.relative_position_bias_table": heads
+                  for stage, (depth, heads) in enumerate(zip((2, 2, 5, 2), (2, 4, 8, 16)))
+                  for block in range(depth) for kind in ("block", "grid")}
+    if {key for key in state if key.endswith("relative_position_bias_table")} != set(bias_heads):
+        raise ValueError("ROI transfer requires exactly the 22 known encoder relative-position tables")
+    from timm.layers.pos_embed_rel import resize_rel_pos_bias_table
+    transferred = {}
+    for key, destination in target.items():
+        value = state[key]
+        if (not isinstance(value, torch.Tensor) or value.is_meta or destination.is_meta
+                or value.dtype != destination.dtype or value.layout != destination.layout
+                or value.layout != torch.strided or not torch.isfinite(value).all().item()):
+            raise ValueError(f"Invalid ROI transfer tensor dtype/layout/finite values: {key}")
+        if key in bias_heads:
+            heads, window = bias_heads[key], size // 32
+            if value.shape != (heads, 35, 35) or destination.shape != (heads, 2 * window - 1, 2 * window - 1):
+                raise ValueError(f"ROI bias geometry must be 35x35 to fixed27x27/23x23: {key}")
+            # timm1.0.15's TF branch returns flattened heads; its checkpoint filter also restores this shape.
+            value = resize_rel_pos_bias_table(value.detach().cpu().clone(), (window, window), destination.shape)
+            value = value.reshape(destination.shape)
+            if value.dtype != destination.dtype or not torch.isfinite(value).all().item():
+                raise ValueError(f"Invalid resized ROI bias: {key}")
+        elif value.shape != destination.shape:
+            raise ValueError(f"Only ROI relative-position bias shapes may change: {key}")
+        transferred[key] = value
+    model.load_state_dict(transferred, strict=True)
+    return dict(recipe="maxvit576_ema_to_roi", parent_epoch=epoch, parent_epochs=16, source_state="ema",
+                source_size=576, target_size=size, resized_bias_tables=22, manifest_sha256=fixed)
 
 
 class ModelEma:

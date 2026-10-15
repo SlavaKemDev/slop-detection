@@ -168,3 +168,47 @@ parent. Completed-run metrics were checked against local training histories.
 The exact NaN origin remains unproven. Submission
 export remains once per completed experiment, from its best VAL checkpoint;
 diagnostic steps and intermediate epochs do not trigger ZIP creation.
+
+## Extended 128-step TRAIN diagnostic and finite-norm fallback
+
+The original four-step test was extended to 128 batches, batch8/BF16 on the
+same protected epoch6 checkpoint and manifest. Each case stopped at its first
+failure, without exporting or modifying model checkpoints. The JSON is saved
+locally at `artifacts/final-metrics/moe-resume-diagnostic-b8-128/diagnostic.json`
+and in [Comet](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/37263396cfb74cb4941c51f8f99d871f).
+
+| Independent case | Successful steps | First failing step | Evidence |
+|---|---:|---:|---|
+| Raw + restored Adam | 90 | 91 | 29 named parameter gradients contain NaN/Inf; loss remains finite |
+| Raw + fresh moments | 58 | 59 | Every gradient element passes `isfinite`; FP32 total L2 norm is nonfinite |
+| EMA + fresh moments | 10 | 11 | Every gradient element passes `isfinite`; FP32 total L2 norm is nonfinite |
+
+Thus a nonfinite total norm alone was insufficient to distinguish two
+mechanisms. The new `clip_gradients` helper leaves ordinary Torch clipping
+unchanged. Only when its nonfinite-norm exception occurs over **entirely finite**
+gradient tensors, it recomputes the global L2 norm in FP64 and clips with that
+finite norm. True NaN/Inf still raises before Adam/scheduler/EMA. This repairs
+overflow of the norm reduction; it does **not** establish a remedy for the
+29 invalid gradients in the restored-optimizer case. Synthetic CPU tests cover
+normal-path bit equality, nonzero correctly clipped gradients around `1e20`,
+NaN/Inf protection, and unchanged enabled-GradScaler skip/backoff.
+
+A diagnostic-only policy then cast BatchNorm module inputs to FP32 and restored
+their output dtype. All three batch8 cases failed on the **first forward with
+CUDA OOM**, before any update. Peak allocation reached the 24 GB device limit;
+there are no successful stability observations for this policy. Saved JSON:
+`artifacts/final-metrics/moe-resume-diagnostic-b8-bn32-128/diagnostic.json`,
+[Comet](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/86f05d7da28542d48f91241d11a04b43).
+Do not report it as a fix or deploy it. For `BatchNormAct2d`, these hooks also
+change the fused activation/dropout arithmetic and can change the CUDA backend;
+even a successful future test would identify a module policy, not one isolated
+kernel fault.
+
+Separately, the MaxViT@512 pilot from ImageNet completed epoch1 with AIC
+0.37220012347003567, then stopped at a nonfinite total gradient norm during
+epoch2, after the step821 log. Its checkpoint remains epoch1; it did not finish
+the planned ten epochs. This pilot predates the finite-norm fallback and did
+not record individual-gradient finiteness, so its failure cannot be assigned
+to either of the two mechanisms above. Its aborted-attempt best-epoch
+predictions were preserved and validated; no losing model weights were
+downloaded to the Mac.

@@ -37,7 +37,8 @@ def main() -> None:
     args = p.parse_args()
 
     policy = json.loads(Path(args.policy_json).read_text())[args.policy]
-    gate = {"A_only": "A", "roi_gateA": "A", "roi_gateB": "B", "roi_gateAB": "AB"}[args.policy]
+    base_policy = args.policy.removesuffix("_safe")
+    gate = {"A_only": "A", "roi_gateA": "A", "roi_gateB": "B", "roi_gateAB": "AB"}[base_policy]
     model_a, size_a, gf_a, saved = load_segmenter(args.a)
     model_b, size_b, gf_b, _ = load_segmenter(args.b)
     if gf_a + gf_b >= 100.0:
@@ -56,7 +57,7 @@ def main() -> None:
     for i, rel in enumerate(rows):
         img = np.asarray(Image.open(io.BytesIO(source.read(args.path_prefix + rel))).convert("RGB"))
         pa, roi, cls_a, cls_b = roi_predict(img, model_a, size_a, model_b, size_b, interp)
-        prob = pa if args.policy == "A_only" else roi
+        prob = pa if base_policy == "A_only" else roi
         mask = prob >= policy["mask_t"]
         if gate_score(gate, cls_a, cls_b) < policy["cls_t"]:
             mask[:] = False

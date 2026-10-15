@@ -22,6 +22,25 @@ GPU свободна, калибровки/JPEG-аудит вслед за ROI �
 `artifacts/final-metrics/roi-failure-epoch1-preflight.json`, без B weights/RGB.
 Это проверка сохранённого состояния, не воспроизведение неудачного backward.
 
+TRAIN-only диагностика из защищённого last1 завершилась 15 октября в17:00:31 UTC:
+raw/restored Adam, raw/fresh Adam и EMA/fresh Adam прошли **по64 шага**
+с native crop384, batch8 и исходным BF16/NHWC без нечисловых значений.
+Новый loader не восстанавливает RNG прерванных persistent workers, поэтому
+редкий epoch2 сбой этим не опровергнут. Failure capture не возник; сравнения
+FP32/NCHW/FP32-BN на том же проблемном batch не выполнялись, оснований менять
+precision пока нет. JSON сохранён в
+`artifacts/final-metrics/roi384-e1-capture64-diagnostic.json`,
+[Comet диагностики](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/58ec8d7d418d44bc92c7696dee110d27).
+
+Продолжение использует неизменённые BF16, fold, model/EMA/Adam/scheduler из
+immutable `recovery-epoch1/last.pth`. Опциональный `--capture-training-failure`
+до forward копирует только persistent buffers и RNG; при ошибке clipping до
+optimizer step сохраняет на сервере materialized TRAIN batch и параметры с
+pre-forward buffers. Состояние совместимо с диагностическим replay; source
+checkpoint args/SHA и runtime epoch/args записываются отдельно. Capture не
+публикуется в Comet и не переносится на Mac. По умолчанию путь обучения прежний.
+Это сбор доказательств при повторении ошибки, не установленное исправление.
+
 | A448, native stage2 VAL | Значение |
 |---|---:|
 | AIC, best/last6 | **0.7721093067698639** |

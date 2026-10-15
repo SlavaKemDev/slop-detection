@@ -13,6 +13,7 @@ import os
 import random
 import time
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -31,6 +32,44 @@ def tqdm(*args, **kwargs):
 
 EPS = 1e-6
 FPR_AREA_THRESHOLD = 0.01
+
+
+def make_training_failure_capture(path, train_index, metadata, device):
+    """Capture a clipping failure before optimizer updates, retaining pre-forward buffers/RNG."""
+    path = Path(path)
+    partial = path.with_suffix(".partial")
+    if path.exists() or partial.exists():
+        raise FileExistsError("Preserve the existing materialized failure capture")
+
+    def begin(model, batch, step):
+        ids = batch["index"].tolist()
+        if (not ids or any(type(i) is not int or not 0 <= i < len(train_index) for i in ids)
+                or not train_index.iloc[ids].split.eq("train").all()):
+            raise ValueError("Failure capture requires fixed TRAIN row indices")
+        state_keys = model.state_dict().keys()
+        buffers = {name: value.detach().cpu().clone() for name, value in model.named_buffers() if name in state_keys}
+        rng = dict(torch=torch.get_rng_state(), cuda=torch.cuda.get_rng_state_all() if device.startswith("cuda") else [],
+                   python=random.getstate(), numpy=np.random.get_state(),
+                   cudnn_deterministic=torch.backends.cudnn.deterministic, cudnn_benchmark=torch.backends.cudnn.benchmark,
+                   cudnn_tf32=torch.backends.cudnn.allow_tf32, matmul_tf32=torch.backends.cuda.matmul.allow_tf32)
+
+        def save(error):
+            state = {name: value.detach().cpu().clone() for name, value in model.state_dict().items()}
+            state.update(buffers)
+            capture = dict(model=state, rng=rng,
+                batch={name: value.detach().cpu().clone() for name, value in batch.items() if torch.is_tensor(value)},
+                metadata={**metadata, "train_indices": ids, "img_path": train_index.iloc[ids].img_path.tolist(),
+                          "step": step + 1, "failure_stage": "backward", "error": f"{type(error).__name__}: {error}",
+                          "nonfinite": [name for name, value in model.named_parameters()
+                                        if value.grad is not None and not torch.isfinite(value.grad).all()]})
+            # Exclusive creation/publication preserves earlier evidence even if the destination appears concurrently.
+            with partial.open("xb") as stream:
+                torch.save(capture, stream)
+            os.link(partial, path)
+            partial.unlink()
+            print(f"Training failure capture saved: {path}", flush=True)
+        return save
+    return begin
 
 
 @torch.no_grad()
@@ -395,6 +434,7 @@ def train_one_epoch(
     log_every: int = 20,
     channels_last: bool = False,
     router_weight: float = 0.2,
+    failure_capture=None,
 ) -> dict[str, float]:
     """Одна эпоха обучения."""
     model.train()
@@ -424,6 +464,7 @@ def train_one_epoch(
         labels = batch["label"].to(device, non_blocking=True)
 
         optimizer.zero_grad(set_to_none=True)
+        capture = failure_capture(model, batch, step) if failure_capture is not None else None
         t0 = time.time()
         with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype,
                             enabled=device.startswith("cuda")):
@@ -454,7 +495,15 @@ def train_one_epoch(
         if grad_clip:
             scaler.unscale_(optimizer)
             # FP16 GradScaler handles overflow by skipping the optimizer step itself.
-            clip_gradients(model.parameters(), grad_clip, error_if_nonfinite=not scaler.is_enabled())
+            try:
+                clip_gradients(model.parameters(), grad_clip, error_if_nonfinite=not scaler.is_enabled())
+            except RuntimeError as error:
+                if capture is not None:
+                    try:
+                        capture(error)
+                    except Exception as capture_error:
+                        error.add_note(f"Failure capture could not be saved: {type(capture_error).__name__}: {capture_error}")
+                raise
         scaler.step(optimizer)
         scaler.update()
         if scheduler is not None:

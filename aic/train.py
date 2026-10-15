@@ -23,6 +23,7 @@ from .engine import (
     aic_from_stats,
     collect_val_stats,
     memory_report,
+    make_training_failure_capture,
     cosine_scheduler_with_warmup,
     seed_worker,
     set_seed,
@@ -106,6 +107,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--hf-repo", default=None, help="куда выгружать чекпоинты")
     p.add_argument("--resume", default=None,
                    help="продолжить прогон с чекпоинта: веса, оптимизатор, номер эпохи")
+    p.add_argument("--capture-training-failure", action="store_true",
+                   help="save a materialized TRAIN batch if resumed gradient clipping fails; server only")
     p.add_argument("--init-from", default=None,
                    help="взять только веса и учить заново по новому расписанию")
     p.add_argument("--init-from-ema", action="store_true",
@@ -183,6 +186,8 @@ def _check_roi_coarse(model, payload, source_path):
 def main() -> None:
     args = parse_args()
     validate_encoder_lr_scale(args.encoder_lr_scale)
+    if args.capture_training_failure and (not args.resume or not args.prepared_index or args.limit_train or args.limit_val):
+        raise ValueError("--capture-training-failure requires full prepared-index resume without limits")
     if args.roi_warm_start:
         _validate_pair_architecture(vars(args), args.size, args.native_crop)
         if (args.encoder_weights.lower() != "none" or not args.prepared_index or not args.native_val
@@ -485,13 +490,25 @@ def main() -> None:
               flush=True)
         return
 
+    failure_metadata = None
+    if args.capture_training_failure:
+        failure_metadata = dict(checkpoint_sha256=_file_sha256(args.resume), manifest_sha256=split_hash,
+            model_args=ckpt["args"], amp_dtype=str(amp_dtype).split(".")[-1], fp32_batchnorm=False,
+            case="production_resume", source_state="model", checkpoint_epoch=ckpt["epoch"],
+            runtime_training_args=vars(args).copy())
+
     for epoch in range(start_epoch, args.epochs + 1):
         t0 = time.time()
+        capture_options = {}
+        if failure_metadata is not None:
+            capture_options["failure_capture"] = make_training_failure_capture(
+                out_dir / "failure_capture.pth", train_idx, {**failure_metadata, "epoch": epoch}, device)
         losses = train_one_epoch(
             model, train_loader, criterion, optimizer, scheduler,
             device, scaler, ema, amp_dtype,
             channels_last=args.channels_last,
             router_weight=args.router_weight,
+            **capture_options,
         )
 
         eval_model = ema.module if ema is not None else model

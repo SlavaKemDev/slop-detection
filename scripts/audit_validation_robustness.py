@@ -3,6 +3,7 @@
 Run through scripts/run_comet.sh after review; no training, downloads or test access.
 """
 import argparse
+from dataclasses import replace
 import io
 import json
 import os
@@ -16,7 +17,9 @@ from torch.utils.data import DataLoader
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aic.data import DatasetConfig, ManipulationDataset
-from aic.engine import aic_from_stats, collect_val_stats, seed_worker, set_seed, suppressed_by_gates
+from aic.engine import (aic_from_stats, collect_val_stats, expert_mask_thresholds,
+                        seed_worker, set_seed, suppressed_by_gates)
+from aic.model import mean_experts_enabled
 from aic.roi import (ROI_MANIFEST_SHA256, infer_native_roi, infer_native_roi_pair,
                      load_roi_coarse, roi_enabled, validate_roi_bundle)
 from aic.sources import make_source
@@ -56,10 +59,13 @@ def main():
     keep_small = saved.get("keep_small_masks", False)
     if type(keep_small) is not bool:
         raise ValueError("keep_small_masks must be a bool")
+    expert_thresholds = expert_mask_thresholds(best, saved.get("num_experts", 1))
+    if expert_thresholds is not None and (mean_experts_enabled(saved, best) or roi_enabled(saved)
+                                          or "roi_coarse" in checkpoint):
+        raise ValueError("Paired expert thresholds require hard RGB routing without mean/ROI")
     if (checkpoint.get("manifest_sha256") != ROI_MANIFEST_SHA256 or not saved.get("prepared_index")
-            or not saved.get("native_val") or saved.get("limit_train") or saved.get("limit_val")
-            or any(key in best for key in ("threshold_expert0", "threshold_expert1"))):
-        raise ValueError("Require the fixed untruncated native stage2 fold and one saved mask threshold")
+            or not saved.get("native_val") or saved.get("limit_train") or saved.get("limit_val")):
+        raise ValueError("Require the fixed untruncated native stage2 fold")
     if any(type(best.get(key)) not in (int, float) or not np.isfinite(best[key]) or not 0 <= best[key] <= 1
            for key in ("aic", "threshold", "cls_threshold", "min_area")):
         raise ValueError("Invalid frozen validation gates/score")
@@ -79,6 +85,10 @@ def main():
         keep_small_masks=keep_small, stage2_val_rows=len(val), scenes=int(val["group"].nunique()),
         regimes=dict(REGIMES), test_accessed=False, thresholds_tuned=False,
         roi_policy=saved.get("roi_policy"), num_experts=saved.get("num_experts", 1))
+    if expert_thresholds is not None:
+        metadata.update(threshold_expert0=expert_thresholds[0], threshold_expert1=expert_thresholds[1],
+                        mask_threshold_semantics="saved pair selected by each regime's predicted RGB route; no GT routing")
+    thresholds = np.unique(expert_thresholds) if expert_thresholds is not None else np.array([best["threshold"]])
     set_seed(saved["seed"])
     torch.multiprocessing.set_sharing_strategy("file_system")
     model = frozen_model(checkpoint, checkpoint[metadata["source_state"]], "cuda")
@@ -105,21 +115,40 @@ def main():
             source = ValidationJpegSource(base, val["img_path"], quality)
             dataset = ManipulationDataset(val, source, masks, DatasetConfig(size=saved["size"], train=False, seed=saved["seed"]))
             loader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=4, pin_memory=True, worker_init_fn=seed_worker)
-            stats = collect_val_stats(model, loader, "cuda", np.array([best["threshold"]]),
-                torch.bfloat16 if checkpoint.get("amp_dtype") == "bfloat16" else torch.float16,
-                desc=name, kind=val["kind"].to_numpy(), channels_last=saved.get("channels_last", False),
-                native_masks=True, **native)
-            if (stats.dice.shape != (len(val), 1) or stats.area.shape != (len(val), 1)
-                    or stats.cls_prob.shape != (len(val),) or not np.array_equal(stats.thresholds, [best["threshold"]])
+            captured, hook = [], None
+            if expert_thresholds is not None:
+                hook = model.router.register_forward_hook(
+                    lambda module, inputs, output: captured.append(output.detach().argmax(1).cpu().numpy()))
+            try:
+                stats = collect_val_stats(model, loader, "cuda", thresholds,
+                    torch.bfloat16 if checkpoint.get("amp_dtype") == "bfloat16" else torch.float16,
+                    desc=name, kind=val["kind"].to_numpy(), channels_last=saved.get("channels_last", False),
+                    native_masks=True, **native)
+            finally:
+                if hook is not None:
+                    hook.remove()
+            if (stats.dice.shape != (len(val), len(thresholds)) or stats.area.shape != stats.dice.shape
+                    or stats.cls_prob.shape != (len(val),) or not np.array_equal(stats.thresholds, thresholds)
                     or not np.array_equal(stats.label, val["label"])
                     or any(not np.isfinite(value).all() for value in (stats.dice, stats.area, stats.cls_prob))):
                 raise ValueError("Audit statistics differ from the native fixed validation rows")
-            metrics = aic_from_stats(stats, 0, best["cls_threshold"], best["min_area"], None, keep_small_masks=keep_small)
-            suppressed = suppressed_by_gates(stats.cls_prob, stats.area[:, 0], best["cls_threshold"], best["min_area"], keep_small)
+            selected, extra = stats, {}
+            if expert_thresholds is not None:
+                routes = np.concatenate(captured) if captured else np.array([], dtype=np.int64)
+                if (routes.shape != (len(val),) or not np.issubdtype(routes.dtype, np.integer)
+                        or not np.isin(routes, (0, 1)).all()):
+                    raise ValueError("RGB router predictions must align with all 2353 validation rows")
+                chosen = np.where(routes == 0, expert_thresholds[0], expert_thresholds[1])
+                rows, cols = np.arange(len(val)), np.searchsorted(thresholds, chosen)
+                selected = replace(stats, thresholds=np.array([expert_thresholds[0]]),
+                    dice=stats.dice[rows, cols][:, None], area=stats.area[rows, cols][:, None])
+                extra = dict(rgb_routes=routes, selected_mask_threshold=chosen)
+            metrics = aic_from_stats(selected, 0, best["cls_threshold"], best["min_area"], None, keep_small_masks=keep_small)
+            suppressed = suppressed_by_gates(selected.cls_prob, selected.area[:, 0], best["cls_threshold"], best["min_area"], keep_small)
             np.savez_compressed(args.out/(name+".npz"), thresholds=stats.thresholds, dice=stats.dice, area=stats.area,
-                cls_prob=stats.cls_prob, label=stats.label, gated_dice=np.where(suppressed, 0., stats.dice[:, 0]),
-                gated_area=np.where(suppressed, 0., stats.area[:, 0]), group=val["group"].to_numpy(dtype=str),
-                source=val["source"].to_numpy(dtype=str), img_path=val["img_path"].to_numpy(dtype=str))
+                cls_prob=stats.cls_prob, label=stats.label, gated_dice=np.where(suppressed, 0., selected.dice[:, 0]),
+                gated_area=np.where(suppressed, 0., selected.area[:, 0]), group=val["group"].to_numpy(dtype=str),
+                source=val["source"].to_numpy(dtype=str), img_path=val["img_path"].to_numpy(dtype=str), **extra)
             record = dict(regime=name, jpeg_quality=quality, **metrics, delta_aic_from_saved=metrics["aic"]-best["aic"])
             report["results"].append(record)
             if name == "original":

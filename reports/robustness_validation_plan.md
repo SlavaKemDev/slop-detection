@@ -30,14 +30,19 @@ tiny CPU fixtures, mocked model/collector и SDK без авторизации.
 `2cda35ff539da10f9ef57c195f7ed0e5d2679105117c504d65904634d82ff329`:
 все2353 stage2 VAL rows, прежний порядок/scene groups, полная native GT.
 `final_validation` проверяет фактический SHA и отсутствие group/image split
-leakage. Неполные/non-native runs и парные expert thresholds отклоняются.
+leakage. Неполные/non-native runs отклоняются. Поддерживаются также сохранённые
+парные пороги двух hard-routed экспертов; неполные пары и сочетание с mean/ROI
+отклоняются до создания модели и Comet.
 
 Из checkpoint выбирается EMA, если она есть, иначе frozen `model`.
 Architecture, input size, widths, normalization, fusion, channels-last и
-AMP precision восстанавливаются existing `frozen_model`. Одна mask threshold,
+AMP precision восстанавливаются existing `frozen_model`. Mask threshold(s),
 class threshold, min-area и optional `keep_small_masks` остаются сохранёнными.
 Никакой threshold grid, выбора новой эпохи/модели или экспорта policy нет.
 MoE использует штатный hard RGB router, без GT/source routes.
+При парных порогах forward hook сохраняет фактический RGB route отдельно
+в каждом режиме, в том числе после JPEG. Dice/area выбираются построчно по
+сохранённому порогу выбранной головы, затем применяются неизменные gates.
 
 Для dual ROI замороженная embedded A загружается один раз; native callback
 сохраняет existing A448+B384 два forward и global classification A.
@@ -73,21 +78,25 @@ RGB из model input, не исходное native RGB. Train label пересч
 
 ## Артефакты и проверка
 
-Для каждого режима сохраняется pickle-free NPZ: raw Dice/area по единственному
-mask threshold, classification probability, labels, group/source/img_path,
+Для каждого режима сохраняется pickle-free NPZ: raw Dice/area по сохранённым
+уникальным mask thresholds, classification probability, labels, group/source/img_path,
 а также gated Dice/area после сохранённых gates. Поэтому paired differences
 можно анализировать позже без повторных GPU forward. `summary.json` содержит
 фиксированные gates, checkpoint SHA/source state, manifest, quality, число
 rows/scenes и метрики; рядом `comet.json` и `split.json`.
+Для парной policy NPZ дополнительно содержит RGB routes и фактический порог
+каждой строки; raw two-column stats не подменяются одной условной threshold.
 
 Comet project — `aiijc26-slava-stage2-eda-moe`, имя — parent folder плюс
 `-robustness-audit`. Auto code/environment/console/metric/parameter logging
 отключено; явно логируются только audit metadata, метрики и артефакты.
 
-Пять synthetic tests проверяют native RGB geometry и изменение JPEG bytes,
+Семь synthetic tests проверяют native RGB geometry и изменение JPEG bytes,
 whitelist и byte-exact masks/nonimages, все fixed gates с обоими значениями
-keep-small flag, EMA/frozen-model selection, scalar-threshold reject,
+keep-small flag, EMA/frozen-model selection, malformed/mean/ROI pair reject,
 pickle-free exports, Comet без auth, original-replay abort до JPEG, один
-shared frozen A и ровно два ROI calls с global class A. Они прошли локально.
+shared frozen A и ровно два ROI calls с global class A. Новые fixtures проверяют
+RGB routes, отличающиеся от GT family, выбор площади до gating и удаление hook
+при original-replay abort. Они прошли локально; независимое review чистое.
 Оценок robustness пока нет; GPU запуск возможен только отдельным решением
 root после текущего обучения, в прежних лимитах времени и бюджета.

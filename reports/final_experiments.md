@@ -1,17 +1,79 @@
 # Финальные эксперименты: slava-stage2-eda-moe
 
-Статус на 15 октября 2026, 14:54 UTC: текущий выбор среди завершённых run
-по прежней stage2 VAL — **`maxvit-576-fusion-posdice-warm-control`**.
-Все 6 эпох завершены, лучшая EMA epoch5: AIC **0.8564160487103016**,
-Dice **0.7771397460192603**, FPR **0.046296296296296294**,
-mask/class/min-area **0.9/0/0**. Last6 AIC **0.8533486575541045**.
+Статус на 15 октября 2026, 15:57 UTC: текущий выбор по прежней stage2
+VAL — **`maxvit-576-fusion-posdice-warm-moe-small-mask-gate`**:
+AIC **0.8779924549775528**, Dice **0.782519207533482**, FPR **0**,
+mask/class/min-area **0.5/0.99/0**, `keep_small_masks=True`.
+[Comet выбранной политики](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/a55a0ace72854bc1bd25ef5e08b76c12).
+
+Это frozen-инференс EMA6 завершённого 6/6 MoE, а не новая обученная эпоха:
+`epoch=6` — anchor родителя. В экспортированном `best.pth` веса EMA находятся
+в `model`, `ema=None`, optimizer отсутствует. Выбор использует только VAL.
+Class gate сохраняет candidate mask строго меньше 1% изображения; min-area
+остаётся общим. RGB-router выбирает одну из двух decoder-голов без GT.
+Strict профиль выбранной головы с общими encoder/router/forensic:
+**93.005327936 GFLOPs**; H100 latency по просьбе пользователя не измерялась.
+
+На Mac проверены frozen checkpoint и best/last обученного родителя:
+source/local SHA и bytes, CPU mmap metadata и атомарное сохранение без partial.
+Все **692 tensors** frozen `model` точно равны `ema` родительского best
+(`torch.equal` для каждого tensor).
+Веса находятся в `artifacts/experiments/<run>/checkpoints/`:
+
+| Run / файл | Bytes | SHA256 |
+|---|---:|---|
+| `maxvit-576-fusion-posdice-warm-moe/best.pth` | 504610102 | `88acdb07116cedd83ba80b3243bc0fdd48a2ee97e77deb8c242e884cb93bf729` |
+| `maxvit-576-fusion-posdice-warm-moe/last.pth` | 504610102 | `ef80e208a4be87d42b6271148104c19fa32b26a7f6d76991b7e77b784e3d9698` |
+| `maxvit-576-fusion-posdice-warm-moe-small-mask-gate/best.pth` | 126278498 | `7bf6f133852e5ffaca41262d7760dceb0a6c5d8bc5488417b7e663057f1cdf60` |
+
+Отдельного policy-last нет: last6 сохранён у обученного родителя. Proof:
+`checkpoint_verification.json` в обеих папках и
+`frozen_parent_state_verification.json` у выбранной политики.
+Её ZIP **2 998 699 bytes**, SHA256
+`01628148493feaab9b089937feb6f33b5c7cc02b6c988a0fda990ee2f87a5d57`,
+сохранён в `artifacts/experiments/maxvit-576-fusion-posdice-warm-moe-small-mask-gate/`.
+
+## Четыре завершённые frozen small-mask политики
+
+Один заранее фиксированный native VAL grid: 23 mask thresholds ×13 class
+thresholds, min-area0. Обучение не повторялось; экспорт сохраняет EMA каждого
+завершённого родителя. Во всех четырёх проходах исходная политика воспроизвелась
+с **replay delta AIC=0**. В таблице `AIC / Dice / FPR`; gates — mask/class/min-area.
+
+| Родитель | Старые AIC / Dice / FPR | Старые gates | Новые AIC / Dice / FPR | Новые gates |
+|---|---|---|---|---|
+| [Base16](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/cabb0b1f152c48c79c3b924c0cba5222) | 0.8489271397 / 0.767898 / 0.050926 | 0.95/0/0 | 0.8717353124 / 0.784064 / 0.018519 | 0.6/0.9/0 |
+| [Warm v5-core6](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/c2a4c664b475466d852ee03406f2299e) | 0.8543721599 / 0.759184 / 0.023148 | 0.65/0.6/0 | 0.8773247191 / 0.784310 / 0.004630 | 0.55/0.99/0 |
+| [Warm control6](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/cd32ca871da74e1d929eb99e60738a11) | 0.8564160487 / 0.777140 / 0.046296 | 0.9/0/0 | 0.8690554839 / 0.779739 / 0.018519 | 0.5/0.99/0 |
+| [Warm MoE6](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/a55a0ace72854bc1bd25ef5e08b76c12) | 0.8519618780 / 0.785610 / 0.069444 | 0.9/0/0 | **0.8779924550 / 0.782519 / 0** | 0.5/0.99/0 |
+
+Для каждой политики сохранены `summary.json`, `best.json`, `validation_stats.npz`,
+Comet/split, один ZIP и его sidecars в `artifacts/experiments/<parent>-small-mask-gate/`.
+Source/local SHA/size и CSV coverage/order, все 1890 PNG L, только 0/255, и native sizes
+проверены. Каждый NPZ содержит 2353×23 конечных значений; пути, группы и labels
+точно совпадают с fixed manifest. Независимый NumPy replay проверил старую,
+новую при старых gates, выбранную и каждую threshold-политику;
+`validation_npz_verification.json` хранит proof без test learning.
+
+Прирост MoE над v5-core после калибровки — лишь **0.000667736 AIC**;
+парный scene-bootstrap 95% CI **[−0.005609, +0.006914]** включает ноль.
+[Диагностика калибровки](validation_calibration_diagnostics.md) также показывает
+ограничения threshold crossfit. FPR0 относится к 432 clean VAL rows этих
+156 сцен и не доказывает нулевой FPR на новых данных. Общий holdout, подбор
+checkpoint/thresholds и surrogate negatives
+сохраняют неопределённость; систематический разрыв с внешним score не устранён
+этими числами. [Мотивация правила малых масок](small_mask_class_gate.md).
+
+## Завершённый single-head control: 6/6
+
+`maxvit-576-fusion-posdice-warm-control`: лучшая EMA epoch5,
+AIC **0.8564160487103016**, Dice **0.7771397460192603**,
+FPR **0.046296296296296294**, mask/class/min-area **0.9/0/0**.
+Last6 AIC **0.8533486575541045**.
 [Comet control](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/ae236f03b67a46f5a96e656591bf705a).
 
-На Mac сохранены 9 файлов источника (включая ZIP), проверки коллектора и оба checkpoint в
-`artifacts/experiments/maxvit-576-fusion-posdice-warm-control/`.
-Все source/local SHA и размеры, CPU mmap metadata, best5 и полная history1..6
-проверены. ZIP прошёл coverage/order CSV и 1890 native PNG L/0–255;
-`checkpoint_verification.json` подтверждает best/last без оставшихся partial:
+На Mac сохранены и проверены ZIP/метаданные и оба checkpoint в
+`artifacts/experiments/maxvit-576-fusion-posdice-warm-control/`:
 
 | Файл | Bytes | SHA256 |
 |---|---:|---|
@@ -22,9 +84,7 @@ mask/class/min-area **0.9/0/0**. Last6 AIC **0.8533486575541045**.
 Контроль независимо начал с той же base EMA12/eec0137… и initial delta0,
 6×16 000, LR3e-5 всех параметров, seed42, EMA0.99. Это исходный BCE +
 positive-only Dice, `v5_core_loss=False`; архитектура и инференс прежние.
-Выбор сделан на VAL, не по test или leaderboard; MoE и следующие политики
-ещё могут изменить текущий рекорд. Один seed не доказывает причинный эффект
-отдельных компонентов loss.
+Один seed не доказывает причинный эффект отдельных компонентов loss.
 
 ## Завершённый v5-core: 6/6
 
@@ -42,15 +102,6 @@ best5 495431374 bytes SHA256
 last6 495432014 bytes SHA256
 `e858d86da9661fd0d52596d5e8e8c41ab5009509cde8afa4d9039ab9f316bd72`.
 `v5_core_loss` меняет только train criterion, не архитектуру/инференс.
-
-Проверено [новое правило class gate для маленьких масок](small_mask_class_gate.md):
-при фиксированных gates сохранение candidate area<1% не уменьшает ни один
-positive Dice и не меняет negative false-alarm bits. На cached base16 VAL
-с пятью mask thresholds AIC вырос0.848927→0.861921; это не результат v5-core
-и ещё не новый готовый submission. Реализация opt-in для frozen single/MoE2/
-dual-ROI прошла188 CPU tests:184 PASS/4 CUDA skip и независимый review.
-После трёх warm run планируется native-калибровка четырёх завершённых
-best с23 thresholds и по одному ZIP, затем обучаемый ROI.
 
 ## Завершённый parent base16 и его threshold-tail
 
@@ -92,25 +143,29 @@ Tail ZIP 3079008 bytes, SHA256
 не извлекались признаки/распределения test для выбора параметров.
 Raw source bundle `artifacts/releases/maxvit-576-fusion-posdice/` из commit
 `1126980` остаётся замороженным релизом этого completed base; он не объявлен
-релизом текущего control выбора. Raw best/last остаются сохранены на Mac.
+релизом текущей MoE-политики. Raw best/last остаются сохранены на Mac.
 
-## Выполняющиеся warm follow-ups и ожидающий ROI
+## Завершённые matched warm follow-ups и обучаемый ROI
 
-[Три matched warm run](maxvit_loss_recipe.md) запущены около 13:03 UTC,
-лог `/workspace/maxvit-warm-followups.log`. Порядок **v5-core → общий
-single-head control → family MoE2**; каждый независимо начинает с той же
-base EMA12, seed42, 6×16 000, LR3e-5 всех параметров и EMA0.99.
-V5-core завершён; initial AIC точно повторила base 0.8489271396621427,
-delta0. Control также завершил 6 эпох от той же base EMA12/eec0137… с
-initial delta0; его best5 сейчас выше v5-core по этой VAL. MoE выполняется;
-его завершённых результатов ещё нет.
-[MoE-рецепт](maxvit_moe_recipe.md).
+[Три matched warm run](maxvit_loss_recipe.md) завершили по 6 эпох в порядке
+**v5-core → single-head control → family MoE2**. Каждый независимо начинал
+с той же base EMA12/eec0137…, seed42, 6×16 000, LR3e-5 всех параметров,
+EMA0.99; initial AIC точно повторила base **0.8489271396621427**, delta0.
+У raw MoE лучшими стали EMA6/last6: AIC **0.8519618779624286**,
+Dice **0.785610128430505**, FPR **0.06944444444444445**, gates **0.9/0/0**.
+Его own ZIP 3 929 248 bytes, SHA256
+`238c3ce7f1ad9ac6dbb69fdb2dae134b6472af6c0b59b3ea9d31dad54dc36af0`,
+проверен и сохранён в `artifacts/experiments/maxvit-576-fusion-posdice-warm-moe/`.
+[Comet обучения MoE](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/854428d7ca6444f2973f3a1937135dcf),
+[MoE-рецепт](maxvit_moe_recipe.md). Выше расположен его отдельный frozen-экспорт
+с новой политикой; он не меняет веса и не имеет собственной trained epoch.
 
-Обучаемый warm ROI **не запущен**: A448+B384 следует только после exit0
-всех трёх warm run. Обе модели получают ту же base EMA576, затем 6×16 000
-каждая; B учится на native crops, выбирается по совместной native A+B VAL,
-глобальный classifier фиксирован у A. Один self-contained B checkpoint
-содержит обе модели. [Рецепт](trained_roi_recipe.md),
+Обучение warm ROI A448 **началось в 15:42 UTC** после трёх warm run и четырёх
+frozen-калибровок; B384 ещё не началось по последнему подтверждённому статусу.
+Завершённого результата совместной A+B VAL пока нет. Обе модели получают ту же base EMA576,
+затем 6×16 000 каждая; B учится на native crops, выбирается по совместной
+native A+B VAL, глобальный classifier фиксирован у A. Один self-contained B
+checkpoint содержит обе модели. [Рецепт](trained_roi_recipe.md),
 [инференс без повторного обучения](reproduce_stage2.md).
 
 Реальный CPU-preflight на parent EMA12/sourcee98 проверил обе геометрии:

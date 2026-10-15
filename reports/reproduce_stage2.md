@@ -2,20 +2,25 @@
 
 Инструкция для ветки `slava-stage2-eda-moe`, актуальна на 15 октября 2026.
 Повторный инференс использует существующий `best.pth` без обучения и без
-скачивания encoder weights. На 15 октября, 14:54 UTC текущий выбор по VAL —
-**`maxvit-576-fusion-posdice-warm-control`**, завершённые 6 эпох, лучшая EMA5:
-AIC **0.8564160487103016**, Dice 0.7771397460192603, FPR 0.046296296296296294,
-пороги **0.9/0/0**. Last6 AIC 0.8533486575541045. SHA256 `best.pth` —
-`4a44884d3d9d0c62bf5259ba165c6132de00d43ff4f7012993642051f978e8e7`.
-Оба checkpoint скачаны и проверены на Mac в
-`artifacts/experiments/maxvit-576-fusion-posdice-warm-control/checkpoints/`;
-best5 —495431182 bytes, last6 —495431822 bytes.
-Локально проверены ZIP 3738250 bytes и малые метаданные; ZIP SHA256 —
-`0548d19bb38dd35465d21448eb42ed380ef4877138366698a482926884195071`.
-Выбор независим от test-содержимого и внешнего score. Control воспроизвёл
-initial AIC base 0.8489271396621427/delta0; MoE уже обучается, ROI ждёт
-завершения всех трёх warm-run. Это текущий выбор среди завершённых run, не обещание
-победителя всей очереди. `RUN_DIR` ниже указан явно.
+скачивания encoder weights. На 15 октября, 16:00 UTC текущий выбор по VAL —
+**`maxvit-576-fusion-posdice-warm-moe-small-mask-gate`**:
+AIC **0.8779924549775528**, Dice 0.782519207533482, FPR 0/432,
+пороги **0.5/0.99/0**, `keep_small_masks=True`. Это frozen policy от EMA6
+завершённого 6/6 MoE, а не отдельная обученная эпоха. EMA-derived state находится
+в `model`, `ema=None`, optimizer отсутствует. SHA256 `best.pth` —
+`7bf6f133852e5ffaca41262d7760dceb0a6c5d8bc5488417b7e663057f1cdf60`.
+Все 126278498 bytes проверены на Mac в
+`artifacts/experiments/maxvit-576-fusion-posdice-warm-moe-small-mask-gate/checkpoints/`;
+все 692 tensors точно равны EMA родительского best. Raw best/last6 сохранены
+отдельно в `artifacts/experiments/maxvit-576-fusion-posdice-warm-moe/checkpoints/`,
+по 504610102 bytes, SHA и metadata проверены. Отдельного policy-last нет.
+Локально проверены ZIP 2998699 bytes и малые метаданные; ZIP SHA256 —
+`01628148493feaab9b089937feb6f33b5c7cc02b6c988a0fda990ee2f87a5d57`.
+Выбор независим от test-содержимого и внешнего score. Четыре завершённые
+калибровки точно воспроизвели родительские native AIC до изменения gates.
+ROI ещё обучается; текущий выбор не обещает победу над всей очередью.
+Подробные SHA/метрики/ограничения — в [реестре экспериментов](final_experiments.md).
+Устранение разрыва VAL/test пока не подтверждено; нулевой FPR относится только к VAL.
 
 Завершённый raw base16/EMA12 имеет AIC 0.8489271396621427 и gates 0.95/0/0;
 его threshold-tail дал ту же AIC. Все 1890 декодированных PNG и CSV raw/tail
@@ -23,7 +28,7 @@ initial AIC base 0.8489271396621427/delta0; MoE уже обучается, ROI �
 `1126980` остаются сохранены как completed-base артефакты, не текущий лидер.
 [Comet base](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/cda2c064e37044c0881ad4111fe1fce0),
 [Comet base tail](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/4844091f09ad4dce9b00f2c54b5a9fce),
-[Comet текущего control](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/ae236f03b67a46f5a96e656591bf705a).
+[Comet текущей MoE policy](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/a55a0ace72854bc1bd25ef5e08b76c12).
 
 Архивы, подготовка полных данных, обучение и полный test-инференс выполняются
 на согласованном GPU-сервере. На Mac эти команды не запускать: локально
@@ -68,11 +73,11 @@ V100-профиль не заменяет приведённый снимок о
 
 ```bash
 set -euo pipefail
-RUN_DIR=/workspace/final-runs/maxvit-576-fusion-posdice-warm-control
+RUN_DIR=/workspace/final-runs/maxvit-576-fusion-posdice-warm-moe-small-mask-gate
 CHECKPOINT="$RUN_DIR/best.pth"
 TEST_ARCHIVE=/workspace/test_stage2.zip
 TEST_CSV=/workspace/test.csv
-OUT=/workspace/submissions/frozen-stage2-control
+OUT=/workspace/submissions/frozen-stage2-moe-small-mask
 MANIFEST_SHA=2cda35ff539da10f9ef57c195f7ed0e5d2679105117c504d65904634d82ff329
 export OMP_NUM_THREADS=4 NO_ALBUMENTATIONS_UPDATE=1
 [[ -f "$CHECKPOINT" && -f "$TEST_ARCHIVE" && -f "$TEST_CSV" ]]
@@ -95,6 +100,8 @@ coarse = validate_roi_bundle(checkpoint)
 print(json.dumps({"epoch": checkpoint["epoch"], "best": checkpoint["best"],
                   "weight_source": "ema" if checkpoint.get("ema") else "model",
                   "expert_mask_thresholds": route_thresholds,
+                  "num_experts": checkpoint["args"].get("num_experts", 1),
+                  "keep_small_masks": checkpoint["args"].get("keep_small_masks", False),
                   "roi_policy": checkpoint["args"].get("roi_policy"),
                   "roi_coarse_source_sha256": coarse["source_checkpoint_sha256"] if coarse else None,
                   "amp_dtype": checkpoint.get("amp_dtype"),
@@ -120,7 +127,7 @@ sha256sum "$CHECKPOINT" "$TEST_ARCHIVE" "$TEST_CSV" "$OUT.zip" \
 не переопределяются: берутся `checkpoint["best"]`, выбранные на stage2
 train-validation. `--use-ema` берёт `checkpoint["ema"]`, если оно есть,
 иначе `checkpoint["model"]`, как реализовано в `aic.predict`. У checkpoint
-из `scripts/evaluate_final_experts.py` экспортированная frozen policy уже
+из `scripts/evaluate_final_thresholds.py` экспортированная frozen policy уже
 содержит EMA-derived веса в `model`, а `ema=None`; повторное обучение не нужно.
 Для такого экспорта `RUN_DIR` — каталог выбранной policy с её `best.pth`.
 Проверка выше принимает оба формата. Отдельный
@@ -128,26 +135,30 @@ train-validation. `--use-ema` берёт `checkpoint["ema"]`, если оно е
 в самом `.pth`.
 
 Архитектура, input size, число heads и `channels_last` восстанавливаются из
-`checkpoint["args"]`. Выбранный MaxViT576 — single-head UNet
-`(64,32,16,8,8)`, normalized encoder и forensic fusion от исходного RGB0..1.
+`checkpoint["args"]`. Выбранный MaxViT576 содержит общий normalized encoder,
+RGB-router, общий classifier/forensic fusion и две UNet decoder-головы
+`(64,32,16,8,8)`. По предсказанию router выполняется ровно одна decoder-голова;
+strict профиль общего блока с выбранной головой — **93.005327936 GFLOPs**.
 Encoder получает ожидаемую TF-нормализацию; forensic branch восстанавливает
 RGB до её применения. Используются NHWC и CUDA autocast BF16;
 `v5_core_loss` относится к train criterion и не добавляет операций или новых
-входов в inference; у текущего control он False.
+входов в inference; у выбранного MoE он False.
 Код выбирает BF16, когда сохранён `amp_dtype=bfloat16`, иначе FP16. На CPU
 autocast отключён. На вход модели передаётся только нормализованное RGB.
 Для MoE маршрут выбирает RGB-router, без GT, original или source-family.
 
 Новая frozen policy явно сохраняет `args.keep_small_masks=True`: class gate
 обнуляет только candidate masks площадью≥1%, min-area gate остаётся прежним.
-При отсутствии flag воспроизводится legacy-поведение всех ZIP выше.
+При отсутствии flag воспроизводится legacy-поведение старых checkpoint.
 Нового model forward нет; флаг одинаково обрабатывают predict и benchmark.
-Пока проверены код и cached VAL, будущие native exports не объявлены готовыми.
+Четыре native policy export уже проверены; у выбранного MoE frozen checkpoint
+и 1890 PNG также скачаны и проверены. Сам по себе этот факт не заменяет
+отдельный replay итогового релиза после завершения очереди.
 [Метрика, граница и команда калибровки](small_mask_class_gate.md).
 
 ### Самодостаточный warm ROI checkpoint
 
-ROI ещё не обучен; этот путь применяется только после завершения его run и
+ROI ещё обучается; этот путь применяется только после завершения его run и
 выбора best по совместной VAL. В общем блоке выше заменить три переменные:
 
 ```bash
@@ -267,7 +278,7 @@ Comet credentials; launcher загружает их на сервере, не п
 | `bash scripts/train_final_maxvit_fusion.sh` | Завершённый base MaxViT576 fusion/slim64/positive-Dice, 16×16 000, batch8, ImageNet encoder, LR2e-4, EMA0.99, stage2 lightfreq. Best12 — общий parent warm-run. |
 | `bash scripts/train_final_maxvit_followups.sh` | Три независимых warm-run от одной base EMA12: v5-core → shared single-control → MoE2; каждый6×16 000, seed42, LR3e-5 всех параметров, EMA0.99. После каждого завершённого run — один best ZIP. |
 | `bash scripts/train_final_native_roi.sh` | После успешного завершения трёх warm follow-ups: A448 → native-crop B384, каждый6×16 000 от той же EMA576, LR3e-5/encoder scale1; только22 relative-position tables меняют размер. B выбирается по совместной native A+B VAL. |
-| `bash scripts/train_final_maxvit_stage2_focus.sh` | Подготовлен, не запущен: один matched warm-single, stage2 sampling 0.99 вместо 0.75. Только после warm3 и ROI при бюджете/времени до 17:00 UTC; резерв 46–48 минут/~$0.35. |
+| `bash scripts/train_final_maxvit_stage2_focus.sh` | Подготовлен, не запущен: один matched warm-single, stage2 sampling 0.99 вместо 0.75. Решение только после завершения ROI и frozen robustness audits с проверкой общего лимита $20; резерв 46–48 минут/~$0.35. |
 | `bash scripts/resume_final_moe.sh` | Продолжение конкретного MoE `last.pth` с optimizer/scheduler, не новый scratch-run. Известный численный сбой resume описан в [диагностике](resume_nan_diagnostic.md); этот launcher не нужен для инференса. |
 
 Warm/MaxViT/lightfreq launchers защищают существующий output. Первичные pilot

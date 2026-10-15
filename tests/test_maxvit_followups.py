@@ -13,7 +13,7 @@ import torch
 
 PROJECT = Path(__file__).resolve().parents[1]
 FIXED = '2cda35ff539da10f9ef57c195f7ed0e5d2679105117c504d65904634d82ff329'
-NAMES = ('maxvit-576-fusion-posdice-warm-control', 'maxvit-576-fusion-posdice-warm-v5-core',
+NAMES = ('maxvit-576-fusion-posdice-warm-v5-core', 'maxvit-576-fusion-posdice-warm-control',
          'maxvit-576-fusion-posdice-warm-moe')
 
 
@@ -89,7 +89,7 @@ class MaxvitFollowupsTest(unittest.TestCase):
             digest=hashlib.sha256(parent.read_bytes()).hexdigest()
             result=self.launch(root,environment)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-            control,variant,moe=json.loads((root/'calls.json').read_text())
+            variant,control,moe=json.loads((root/'calls.json').read_text())
             self.assertNotIn('--v5-core-loss',control)
             self.assertIn('--v5-core-loss',variant)
             self.assertNotIn('--v5-core-loss',moe)
@@ -106,7 +106,7 @@ class MaxvitFollowupsTest(unittest.TestCase):
                 '--ema-decay':'0.99','--batch-size':'8','--num-workers':'6','--size':'576',
                 '--stage2-fraction':'0.75','--neg-fraction':'0.3','--stage2-aug-preset':'lightfreq',
                 '--aug-preset':'base','--encoder-weights':'none'}
-            for args,name in zip((control,variant,moe),NAMES):
+            for args,name in zip((variant,control,moe),NAMES):
                 for key,value in expected.items():self.assertEqual(args[args.index(key)+1],value)
                 self.assertEqual(args[args.index('--num-experts')+1], '2' if name==NAMES[2] else '1')
                 for key in ('--init-from-ema','--positive-only-dice','--forensic-fusion','--encoder-normalization','--native-val','--prepared-index'):

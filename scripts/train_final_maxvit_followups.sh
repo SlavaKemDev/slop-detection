@@ -41,7 +41,7 @@ with p.open('rb') as stream:
 print(digest.hexdigest())
 PY
 )
-for name in "$control" "$variant" "$moe"; do
+for name in "$variant" "$control" "$moe"; do
   python - "$parent" "$parent_sha" <<'PY'
 import hashlib, sys
 from pathlib import Path

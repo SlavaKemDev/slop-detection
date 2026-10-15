@@ -1,4 +1,4 @@
-# Matched warm follow-ups: контроль, v5 core loss и family MoE2
+# Matched warm follow-ups: v5 core loss, контроль и family MoE2
 
 Подготовлены три запуска от **одного и того же завершённого
 16-epoch `maxvit-576-fusion-posdice/best.pth` EMA**. Реальных результатов этих
@@ -18,10 +18,13 @@ warm-режим; сравниваются соответствующие childre
 
 `bash scripts/train_final_maxvit_followups.sh` последовательно запускает:
 
-- `maxvit-576-fusion-posdice-warm-control` — текущий positive-only Dice loss;
 - `maxvit-576-fusion-posdice-warm-v5-core` — тот же single-head CLI плюс `--v5-core-loss`;
+- `maxvit-576-fusion-posdice-warm-control` — текущий positive-only Dice loss;
 - `maxvit-576-fusion-posdice-warm-moe` — исходный BCE + positive-only Dice без v5 bundle,
   `num_experts=2` вместо 1, RGB family router и его существующий CE weight0.2.
+
+V5-core выполняется первым по приоритету качества. Это только порядок
+независимых запусков: все три инициализируются тем же parent EMA и seed42.
 
 Comet project — `aiijc26-slava-stage2-eda-moe`. В loss-паре различаются только
 loss flag, имена run и output. MoE отличается от контроля архитектурой двух
@@ -78,8 +81,8 @@ child; trainer `initial.json` обязан подтвердить этот SHA �
 
 После completed-child guard вызывается существующий
 `prepare_final_submission.sh` на сохранённом best checkpoint до старта
-следующего child: **train control → prepare control → train variant → prepare
-variant → train MoE → prepare MoE**. Он делает frozen test inference,
+следующего child: **train variant → prepare variant → train control → prepare
+control → train MoE → prepare MoE**. Он делает frozen test inference,
 format/native-size validation и логирование ZIP в тот же Comet run.
 Tail-калибровка в эти follow-ups не добавлена.
 Ошибка обучения, provenance guard или подготовки submission останавливает

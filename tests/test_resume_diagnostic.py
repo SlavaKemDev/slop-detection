@@ -2,9 +2,10 @@ import copy
 import unittest
 
 import torch
+from timm.layers import BatchNormAct2d
 
 from aic.losses import SegmentationLoss
-from scripts.diagnose_training_resume import diagnose_case
+from scripts.diagnose_training_resume import diagnose_case, fp32_batchnorm_hooks, gradient_diagnostics
 
 
 class InvalidGradient(torch.autograd.Function):
@@ -33,6 +34,34 @@ class TinyModel(torch.nn.Module):
 
 
 class ResumeDiagnosticTest(unittest.TestCase):
+    def test_fp32_bn_is_bounded_to_diagnostic_and_restores_dtype(self):
+        for cls in (torch.nn.BatchNorm2d, BatchNormAct2d):
+            with self.subTest(cls=cls):
+                module = cls(3).train()
+                reference = copy.deepcopy(module)
+                image = torch.randn(2, 3, 4, 4).to(torch.bfloat16).requires_grad_()
+                expected = reference(image.float()).to(image.dtype)
+                handles = fp32_batchnorm_hooks(module)
+                try:
+                    actual = module(image)
+                    self.assertEqual(actual.dtype, image.dtype)
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    actual.float().sum().backward()
+                    self.assertTrue(torch.isfinite(image.grad).all())
+                    torch.testing.assert_close(module.running_var, reference.running_var, rtol=0, atol=0)
+                finally:
+                    for handle in handles:
+                        handle.remove()
+                self.assertFalse(module._forward_pre_hooks)
+                self.assertFalse(module._forward_hooks)
+
+    def test_gradient_summary_accumulates_large_finite_values_in_fp64(self):
+        module = torch.nn.Linear(2, 1, bias=False)
+        module.weight.grad = torch.full_like(module.weight, 1e20)
+        summary = gradient_diagnostics(module)
+        self.assertAlmostEqual(summary["finite_gradients_norm_fp64"] / (2 ** .5 * 1e20), 1., places=6)
+        self.assertEqual(summary["largest_finite_gradients"][0]["name"], "weight")
+
     def test_reports_first_failure_stage_and_fresh_moments_isolate_corrupt_adam(self):
         batch = {"image": torch.ones(2, 3, 2, 2), "mask": torch.zeros(2, 1, 2, 2),
                  "label": torch.zeros(2), "index": torch.tensor([7, 9])}

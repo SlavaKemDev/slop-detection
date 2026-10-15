@@ -25,7 +25,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from aic.data import DatasetConfig, ManipulationDataset, make_balanced_sampler
-from aic.engine import cosine_scheduler_with_warmup, seed_worker, set_seed
+from aic.engine import clip_gradients, cosine_scheduler_with_warmup, seed_worker, set_seed
 from aic.losses import SegmentationLoss
 from aic.model import BayarConv2d, build_model
 from aic.sources import make_source
@@ -34,6 +34,35 @@ from scripts.log_final_submission import sha256
 
 def bad_names(items):
     return [name for name, value in items if value is not None and not torch.isfinite(value).all()]
+
+
+def fp32_batchnorm_hooks(model):
+    """Diagnostic only: cast BN inputs to FP32 and restore their output dtype."""
+    dtypes, handles = {}, []
+    def before(module, inputs):
+        dtypes[module] = inputs[0].dtype
+        return (inputs[0].float(), *inputs[1:])
+    def after(module, inputs, output):
+        return output.to(dtypes.pop(module))
+    for module in model.modules():
+        if isinstance(module, torch.nn.modules.batchnorm._BatchNorm):
+            handles.extend((module.register_forward_pre_hook(before), module.register_forward_hook(after)))
+    return handles
+
+
+def gradient_diagnostics(model):
+    """Distinguish invalid elements from overflow of a finite FP32 L2 norm."""
+    rows, squares = [], []
+    for name, parameter in model.named_parameters():
+        if parameter.grad is None:
+            continue
+        gradient = parameter.grad.detach()
+        if torch.isfinite(gradient).all():
+            norm = torch.linalg.vector_norm(gradient, dtype=torch.float64)
+            squares.append(norm.square())
+            rows.append({"name": name, "max_abs": gradient.abs().max().item(), "norm_fp64": norm.item()})
+    return {"largest_finite_gradients": sorted(rows, key=lambda row: row["norm_fp64"], reverse=True)[:8],
+            "finite_gradients_norm_fp64": torch.stack(squares).sum().sqrt().item() if squares else 0.}
 
 
 def initial_diagnostics(model, optimizer):
@@ -98,9 +127,9 @@ def diagnose_case(model, optimizer, loader, criterion, device, *, steps=4,
             scaler.unscale_(optimizer)
             invalid = bad_names((name, parameter.grad) for name, parameter in model.named_parameters())
             if invalid:
-                record.update(failure_stage=stage, nonfinite=invalid)
+                record.update(failure_stage=stage, nonfinite=invalid, **gradient_diagnostics(model))
                 break
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+            record["gradient_norm"] = clip_gradients(model.parameters(), 1., error_if_nonfinite=True).item()
             stage = "optimizer"
             scaler.step(optimizer)
             scaler.update()
@@ -117,6 +146,8 @@ def diagnose_case(model, optimizer, loader, criterion, device, *, steps=4,
             result["successful_steps"] += 1
         except Exception as exc:
             record.update(failure_stage=stage, error=f"{type(exc).__name__}: {exc}")
+            if stage == "backward":
+                record.update(**gradient_diagnostics(model))
             break
     return result
 
@@ -128,6 +159,7 @@ def main():
     parser.add_argument("--num-workers", type=int, default=6)
     parser.add_argument("--batch-size", type=int, default=None, help="smaller diagnostic batch when another model is training")
     parser.add_argument("--steps", type=int, default=4)
+    parser.add_argument("--fp32-batchnorm", action="store_true", help="diagnose FP32 BN arithmetic only; no checkpoint export")
     parser.add_argument("--comet-project", default="aiijc26-slava-stage2-eda-moe")
     args = parser.parse_args()
     if not os.environ.get("COMET_API_KEY") or not os.environ.get("COMET_WORKSPACE"):
@@ -159,6 +191,7 @@ def main():
               "checkpoint_epoch": checkpoint["epoch"], "train_rows": len(train),
               "batch_size": batch_size, "parent_batch_size": saved["batch_size"], "steps": args.steps,
               "amp_dtype": checkpoint["amp_dtype"], "device": device, "num_workers": args.num_workers, "seed": saved["seed"],
+              "fp32_batchnorm": args.fp32_batchnorm,
               "encoder_normalization": saved.get("encoder_normalization", False),
               "test_accessed": False, "validation_evaluated": False, "fresh_optimizer_policy": "saved LR and schedule, reset moments", "cases": {}}
     from comet_ml import Experiment
@@ -168,6 +201,7 @@ def main():
     try:
         for name, state, resume in (("raw_resumeoptim", "model", True), ("raw_freshoptim", "model", False), ("ema_freshoptim", "ema", False)):
             model = optimizer = scheduler = scaler = loader = dataset = None
+            bn_hooks = []
             try:
                 set_seed(saved["seed"])
                 source = make_source(str(args.data))
@@ -184,6 +218,8 @@ def main():
                 if saved["channels_last"]:
                     model = model.to(memory_format=torch.channels_last)
                 model.load_state_dict(checkpoint[state], strict=True)
+                if args.fp32_batchnorm:
+                    bn_hooks = fp32_batchnorm_hooks(model)
                 optimizer = torch.optim.AdamW(model.parameters(), lr=saved["lr"], weight_decay=saved["weight_decay"])
                 parent_samples = len(sampler) if sampler is not None else len(dataset)
                 total = (parent_samples // saved["batch_size"]) * saved["epochs"]
@@ -202,6 +238,8 @@ def main():
             except Exception as exc:
                 report["cases"][name] = {"failure_stage": "setup_or_data", "error": f"{type(exc).__name__}: {exc}"}
             finally:
+                for handle in bn_hooks:
+                    handle.remove()
                 del model, optimizer, scheduler, scaler, loader, dataset
                 path = args.out / "diagnostic.json"
                 path.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")

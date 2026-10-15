@@ -33,6 +33,33 @@ EPS = 1e-6
 FPR_AREA_THRESHOLD = 0.01
 
 
+@torch.no_grad()
+def clip_gradients(parameters, max_norm: float, *, error_if_nonfinite: bool = True) -> torch.Tensor:
+    """Keep normal clipping exact; retry finite gradients with an overflowing norm in FP64."""
+    if not error_if_nonfinite:
+        return torch.nn.utils.clip_grad_norm_(parameters, max_norm, error_if_nonfinite=False)
+    parameters = [parameters] if isinstance(parameters, torch.Tensor) else list(parameters)
+    try:
+        return torch.nn.utils.clip_grad_norm_(parameters, max_norm, error_if_nonfinite=True)
+    except RuntimeError as error:
+        if ("The total norm of order" not in str(error) or "is non-finite" not in str(error)):
+            raise
+        grads = [p.grad for p in parameters if p.grad is not None]
+        if not grads or not all(torch.isfinite(grad).all() for grad in grads):
+            raise
+        device = grads[0].device
+        norm = torch.linalg.vector_norm(torch.stack([
+            torch.linalg.vector_norm(grad.detach(), dtype=torch.float64).to(device) for grad in grads
+        ]))
+        if not torch.isfinite(norm):
+            raise
+        # FP32 sum-of-squares can overflow although every gradient is finite.
+        coefficient = torch.clamp(float(max_norm) / (norm + 1e-6), max=1.)
+        for grad in grads:
+            grad.mul_(coefficient.to(grad.device))
+        return norm
+
+
 def memory_report(tag: str = "") -> str:
     """Занятая память процесса и лимит контейнера.
 
@@ -399,8 +426,7 @@ def train_one_epoch(
         if grad_clip:
             scaler.unscale_(optimizer)
             # FP16 GradScaler handles overflow by skipping the optimizer step itself.
-            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip,
-                                           error_if_nonfinite=not scaler.is_enabled())
+            clip_gradients(model.parameters(), grad_clip, error_if_nonfinite=not scaler.is_enabled())
         scaler.step(optimizer)
         scaler.update()
         if scheduler is not None:

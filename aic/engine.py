@@ -218,9 +218,12 @@ def collect_val_stats(
             native_cls = []
             for j, idx in enumerate(batch["index"].tolist()):
                 # Same resize-before-threshold as submission, including tiny native GT regions.
-                original = ds._load_image(idx)
-                mask = ds._load_mask(idx, original.shape[:2]).astype(bool)
-                h, w = original.shape[:2]
+                if native_predict is None and "native_hw" in batch:
+                    h, w = batch["native_hw"][j].tolist()
+                else:
+                    original = ds._load_image(idx)
+                    h, w = original.shape[:2]
+                mask = ds._load_mask(idx, (h, w)).astype(bool)
                 if mask.shape != (h, w):
                     mask = cv2.resize(mask.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST).astype(bool)
                 if native_predict is None:

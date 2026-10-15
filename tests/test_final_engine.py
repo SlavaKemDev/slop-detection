@@ -75,6 +75,11 @@ class FinalEngineTest(unittest.TestCase):
                 self.assertEqual(sample["mask"].sum().item(), 0)
                 self.assertEqual(sample["label"].item(), 0 if train else 1)
                 self.assertEqual(sample["expert"].item(), -1 if train else 1)
+                if train:
+                    self.assertEqual(set(sample), {"image", "mask", "label", "expert", "index"})
+                else:
+                    self.assertEqual(sample["native_hw"].dtype, torch.int64)
+                    self.assertEqual(sample["native_hw"].tolist(), [8, 8])
 
     def test_stage_and_label_sampler_has_requested_expected_fractions(self):
         index = pd.DataFrame(dict(stage=["stage1"] * 7 + ["stage2"] * 5,
@@ -149,6 +154,26 @@ class FinalEngineTest(unittest.TestCase):
         np.testing.assert_allclose(stats.dice, expected_dice)
         np.testing.assert_allclose(stats.area, expected_area)
         np.testing.assert_equal(stats.label, [1.0, 0.0])
+
+    def test_cached_native_geometry_avoids_rgb_reload_and_preserves_exact_metrics(self):
+        class CachedNativeFixture(NativeFixture):
+            def __getitem__(self, idx):
+                sample = super().__getitem__(idx)
+                sample["native_hw"] = torch.tensor(self.originals[idx].shape[:2], dtype=torch.int64)
+                return sample
+
+            def _load_image(self, idx):
+                raise AssertionError("Cached native geometry must avoid the second RGB decode")
+
+        thresholds = np.array([.3, .5, .7])
+        legacy = collect_val_stats(FixedLogits(), DataLoader(NativeFixture(), batch_size=2),
+                                   "cpu", thresholds, native_masks=True)
+        cached = collect_val_stats(FixedLogits(), DataLoader(CachedNativeFixture(), batch_size=2),
+                                   "cpu", thresholds, native_masks=True)
+        for name in ("thresholds", "dice", "area", "label", "cls_prob"):
+            np.testing.assert_array_equal(getattr(cached, name), getattr(legacy, name))
+        self.assertEqual(cached.kind, legacy.kind)
+        self.assertEqual(cached.extra, legacy.extra)
 
     def test_training_forces_positive_routes_and_only_supervises_known_router_labels(self):
         model = RoutedFixture()

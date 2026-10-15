@@ -81,14 +81,17 @@ class RoiIntegrationTest(unittest.TestCase):
     def test_native_callback_and_pickle_predict_match_without_a_third_forward(self):
         originals = [np.full((700, 800, 3), 255, np.uint8), np.zeros((17, 23, 3), np.uint8)]
         masks = [np.ones((350, 400), np.uint8), np.zeros((17, 23), np.uint8)]
-        dataset = SimpleNamespace(_load_image=lambda idx: originals[idx], _load_mask=lambda idx, shape: masks[idx])
+        load_rgb = mock.Mock(side_effect=lambda idx: originals[idx])
+        dataset = SimpleNamespace(_load_image=load_rgb, _load_mask=lambda idx, shape: masks[idx])
         class Loader(list):
             pass
-        loader = Loader([dict(image=object(), mask=object(), index=torch.tensor([0, 1]), label=torch.tensor([1., 0.]))])
+        loader = Loader([dict(image=object(), mask=object(), index=torch.tensor([0, 1]), label=torch.tensor([1., 0.]),
+                              native_hw=torch.tensor([[700, 800], [17, 23]]))])
         loader.dataset = dataset
         model = TwoPassModel()
         stats = collect_val_stats(model, loader, "cpu", np.array([.5, .9]), native_masks=True,
                                   native_predict=infer_native_roi, channels_last=True)
+        self.assertEqual(load_rgb.call_args_list, [mock.call(0), mock.call(1)])
         self.assertEqual(model.calls, [448, 640, 448, 640])
         self.assertAlmostEqual(stats.area[0, 0], 640 * 640 / (700 * 800))
         np.testing.assert_array_equal(stats.area[:, 1], [0, 0])

@@ -235,6 +235,7 @@ class ManipulationDataset(Dataset):
     def __getitem__(self, idx: int) -> dict:
         try:
             img = self._load_image(idx)
+            native_hw = img.shape[:2]
             mask = self._load_mask(idx, img.shape[:2])
         except Exception as exc:  # noqa: BLE001
             if not self.cfg.train:
@@ -274,13 +275,16 @@ class ManipulationDataset(Dataset):
         label = float(mask.any()) if self.cfg.train else float(self.labels[idx])
         expert = -1 if self.cfg.train and label == 0 else int(self.experts[idx])
         x = (img.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
-        return {
+        sample = {
             "image": torch.from_numpy(x.transpose(2, 0, 1).copy()),
             "mask": torch.from_numpy(mask.astype(np.float32)).unsqueeze(0),
             "label": torch.tensor(label),
             "expert": torch.tensor(expert),
             "index": idx,
         }
+        if not self.cfg.train:
+            sample["native_hw"] = torch.tensor(native_hw, dtype=torch.int64)
+        return sample
 
 
 class TestDataset(Dataset):

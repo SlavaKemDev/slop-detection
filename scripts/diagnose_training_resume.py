@@ -127,6 +127,7 @@ def main():
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument("--num-workers", type=int, default=6)
     parser.add_argument("--batch-size", type=int, default=None, help="smaller diagnostic batch when another model is training")
+    parser.add_argument("--steps", type=int, default=4)
     parser.add_argument("--comet-project", default="aiijc26-slava-stage2-eda-moe")
     args = parser.parse_args()
     if not os.environ.get("COMET_API_KEY") or not os.environ.get("COMET_WORKSPACE"):
@@ -136,8 +137,8 @@ def main():
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     saved = checkpoint["args"]
     batch_size = saved["batch_size"] if args.batch_size is None else args.batch_size
-    if batch_size < 1:
-        raise ValueError("Diagnostic batch size must be positive")
+    if batch_size < 1 or args.steps < 1:
+        raise ValueError("Diagnostic batch size and step count must be positive")
     manifest_sha = hashlib.sha256(args.index.read_bytes()).hexdigest()
     if manifest_sha != checkpoint["manifest_sha256"] or not saved["prepared_index"] or saved.get("limit_train"):
         raise ValueError("Expected the full fixed training manifest from this checkpoint")
@@ -156,7 +157,7 @@ def main():
     amp = torch.bfloat16 if checkpoint["amp_dtype"] == "bfloat16" else torch.float16
     report = {"manifest_sha256": manifest_sha, "checkpoint_sha256": sha256(args.checkpoint),
               "checkpoint_epoch": checkpoint["epoch"], "train_rows": len(train),
-              "batch_size": batch_size, "parent_batch_size": saved["batch_size"],
+              "batch_size": batch_size, "parent_batch_size": saved["batch_size"], "steps": args.steps,
               "amp_dtype": checkpoint["amp_dtype"], "device": device, "num_workers": args.num_workers, "seed": saved["seed"],
               "test_accessed": False, "validation_evaluated": False, "fresh_optimizer_policy": "saved LR and schedule, reset moments", "cases": {}}
     from comet_ml import Experiment
@@ -193,7 +194,8 @@ def main():
                 scaler.load_state_dict(checkpoint["scaler"])
                 criterion = SegmentationLoss(saved["bce_weight"], saved["dice_weight"], saved["cls_weight"], saved["focal"])
                 report["cases"][name] = diagnose_case(model, optimizer, loader, criterion, device, amp_dtype=amp,
-                    channels_last=saved["channels_last"], router_weight=saved["router_weight"], scheduler=scheduler, scaler=scaler)
+                    channels_last=saved["channels_last"], router_weight=saved["router_weight"], scheduler=scheduler, scaler=scaler,
+                    steps=args.steps)
                 print(json.dumps({"case": name, "successful_steps": report["cases"][name]["successful_steps"], "last_batch": report["cases"][name]["batches"][-1:]}), flush=True)
             except Exception as exc:
                 report["cases"][name] = {"failure_stage": "setup_or_data", "error": f"{type(exc).__name__}: {exc}"}

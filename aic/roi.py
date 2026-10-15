@@ -37,6 +37,35 @@ def load_segmenter(path: str, device: str = "cuda"):
     return model, size, counter.get_total_flops() / 1e9, s
 
 
+class GraphedSegmenter(torch.nn.Module):
+    """fp16 CUDA-graph replay of a segmenter for one fixed square input size.
+
+    MaxViT at batch 1 is bound by kernel-launch overhead; replaying a captured graph removes it, which is
+    what keeps two passes inside the latency budget. Outputs are the graph's static tensors.
+    """
+
+    def __init__(self, model: torch.nn.Module, size: int):
+        super().__init__()
+        self.model = model.half()
+        self.static = torch.zeros(1, 3, size, size, device="cuda", dtype=torch.half).contiguous(
+            memory_format=torch.channels_last)
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side), torch.no_grad():
+            for _ in range(3):  # cudnn autotune/allocations happen outside the capture
+                self.model(self.static)
+        torch.cuda.current_stream().wait_stream(side)
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph), torch.no_grad():
+            self.outputs = self.model(self.static)
+
+    def forward(self, x: torch.Tensor):
+        self.static.copy_(x)
+        self.graph.replay()
+        return self.outputs
+
+
+
 @torch.no_grad()
 def _run(model, img: np.ndarray) -> tuple[np.ndarray, float]:
     device = next(model.parameters()).device

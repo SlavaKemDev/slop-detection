@@ -17,7 +17,7 @@ import numpy as np
 from PIL import Image
 
 from .data import encoder_preprocessing
-from .roi import gate_score, load_segmenter, roi_predict
+from .roi import GraphedSegmenter, gate_score, load_segmenter, roi_predict
 from .sources import make_source
 
 
@@ -32,6 +32,8 @@ def main() -> None:
     p.add_argument("--path-prefix", default="")
     p.add_argument("--out", required=True)
     p.add_argument("--zip", action="store_true")
+    p.add_argument("--cuda-graphs", action=argparse.BooleanOptionalAction, default=True,
+                   help="fp16 CUDA-graph replay of both passes (latency); outputs match eager")
     args = p.parse_args()
 
     policy = json.loads(Path(args.policy_json).read_text())[args.policy]
@@ -41,6 +43,8 @@ def main() -> None:
     if gf_a + gf_b >= 100.0:
         raise SystemExit(f"pipeline is {gf_a + gf_b:.2f} strict GFLOPs, over the 100 limit")
     interp = encoder_preprocessing(saved["encoder"])["interpolation"]
+    if args.cuda_graphs:
+        model_a, model_b = GraphedSegmenter(model_a, size_a), GraphedSegmenter(model_b, size_b)
     print(f"A {size_a}px + B {size_b}px = {gf_a + gf_b:.3f} GFLOPs; policy {args.policy}: {policy}", flush=True)
 
     with open(args.test_csv, newline="", encoding="utf-8") as f:

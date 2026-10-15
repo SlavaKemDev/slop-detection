@@ -367,9 +367,9 @@ def main() -> None:
     if ckpt_path:
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         roi_coarse = validate_roi_bundle(ckpt)
-        if args.resume and ckpt["args"].get("roi_policy") is not None and roi_coarse is None:
+        if args.resume and ckpt.get("args", {}).get("roi_policy") is not None and roi_coarse is None:
             raise ValueError("Resume requires the self-contained trained ROI bundle")
-        if args.init_from and (ckpt["args"].get("roi_policy") is not None or roi_coarse is not None):
+        if args.init_from and (ckpt.get("args", {}).get("roi_policy") is not None or roi_coarse is not None):
             raise ValueError("ROI --init-from is unsupported; use the self-contained resume bundle")
         if args.resume and (ckpt.get("args", {}).get("native_crop", False) != args.native_crop
                             or (roi_coarse is not None) != args.native_crop):

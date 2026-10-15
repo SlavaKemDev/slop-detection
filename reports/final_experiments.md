@@ -1,6 +1,6 @@
 # Финальные эксперименты: slava-stage2-eda-moe
 
-Статус на 15 октября 2026, 11:25 UTC: лучший завершённый вариант по прежней
+Статус на 15 октября 2026, 12:14 UTC: лучший завершённый вариант по прежней
 stage2 validation — frozen warm-single@832, AIC **0.731650429792479**.
 Это те же EMA-веса warm epoch5, обученные при768; inference832 и mask threshold
 0.975 выбраны без test-сигнала. Исходный warm-single@768 имеет AIC
@@ -35,19 +35,37 @@ ZIP и frozen checkpoint832 скачаны и SHA-проверены.
 [Все три frozen-проверки](frozen_inference_experiments.md).
 
 В10:59 UTC запущен MaxViT@576 со slim decoder на16 эпох, batch8 помещается
-на текущей RTX4090. Первые три эпохи дали AIC **0.4646415338716498** /
-**0.7082834509948109** / **0.7696981221491724**. На третьей Dice0.6585787461,
-FPR0.0740740741; обучение продолжается. Промежуточные эпохи не создают ZIP.
+на текущей RTX4090. После девяти полных эпох лучший AIC —
+**0.8475147325099935**, Dice **0.7567848914730384**, FPR
+**0.037037037037037035**, mask/class/min-area **0.95/0/0**.
+Dice для GT<1% — **0.5003738690002676**, GT1–5% — **0.8241308078472591**,
+GT≥5% — **0.9217554870298373**. Маленькие области остаются основным
+ограничением локализации. Это промежуточный результат продолжающегося run;
+ZIP и финальный checkpoint будут выбраны только после всех16 эпох.
 [Comet MaxViT576](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/cda2c064e37044c0881ad4111fe1fce0).
 В11:19 UTC после уточнения приоритета пользователем будущие B4 soup,
 десять expert-политик и три B4 tail-проверки сняты с исполнения: дальнейшая
 работа направлена на сильный MaxViT. Старый родитель очереди15266 остановлен
 через SIGSTOP, training PID19541 продолжает выполнять эпохи. После полного
-завершения `finish_final_maxvit.sh19541` (с пробелом перед PID) проверяет
+завершения `bash scripts/finish_final_maxvit.sh 19541` проверяет
 16 эпох и frozen manifest, готовит один raw-best ZIP, затем VAL threshold-tail
 и его ZIP. Новый finisher20439 ждёт training PID и не использует GPU одновременно
 с ним; лог `/workspace/maxvit-priority.log`, итог `/workspace/maxvit-priority.exit`.
 Ни soup, ни expert-политики не имеют заявленных результатов: они не запускались.
+
+Следующие осмысленные проверки подготовлены локально: обучаемая пара
+full-frame A448 / native-crop B384 с общим бюджетом **89.227078464 GFLOPs**,
+затем [три matched warm follow-up](maxvit_loss_recipe.md) от одного
+завершённого EMA576: общий single-head контроль, v5-core loss и
+[family MoE2](maxvit_moe_recipe.md). Новые loss/MoE пока не имеют train-результатов.
+ROI обучает B на исходных RGB/GT-кропах, а его checkpoint выбирается по
+совместной native A+B validation; глобальный classifier берётся из A.
+Это отличается от отрицательного frozen B4 ROI, где обе геометрии
+использовали одни и те же веса без обучения на кропах.
+Перед deploy полного нового режима выполнен `unittest discover`:161 тест,
+157 PASS и4 CUDA skip. Общий прогон обнаружил и проверил исправление
+совместимости исторических checkpoint без `args`; новые ROI guards
+сохраняются. Smoke использовал только tiny synthetic fixtures.
 
 У сокомандника высокие stage2-VAL результаты получены переносом длительно
 обученных stage1 v5 light2/generalist. Точные initializer-цепочки и реальные
@@ -400,11 +418,9 @@ warm-single best при размере32 подтвердила побитно �
 augmentation заменена на JPEG85–100 p0.2 без blur/noise/downscale. По состоянию
 на 09:26 UTC шла epoch1 без validation; улучшение ещё не измерено.
 
-До следующего обучения планируется whole-model soup с коэффициентом 0.5
-между EMA завершённых warm-single и official-negative control. Это локально
-подготавливаемая posthoc-гипотеза, **не выполненная оценка**. Проверка должна
-использовать прежнюю train-validation и сохранённые группы; test не выбирает
-состав смеси или её пороги.
+Ранее планировалась whole-model soup с коэффициентом0.5 между EMA
+warm-single и official-negative control. Этот будущий эксперимент снят
+с исполнения при переходе к MaxViT; результатов soup нет.
 
 Следующий fresh-рецепт `scripts/train_final_maxvit_fusion.sh`:
 MaxViT-T@576, UNet widths `(64,32,16,8,8)`, отдельная SRM/Bayar decoder-fusion,
@@ -414,7 +430,8 @@ positive-only Dice и stage2 lightfreq, 16×16 000 draws. Это совмест�
 получен GPU-сервером. Статический полный model forward: **93.005325888 GFLOPs**,
 **30 887 835 параметров**. В 09:19 UTC CPU-preflight на Vast загрузил ImageNet
 из существующего кэша офлайн и получил конечные outputs без GPU/скачивания.
-Полное обучение ещё не запущено; H100 timing не измерен.
+Полное обучение запущено в10:59 UTC15 октября; текущий статус приведён
+в начале отчёта. H100 timing не измерен.
 
 Присланные образцы submission содержат 1 890 строк img_path/prediction_path;
 формат соответствует predictions/<stem>_pred.png и текущему aic.predict. Прочитаны

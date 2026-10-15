@@ -1,16 +1,17 @@
 # Baseline metric / inference audit — 2026-10-15
 
 The code audit did not identify a wrong AIC formula, native-mask alignment, CSV
-order or baseline weight selection. One reproducibility difference is confirmed:
-training enables deterministic cuDNN, whereas a fresh inference process leaves
-the default disabled; validation used batch 8 and the submitted inference used
-batch 1. The size of the resulting numerical/metric difference is **not measured
-yet**. It is not an established explanation of the externally reported score.
+order or baseline weight selection. The real-checkpoint replay now confirms
+that batch 1 with nondeterministic cuDNN reproduces the saved batch-8,
+deterministic validation AIC within **0.000002114**. This measured backend
+difference does not explain the substantial gap to the externally reported
+score. That conclusion is limited to this checkpoint and allowed validation.
 
 No contest-test RGB, prediction distributions or hidden labels were used in
-this audit or its diagnostic script. No threshold, model or sampler is selected
-using the external score. Source changes are local; the real-checkpoint replay
-must run on the agreed server after commit/push.
+this audit or its diagnostic script. The user-reported public score,
+0.5369753315822737, is context only: no threshold, model, sampler or experiment
+winner is selected using it. The real-checkpoint replay ran on the agreed
+server using the fixed train-validation only.
 
 ## Frozen baseline and validation
 
@@ -27,7 +28,7 @@ fields of `artifacts/baseline/run.json`.
 | Full manifest SHA256 | `2cda35ff539da10f9ef57c195f7ed0e5d2679105117c504d65904634d82ff329` |
 | Stage2 validation | 1,921 edited + 432 original rows, 156 canonical scenes |
 | Frozen mask / class / min-area thresholds | 0.95 / 0 / 0 |
-| Native stage2 AIC | 0.7133679440795548 |
+| Saved native stage2 AIC, batch8 / deterministic=True | 0.7133679440795548 |
 | Mean positive Dice | 0.5999663362082059 |
 | Original FPR | 0.12037037037037036 = 52 / 432 |
 | Positive Dice, GT area <1% | 0.35932879580358434 |
@@ -97,10 +98,37 @@ phase timings.
 Each case writes ordered CSV and compressed NPZ with path, canonical scene,
 source, native label, Dice, predicted area and class probability. JSON records
 checkpoint/manifest hashes, backend versions/flags, scalar metrics, differences
-from the first pass and clean false-alarm flips. Scene IDs permit a subsequent
-cluster bootstrap of the official row-weighted objective; this script does not
-change its weights. Comet logs through variables inherited from
+from the first pass and clean false-alarm flips. Scene IDs support the
+cluster bootstrap of the unchanged row-weighted objective described below.
+Comet logs through variables inherited from
 `scripts/run_comet.sh`, without reading credentials in the assistant process.
+
+## Measured baseline replay
+
+The first case evaluated the same 2,353 native-size stage2 validation rows with
+EMA epoch8 and the frozen mask/class/min-area thresholds 0.95/0/0. It used
+batch1, `cudnn.deterministic=False`, `cudnn.benchmark=False`, BF16 and
+channels-last; Torch 2.5.1+cu124, CUDA 12.4 and cuDNN 90100.
+
+| Metric | Saved batch8 / deterministic=True | Replay batch1 / deterministic=False |
+|---|---:|---:|
+| AIC | 0.7133679440795548 | 0.7133658304295752 |
+| Positive Dice | 0.5999663362082059 | 0.5999633460871314 |
+| Source FPR | 0.12037037037037036 | 0.12037037037037036 |
+
+AIC delta is **−2.113649979595955e−6**. The replay took 101.198 seconds; this
+validation runtime is not an H100 end-to-end submission latency measurement.
+Since the first case agreed within the predeclared 0.002 tolerance, the other
+three backend combinations were skipped. Per-image differences from the saved
+batch8 run were not exported, so no per-image equality or false-alarm-flip count
+between those two runs is claimed. The replay's `paired_difference_from_b1_det0`
+zeros compare the first case with itself.
+
+Results: `artifacts/final-metrics/baseline-inference-audit/audit.json` and
+`b1_det0.csv`; [Comet replay](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/b0ad6fca1bc74429866708209df9d840).
+This removes a substantial validation-score shift from the checked inference
+backend as an explanation of the reported gap; it does not establish the cause
+of quality on another image distribution.
 
 ## Validation limitations, separate from a pipeline bug
 
@@ -110,13 +138,31 @@ pixel audit finds that the 432 clean validation rows contain 170 unique RGB
 images in 156 scenes. Clean rows are provided originals paired with edits;
 they are not an independent sample of all possible clean image sources.
 Repeated scene/image rows make naive independent-row confidence intervals
-too optimistic. Deduplicating or reweighting scenes could raise or lower the
-score; its direction is unknown and the fixed objective is retained.
+too optimistic. The [uncertainty analysis](validation_uncertainty.md) uses
+2,000 joint bootstrap draws of the 156 scenes with seed42, retaining all
+edits and cleans of each sampled scene. The unchanged row-macro AIC is
+0.7133658304, with percentile 95% CI **[0.676545, 0.750042]**. Original-RGB
+macro and equal-scene macro are descriptive alternatives (AIC 0.720276 and
+0.728540), not replacements for the fixed objective. Deduplicating only clean
+RGB changes AIC by just +0.000893910.
 
 Masks <1% are already a weak validation slice (Dice 0.3593). Selection across
 epochs and a 741-policy threshold grid on the same holdout can also produce
-selection optimism. Neither observation establishes the cause of the external
-score, and neither authorizes calibration from contest test predictions.
+selection optimism. The bootstrap is conditional on the fixed weights,
+selected epoch and selected thresholds; it does not account for that selection
+optimism, repeated training or a change in clean-image domain. Neither
+observation establishes the cause of the external score, and neither
+authorizes calibration from contest test predictions.
+
+The ongoing warm-single run has reached epoch2 with AIC 0.7162785079383437,
+a small provisional increase over the baseline. Training is incomplete; this
+does not establish an improvement beyond holdout variation. Final model
+selection remains by validation after all planned training is complete.
+Following the user's current instruction, each experiment gets one submission
+ZIP after that run has fully completed, using its best-validation checkpoint
+and saved thresholds. Intermediate epochs save checkpoints only. The epoch2
+ZIP was already prepared before this clarification and does not set a policy
+for subsequent epochs.
 
 ## Local verification and outstanding evidence
 
@@ -132,6 +178,6 @@ optimizer steps. Old checkpoints do not save RNG/augmentation/sampler state;
 resume restores weights/optimizer/scheduler/scaler but is not a bitwise
 continuation of the interrupted random sequence.
 
-Actual baseline-checkpoint BF16/CUDA replay results remain pending. This audit
-does not validate H100 latency and has not launched GPU work, read `.env`,
-changed the manifest or touched the running paid instances.
+The actual baseline-checkpoint BF16/CUDA replay is complete as recorded above.
+H100 latency remains unchecked. This documentation update did not launch GPU
+work, read `.env`, change the manifest or alter the running paid instances.

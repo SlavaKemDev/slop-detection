@@ -1,8 +1,14 @@
 # Финальные эксперименты: slava-stage2-eda-moe
 
-Статус на 15 октября 2026: baseline завершил 10/10 эпох; обучается from-scratch MoE.
+Статус на 15 октября 2026: baseline завершил 10/10 эпох; warm-single дошёл
+до epoch2/6, итоговое сравнение обучения ещё не завершено.
 Метрики ниже получены на выделенной stage2 train-validation, не на leaderboard.
 Comet project: `aiijc26-slava-stage2-eda-moe`.
+
+По текущему указанию пользователя для каждого эксперимента создаётся один
+submission ZIP после полного завершения его run, по лучшему validation
+checkpoint этого run и его сохранённым порогам. Внутри обучения сохраняются
+checkpoints; промежуточные эпохи не запускают новый test inference/ZIP.
 
 Все запуски используют один index.csv: SHA256
 `2cda35ff539da10f9ef57c195f7ed0e5d2679105117c504d65904634d82ff329`.
@@ -44,6 +50,32 @@ FPR official-stage1 negatives 0.42578. К пятой эпохе Dice для пр
 AIC `0.7001019149824812`, Dice positive `0.5814342802858441`, FPR clean
 `0.12037037037037036`, Dice <1% `0.31954567933911765`. Пороги и длительность
 этой эпохи в данную запись не переносились; прочерки не означают нулевые значения.
+
+## Проверка baseline inference и неопределённость validation
+
+Baseline EMA epoch8 повторно оценён на тех же 2 353 native-size stage2 val
+строках при сохранённых mask/class/min-area порогах 0.95/0/0. Batch1,
+`cudnn.deterministic=False`, `cudnn.benchmark=False`, BF16/channels-last:
+AIC **0.7133658304295752**, Dice positive **0.5999633460871314**, source FPR
+**0.12037037037037036**. Исходная batch8/deterministic=True validation имела
+AIC 0.7133679440795548; delta **−2.113649979595955e−6**. Проверенный переход
+backend не объясняет значительное расхождение с внешним результатом.
+Остальные backend-комбинации пропущены после совпадения первой в пределах
+заранее заданного допуска; равенство каждого PNG не утверждается.
+[Comet replay](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/b0ad6fca1bc74429866708209df9d840),
+[подробный аудит](metric_inference_audit.md).
+
+Сообщённый пользователем public AIC **0.5369753315822737** записан только
+как внешний результат. Он не используется для выбора checkpoint, порогов,
+sampler или победителя экспериментов; test RGB и prediction distributions
+не участвовали в диагностике.
+
+432 clean-файла содержат 170 уникальных RGB в 156 сценах.
+[Совместный scene-bootstrap](validation_uncertainty.md), 2 000 draws/seed42,
+даёт 95% CI row-macro AIC **[0.676545, 0.750042]**. Он условен на фиксированные
+веса, выбранную эпоху и пороги; оптимизм их выбора на том же единственном
+holdout и сдвиг clean-домена не покрыты. Alternate RGB/scene macro не заменяют
+прежний row objective. Дедупликация только clean меняет AIC лишь на +0.000893910.
 
 ## MoE и аппаратная проверка
 
@@ -103,8 +135,16 @@ smoke и таблицы статистик. Основной RTX4090 — $0.7013
 Native zero-step AIC проверяется при порогах parent до обучения. Изоляция storage
 и разные градиенты при forced-family batches подтверждены синтетически. На
 RTX4090 прошли все шесть warm-start/zero-step тестов, включая CUDA FP16/BF16,
-оба варианта forensic stem и mixed routes. Реальное дообучение ещё не запускалось.
-Полный локальный набор: 48 tests, 44 PASS, 4 SKIP (3 CUDA, optional datasets).
+оба варианта forensic stem и mixed routes. На момент подготовки этих проверок
+реальное дообучение ещё не запускалось; текущий warm-single уже обучается.
+Тогда локальный набор содержал 48 tests, 44 PASS, 4 SKIP (3 CUDA, optional datasets).
+
+Warm-single epoch2/6: AIC **0.7162785079383437**. Это небольшой промежуточный
+прирост к baseline, обучение ещё не завершено. Независимое подтверждение
+прироста отсутствует; checkpoint для ZIP этого run выбирается по лучшей
+validation после полного окончания его обучения. Сравнение экспериментов
+также использует validation. ZIP epoch2 уже подготовлен до уточнения политики;
+дальнейшие промежуточные эпохи сохраняют только checkpoints.
 
 Присланные образцы submission содержат 1 890 строк img_path/prediction_path;
 формат соответствует predictions/<stem>_pred.png и текущему aic.predict. Прочитаны
@@ -174,12 +214,15 @@ weights none, поэтому дополнительного скачивания
 вместо0.406%, остальные массы неизменны. Проверка мотивирована TRAIN
 аудитом редкости official-negative examples, не анализом test/внешнего score.
 
-Каждый завершённый run и каждая posthoc экспертная политика получают
-свой native testZIP: saved validation thresholds →RGB inference batch1→
-проверка CSV/order/fullcoverage/PNG L0/255/nativegeometry→Cometasset.
-Новый `prepare_final_submission.sh` запрещает перезапись предыдущих ZIP.
-Test используется только для frozen inference, его статистики не служат
-выбору моделей и параметров.
+После полного завершения каждого run выбирается его лучший checkpoint по
+validation. Для этого завершённого эксперимента создаётся один native testZIP:
+saved validation
+thresholds → RGB inference batch1 → проверка CSV/order/fullcoverage/PNG
+L0/255/nativegeometry → Comet asset. По текущему указанию пользователя ZIP
+не создаются для каждой эпохи или промежуточного checkpoint.
+`prepare_final_submission.sh` запрещает перезапись предыдущих ZIP. Ранее
+запрошенный baseline ZIP сохранён как исторический артефакт. Test используется
+только для frozen inference; его статистики не служат выбору моделей и параметров.
 
 Локальные проверки после добавления controls/resume:54теста,50PASS/4SKIP
 (CUDA/optional dependency cases). CPU regression восстановления проверяет

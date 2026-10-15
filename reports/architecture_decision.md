@@ -83,6 +83,37 @@ established a gain over the warm-single control. See the separate
 Each completed experiment gets one ZIP from its own best-validation checkpoint;
 intermediate epochs save checkpoints without test inference.
 
+A fifth posthoc policy, `rgb_calibrated`, is prepared alongside `rgb_hard`,
+`head0`, `head1` and `soup05`. Different decoder probability calibration is
+a reason to compare two mask thresholds while keeping one shared class gate
+and min-area gate. It retains the same frozen EMA-derived encoder, RGB router
+and two heads; no retraining is involved. Threshold selection uses the
+**predicted RGB route from the same forward that selected the decoder**.
+GT/source-family never supplies that route; labelled training-validation
+masks are used only to score the threshold candidates.
+
+The fifth policy reuses CPU `rgb_hard` statistics and router predictions,
+so it adds no model forward. Native-size Dice/area columns are selected per
+predicted route and the existing scalar tuner scores the shared gates.
+Deployment saves numeric `threshold_expert0` and `threshold_expert1` in
+`checkpoint["best"]`, plus legacy `threshold = threshold_expert0`.
+Predict and benchmark choose the route threshold after native probability
+resize, retain the shared gates, and reject malformed pairs or single-head
+checkpoints with a pair. Predict also rejects a scalar mask-threshold override.
+Older checkpoints without either field retain the scalar inference path;
+the scalar baseline replay audit explicitly rejects expert thresholds.
+
+This expands 19 mask thresholds to 19×19 = 361 pairs. With 13 class and
+3 min-area gates, it searches **14,079 policies instead of 741** per frozen
+checkpoint on the same grouped validation. The larger search increases
+selection optimism: a conditional validation score or scene-bootstrap for
+already chosen weights/thresholds is not independent confirmation of a gain.
+The real calibrated sweep has **not run**; no validation or test improvement
+is claimed. CPU fixtures at commit `75cbe3e` verified brute-force agreement,
+scalar-policy containment, predicted-route/cache alignment and hook cleanup,
+batch1/batch2 native PNG replay, exports and guards. That local suite had
+73 tests: 69 PASS and four SKIP; it does not establish H100 latency.
+
 An optional separate recipe, `scripts/train_final_lightfreq.sh`, changes only
 stage2 train frequency augmentation to JPEG q85–100 with probability 0.2,
 removing the Blur/Noise/Downscale OneOf. Geometry/color settings, stage1 base

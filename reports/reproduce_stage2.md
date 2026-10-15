@@ -64,14 +64,17 @@ mkdir -p "$(dirname "$OUT")"
 # Проверка metadata checkpoint на CPU, без построения модели.
 python - "$CHECKPOINT" "$MANIFEST_SHA" <<'PY'
 import json, math, sys, torch
+from aic.engine import expert_mask_thresholds
 checkpoint = torch.load(sys.argv[1], map_location="cpu", weights_only=False)
 assert checkpoint["manifest_sha256"] == sys.argv[2]
 state = checkpoint.get("ema") or checkpoint["model"]
 assert state, "Expected frozen weights"
 assert all(math.isfinite(checkpoint["best"][k]) and 0 <= checkpoint["best"][k] <= 1
            for k in ("threshold", "cls_threshold", "min_area"))
+route_thresholds = expert_mask_thresholds(checkpoint["best"], checkpoint["args"].get("num_experts", 1))
 print(json.dumps({"epoch": checkpoint["epoch"], "best": checkpoint["best"],
                   "weight_source": "ema" if checkpoint.get("ema") else "model",
+                  "expert_mask_thresholds": route_thresholds,
                   "amp_dtype": checkpoint.get("amp_dtype"),
                   "channels_last": checkpoint["args"].get("channels_last", False)}, indent=2))
 PY
@@ -107,6 +110,31 @@ train-validation. `--use-ema` берёт `checkpoint["ema"]`, если оно е
 код выбирает BF16, когда сохранён `amp_dtype=bfloat16`, иначе FP16. На CPU
 autocast отключён. На вход модели передаётся только нормализованное RGB.
 Для MoE маршрут выбирает RGB-router, без GT, original или source-family.
+
+Posthoc sweep экспортирует пять политик: `rgb_hard`, `head0`, `head1`,
+`soup05`, `rgb_calibrated`. Первые четыре сохраняют один mask threshold.
+У пятой в `checkpoint["best"]` записаны два числовых поля
+`threshold_expert0` и `threshold_expert1`; legacy `threshold` равен первому.
+После native-resize выбирается порог по `argmax` предсказанного RGB-router
+того же forward, который выбрал decoder. `cls_threshold` и `min_area`
+остаются общими для обоих routes. Веса — те же замороженные EMA-derived
+encoder/router/два heads, обучение не повторяется. Для воспроизведения
+`RUN_DIR` указывает на каталог `...-posthoc/rgb_calibrated`.
+
+Приведённый metadata guard принимает пару только для `num_experts=2`,
+проверяет оба конечных числовых значения в [0,1] и отклоняет неполную пару.
+`aic.predict` запрещает явный scalar `--threshold` для такой политики;
+без новых полей старый scalar-путь сохраняется. Benchmark и Comet metadata
+поддерживают оба порога. Scalar-baseline `audit_validation_inference.py`
+явно отклоняет expert thresholds, чтобы не оценить их как один порог.
+
+Подбор `rgb_calibrated` использует только разрешённую train-validation:
+CPU-кеш статистик и predicted routes от `rgb_hard`, без пятого model forward,
+без GT/source-family для маршрутизации и без test-сигнала. Сетка расширяется
+с 19 mask thresholds до 361 пары; с 13 общими class gates и 3 min-area gates
+это 14 079 вариантов вместо 741. Это дополнительный подбор на том же holdout;
+условная оценка для выбранных весов/порогов не учитывает весь selection optimism.
+Реальный validation sweep ещё не выполнен, прирост качества не заявляется.
 
 Вероятности маски сначала линейно увеличиваются до native-размера RGB,
 затем применяются сохранённые mask threshold, class gate и min-area gate.

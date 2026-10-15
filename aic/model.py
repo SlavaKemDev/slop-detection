@@ -126,8 +126,8 @@ class ManipulationSegmenter(nn.Module):
         super().__init__()
         if num_experts not in (1, 2, 3):
             raise ValueError("num_experts должен быть 1, 2 или 3")
-        if forensic_fusion and (decoder != "unet" or num_experts != 1 or not use_forensic_stem):
-            raise ValueError("forensic_fusion requires UNet, one expert and an enabled forensic branch")
+        if forensic_fusion and (decoder != "unet" or num_experts not in (1, 2) or not use_forensic_stem):
+            raise ValueError("forensic_fusion requires UNet, one/two experts and an enabled forensic branch")
         aux_params = {"classes": 1, "dropout": 0.2, "pooling": "avg"}
         common = dict(
             encoder_name=encoder,
@@ -195,7 +195,7 @@ class ManipulationSegmenter(nn.Module):
             raw = x * self.raw_std + self.raw_mean
         if self.encoder_normalization:
             x = x * self.normalization_gain + self.normalization_bias
-        if self.forensic_fusion:
+        if self.forensic_fusion and self.router is None:
             self.net.check_input_shape(x)
             features = self.net.encoder(x)
             decoded = self.net.decoder(features)
@@ -214,6 +214,9 @@ class ManipulationSegmenter(nn.Module):
         router_logits = self.router(features[-1].mean(dim=(2, 3)))
         routes = router_logits.argmax(dim=1) if expert_index is None else expert_index.to(x.device)
         cls_logits = self.net.classification_head(features[-1])
+        if self.forensic_fusion:
+            noise = F.interpolate(self.forensic(raw), size=x.shape[-2:], mode="bilinear", align_corners=False)
+            forensic_residual = self.forensic_mix(noise)
         mask_logits = features[-1].new_empty((x.shape[0], 1, x.shape[2], x.shape[3]))
         decoders = [self.net.decoder, *self.extra_decoders]
         heads = [self.net.segmentation_head, *self.extra_segmentation_heads]
@@ -221,6 +224,8 @@ class ManipulationSegmenter(nn.Module):
             indices = torch.where(routes == expert)[0]
             if indices.numel():
                 decoded = decoder([feature[indices] for feature in features])
+                if self.forensic_fusion:
+                    decoded = decoded + forensic_residual[indices]
                 mask_logits[indices] = head(decoded)
         if return_router:
             return mask_logits, cls_logits, router_logits

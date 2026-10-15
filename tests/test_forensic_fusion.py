@@ -19,6 +19,7 @@ class TinyEncoder(torch.nn.Conv2d):
 
     def __init__(self):
         super().__init__(3, 4, 1)
+        self.out_channels = (3, 4)
 
     def forward(self, image):
         return [image, super().forward(image)]
@@ -104,7 +105,7 @@ class ForensicFusionTest(unittest.TestCase):
             optimizer.step()
 
     def test_unsupported_combinations_fail_before_backbone_creation(self):
-        for kwargs in (dict(decoder="fpn"), dict(num_experts=2), dict(num_experts=3), dict(use_forensic_stem=False)):
+        for kwargs in (dict(decoder="fpn"), dict(num_experts=3), dict(use_forensic_stem=False)):
             with self.subTest(kwargs=kwargs), mock.patch("aic.model.smp.Unet") as constructor:
                 with self.assertRaisesRegex(ValueError, "forensic_fusion requires"):
                     build_model(forensic_fusion=True, **kwargs)

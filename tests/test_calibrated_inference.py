@@ -72,7 +72,8 @@ class CalibratedInferenceTest(unittest.TestCase):
         cases = [(best, 2, .5), ({"threshold_expert0": .25}, 2, None), (best, 1, None),
                  ({**best, "threshold_expert1": float("nan")}, 2, None)]
         for policy, experts, override in cases:
-            args = argparse.Namespace(checkpoint="unused", threshold=override)
+            args = argparse.Namespace(checkpoint="unused", threshold=override, use_ema=True,
+                                      cls_threshold=None, min_area=None)
             checkpoint = dict(args=dict(num_experts=experts), best=policy)
             with self.subTest(policy=policy, experts=experts, override=override), \
                     mock.patch.object(predict, "parse_args", return_value=args), \

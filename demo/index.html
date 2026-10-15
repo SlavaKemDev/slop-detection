@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Поиск сгенерированных областей</title>
+<style>
+  :root { color-scheme: light; font: 17px/1.5 system-ui,sans-serif; color: #17252b; background: #f3f6f5; }
+  body { max-width: 960px; margin: 3rem auto; padding: 0 1.25rem; }
+  h1 { line-height: 1.2; } form, section { background: white; padding: 1.5rem; border-radius: 12px; margin: 1.25rem 0; }
+  button, input { font: inherit; } button { padding: .55rem 1rem; margin-top: 1rem; cursor: pointer; }
+  button:disabled { cursor: wait; } #status { min-height: 1.5em; } .media { display: flex; flex-wrap: wrap; gap: 1rem; }
+  figure { margin: 0; flex: 1 1 280px; } img, video { max-width: 100%; max-height: 65vh; object-fit: contain; background: #e8edeb; }
+  figcaption { margin: .5rem 0; } a { color: #056f68; } [hidden] { display: none !important; }
+</style>
+<h1>Поиск сгенерированных областей</h1>
+<p>Загрузите изображение JPEG, PNG, WebP или короткое видео. Белым на маске отмечены области, которые модель считает изменёнными.</p>
+<form id="form">
+  <label for="file">Изображение или видео</label><br>
+  <input id="file" type="file" accept="image/jpeg,image/png,image/webp,video/*" required><br>
+  <button id="submit" type="submit">Проверить</button>
+  <p>До 25 МиБ и 30 мегапикселей; видео — до 10 секунд и 300 кадров. Каждый кадр проверяется отдельно. Видео результата без звука.</p>
+</form>
+<p id="status" role="status" aria-live="polite">Выберите файл для проверки.</p>
+<section id="result" hidden>
+  <h2 id="verdict"></h2><p id="details"></p><p id="note" hidden></p>
+  <div id="images" class="media" hidden>
+    <figure><img id="overlay" alt="Изображение с выделенными областями"><figcaption>Наложение маски</figcaption></figure>
+    <figure><img id="mask" alt="Чёрно-белая маска изменённых областей"><figcaption><a id="mask-download" download="mask.png">Скачать маску PNG</a></figcaption></figure>
+  </div>
+  <div id="movie" hidden><video id="video" controls playsinline hidden></video><img id="preview" alt="Предпросмотр обработанного видео" hidden><p><a id="video-download" download>Скачать обработанное видео</a></p></div>
+</section>
+<script>
+const $ = id => document.getElementById(id);
+function resultUrl(value) {
+  if (typeof value !== 'string' || !/^\/result\/[A-Za-z0-9_.\/-]+$/.test(value) || value.split('/').some(part => part === '.' || part === '..')) throw new Error('Некорректная ссылка результата.');
+  return value;
+}
+$('form').addEventListener('submit', async event => {
+  event.preventDefault(); const file = $('file').files[0]; if (!file) return;
+  $('result').hidden = true; $('video').pause(); $('video').removeAttribute('src');
+  $('submit').disabled = $('file').disabled = true; $('status').textContent = 'Обработка файла…';
+  try {
+    if (file.size > 25 * 1024 * 1024) throw new Error('Файл больше 25 МиБ.');
+    const isVideo = file.type.startsWith('video/') || /\.(mp4|webm|avi|mov|mkv)$/i.test(file.name);
+    const response = await fetch(isVideo ? '/video' : '/image', {method: 'POST', headers: {'Content-Type': file.type || 'application/octet-stream'}, body: file});
+    const data = await response.json(); if (!response.ok) throw new Error(data.error || `Ошибка сервера: ${response.status}`);
+    $('verdict').textContent = data.detected ? 'Найдены предполагаемые изменения' : 'Изменения не обнаружены';
+    $('images').hidden = data.kind !== 'image'; $('movie').hidden = data.kind !== 'video'; $('note').hidden = !data.note; $('note').textContent = data.note || '';
+    if (data.kind === 'image') {
+      $('overlay').src = resultUrl(data.overlay_url); $('mask').src = $('mask-download').href = resultUrl(data.mask_url);
+      $('details').textContent = `${data.width} × ${data.height} пикселей. Площадь маски: ${(data.area * 100).toFixed(2)}%.`;
+    } else if (data.kind === 'video') {
+      const url = resultUrl(data.video_url), webm = data.video_type === 'video/webm';
+      $('video').hidden = !webm; $('preview').hidden = webm; $('video-download').href = url;
+      if (webm) $('video').src = url; else $('preview').src = resultUrl(data.preview_url);
+      $('details').textContent = `${data.frames} кадров; ${data.fps.toFixed(2)} кадр/с; ${data.duration.toFixed(2)} с. Кадров с маской: ${data.marked_frames}.`;
+    } else throw new Error('Неизвестный формат ответа сервера.');
+    $('result').hidden = false; $('status').textContent = 'Обработка завершена.';
+  } catch (error) { $('status').textContent = error.message || 'Не удалось обработать файл.'; }
+  finally { $('submit').disabled = $('file').disabled = false; }
+});
+</script>
+</html>

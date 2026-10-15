@@ -22,7 +22,7 @@ Subsequent allowed TRAIN-only server diagnostics, reported by the parent:
 | Raw + fresh moments, batch8 | 4/4 finite update steps, total loss 0.87922–1.46174 |
 | EMA + fresh moments, batch8 | 4/4 finite update steps, total loss 0.90934–1.35355 |
 | Batch8 route counts head0/head1, steps1–4 | 6/2, 3/5, 4/4, 8/0 in all three cases |
-| Separate baseline-EMA warm MoE, actual BF16 batch8 training | Parent reports finite progress at steps21 and41 |
+| Separate baseline-EMA warm MoE, actual BF16 batch8 training | Completed 6/6 epochs; best epoch3 AIC0.713108743 |
 
 The saved batch8 evidence is
 `artifacts/final-metrics/moe-resume-diagnostic-b8/diagnostic.json`, logged in
@@ -39,17 +39,47 @@ These Bayar sums are far from zero; CUDA reduction rounding near 1e-6 cannot
 bridge that margin. The earlier near-singular-denominator hypothesis is ruled
 out for this starting checkpoint. Negative Adam moments/BatchNorm variance and
 a generally unusable raw checkpoint are also unsupported by these observations.
-Batch8 now also exercises mixed-route forward/backward successfully. The old
-NaN has **not reproduced**; this is not evidence that its cause was identified
-or fixed. Four finite steps cannot establish full-epoch stability. The separate
-warm-MoE progress uses a different baseline-EMA parent and is not a reproduction
-of the cold epoch6 resume.
+Batch8 also exercised mixed-route forward/backward successfully in this bounded
+diagnostic. It did not reproduce the original NaN, and did not establish a fix
+or full-epoch stability. The later ordinary guarded resume did fail numerically,
+as recorded below. The separate completed warm MoE uses a different
+baseline-EMA parent and is not a reproduction of the cold epoch6 resume.
 
 The native stage2 baseline replay at inference defaults produced AIC
 0.713365830 versus the original 0.713367944 (difference about -0.0000021).
 That train-validation observation makes batch/cuDNN numerical differences an
 inadequate explanation of the large externally reported discrepancy. No
 contest-test signal is used to select a change.
+
+## Guarded actual resume: numerical failure recurred
+
+After the six-epoch warm MoE finished, the ordinary cold-MoE epoch6 → 7 resume
+ran at BF16/batch8 on instance56007062 with the new guards. The parent reports
+finite running-loss logs at step4 (**0.9842**) and step21 (**1.0495**), followed
+by **exit1** with `RuntimeError` for a nonfinite total gradient norm in
+`torch.nn.utils.clip_grad_norm_` called by `aic.engine.train_one_epoch`.
+
+No epoch7 checkpoint was saved. The protected original epoch6 best/last remain
+unchanged. The guard prevented the failing optimizer/scheduler/EMA update; it
+is detection/protection, not a fix for the underlying numerical instability.
+Keep it enabled. Earlier successful updates in the incomplete epoch are not a
+completed training result.
+
+The failure location is more specific than the original running NaN log: this
+step reached clipping after the finite-loss check and backward. It still does
+not establish whether individual gradients were NaN/Inf or a norm reduction
+overflowed over otherwise finite gradients. The supplied logs do not identify
+the exact failing tensor/operator or prove that its mechanism is identical to
+the initial unguarded attempt. Four-step diagnostics were insufficient to rule
+out the later training failure.
+
+The cold experiment is frozen at its best completed epoch6, AIC0.69120423851.
+Its EMA/saved-threshold submission was validated, logged to Comet and saved on
+the Mac at `artifacts/experiments/b4-768-moe/b4-768-moe.zip`, SHA256
+`8a3e2cce959e502d379abdbd80e64bc7637e4b917d2758a7a66aba973b2d8073`.
+This is not an epoch7 result or evidence of a successful resume. The separate
+warm-MoE run completed all six epochs, best epoch3 AIC0.71310874297 and last
+epoch6 AIC0.71073260356; see `final_experiments.md` for its frozen ZIP.
 
 ## Immediate protection
 
@@ -105,23 +135,21 @@ Meaningful differences remain:
    failures but are not a substitute for matching the batch. A gradient norm
    itself can overflow even if each individual gradient is finite.
 
-## Smallest next step
+## Remaining evidence needed
 
-After the current warm-MoE experiment completes, resume ordinary epoch6 → 7
-training with the new loss/gradient fail-fast guards, retaining the protected
-original epoch6 best/last checkpoints. They have not been overwritten by the
-failed run or in-memory diagnostics. A successful short diagnostic does not
-justify claiming a fix, resetting moments, changing LR, clamping Bayar or
-changing the architecture. No additional diagnostic run is currently needed.
+The planned guarded resume has now been attempted and failed; repeating it
+unchanged or disabling the guard is not supported by these observations. Keep
+the protected epoch6 source files and the failure log. No moment reset, LR
+change, Bayar clamp or architecture fix is justified as a demonstrated remedy.
 
-If the actual resume fails again, retain the first failing batch's materialized
-augmented RGB/GT/labels/routes and available RNG state. Reload the protected
-checkpoint and compare the same batch before/after backward/update, including
-the real trainer's per-step EMA operation. Check whether EMA updates leave raw
-state unchanged. Only then vary one axis, such as BF16/FP32 or mixed/pure forced
-routes, while holding the input tensors fixed. Pure routes remain a computation
-diagnostic, never a GT-dependent inference policy. This distinguishes replay/
-augmentation differences and EMA parity from a reproducible model operation.
+If a further numerical investigation is authorized, it needs the failing
+materialized augmented RGB/GT/labels/routes and available RNG state, together
+with individual-gradient finiteness/norm information. Compare that same batch
+before/after backward/update from the protected checkpoint, including the real
+trainer's EMA operation and whether it leaves raw state unchanged. Only then
+vary one axis, such as BF16/FP32 or mixed/pure forced routes. Pure routes remain
+a computation diagnostic, never a GT-dependent inference policy. This report
+update did not run another diagnostic or change training code.
 
 The local installed SMP 0.5.0 source does not support the proposed
 `encoder_weights=None` parameter-order explanation for `timm-efficientnet-b4`:
@@ -135,7 +163,8 @@ explain an already invalid first loss from a freshly loaded model.
 
 This report update performed no remote action, `.env` read, GPU run or code
 change. Batch8 results were read from the saved local TRAIN-only diagnostic;
-warm-MoE progress and preserved-checkpoint status were supplied by the parent.
+the guarded-resume failure and protected-checkpoint status were supplied by the
+parent. Completed-run metrics were checked against local training histories.
 The exact NaN origin remains unproven. Submission
 export remains once per completed experiment, from its best VAL checkpoint;
 diagnostic steps and intermediate epochs do not trigger ZIP creation.

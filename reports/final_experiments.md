@@ -1,8 +1,11 @@
 # Финальные эксперименты: slava-stage2-eda-moe
 
-Статус на 15 октября 2026: baseline завершил 10/10 эпох, warm-single — 6/6;
-warm-MoE продолжает run из 6 эпох, получены epoch1–3. MaxViT@512 подготовлен
-для следующего запуска, но ещё не обучался. Итоговое сравнение не завершено.
+Статус на 15 октября 2026, после 08:21 UTC: baseline завершил 10/10 эпох,
+warm-single и warm-MoE — 6/6. Cold-MoE сохранён после 6 полных эпох;
+guarded resume в epoch7 завершился ошибкой нечисловой нормы градиента до
+сохранения новой эпохи. MaxViT@512 с ImageNet normalization начал обучение
+08:15 UTC; первая эпоха дала AIC0.37220012347 около08:21 UTC, это не итог run.
+Итоговое сравнение и калибровка политик ещё не завершены.
 Метрики ниже получены на выделенной stage2 train-validation, не на leaderboard.
 Comet project: `aiijc26-slava-stage2-eda-moe`.
 
@@ -94,7 +97,26 @@ holdout и сдвиг clean-домена не покрыты. Alternate RGB/scen
 
 Два PS/stage1 и FLUX experts используют общий encoder и clean/fake classifier;
 RGB router выбирает один decoder. Запуск следует после single-head на том же
-manifest, sampler/seed и аугментациях. [Comet MoE](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/37149ce9150843969c759c482759d558). Результаты будут добавлены после обучения.
+manifest, sampler/seed и аугментациях. [Comet MoE](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/37149ce9150843969c759c482759d558).
+Cold-run остановлен после 6 полных эпох; best6 имеет AIC0.6912042385055028,
+Dice0.5617665989265426, FPR0.10185185185185185, mask/class/min-area
+0.65/0.7/0. Его последующие попытки epoch7 не дали нового checkpoint.
+
+Последняя ordinary BF16/batch8 попытка на56007062 с fail-fast guard успела
+напечатать loss0.9842 на step4 и1.0495 на step21, затем завершилась exit1:
+`RuntimeError` nonfinite total gradient norm в `clip_grad_norm_`. Исходные
+best/last6 защищены, epoch7 не сохранён. Это подтверждённая повторная числовая
+ошибка, но не установленная её причина; guard сохраняется включённым.
+[Разбор диагностики и ограничений](resume_nan_diagnostic.md).
+
+Frozen best6 EMA checkpoint SHA256:
+`5e7955612a48676fa6ce8c2fba15bed23447d05eb8891482b473ac2a2627cdff`.
+После завершения cold-эксперимента на доступных полных эпохах создан,
+валидирован и привязан к Comet один ZIP:
+`artifacts/experiments/b4-768-moe/b4-768-moe.zip`, SHA256
+`8a3e2cce959e502d379abdbd80e64bc7637e4b917d2758a7a66aba973b2d8073`.
+ZIP сохранён на Mac; test использован только для frozen inference.
+
 Strict B4@768 model forward с одним выбранным decoder — 84.015902 GFLOPs.
 Полный путь до PNG на H100 80 GB пока не измерен. Для воспроизводимого замера
 подготовлен scripts/benchmark_final.py; он использует только stage2 validation,
@@ -149,8 +171,7 @@ Native zero-step AIC проверяется при порогах parent до о
 и разные градиенты при forced-family batches подтверждены синтетически. На
 RTX4090 прошли все шесть warm-start/zero-step тестов, включая CUDA FP16/BF16,
 оба варианта forensic stem и mixed routes. На момент подготовки этих проверок
-реальное дообучение ещё не запускалось; теперь warm-single завершён, warm-MoE
-обучается.
+реальное дообучение ещё не запускалось; теперь оба warm-run завершили 6 эпох.
 Тогда локальный набор содержал 48 tests, 44 PASS, 4 SKIP (3 CUDA, optional datasets).
 
 ### Завершённый warm-single: 6/6
@@ -194,20 +215,42 @@ SHA256 ZIP: `64a1e6b6e3af3f380875dcbb828593473d49ca893de4fb13497a7c3a3c72e84d`.
 использован только для frozen inference. Более ранний ZIP epoch2 подготовлен
 до уточнения политики и не является итоговым артефактом этого завершённого run.
 
-### Warm-MoE: обучение ещё продолжается
+### Завершённый warm-MoE: 6/6
 
 Две головы инициализированы тем же baseline EMA; initial native AIC
-≈0.71336753. Из запланированных 6 эпох сейчас получены AIC epoch1 ≈0.400557,
-epoch2 ≈0.399690, epoch3 **0.7131087429660858**. Router accuracy около 0.84
-на positives двух этапов — не доказательство качества локализации и не
-stage2-only метрика. Улучшение epoch3 не делает незавершённый run победителем.
-Наблюдения по ранним эпохам и границы причинных выводов вынесены в
-[отдельный warm-MoE diagnostic](warm_moe_diagnostic.md); здесь его не подменяем.
+0.7133675319497944, delta к parent около−4.1e−7.
+[Comet warm-MoE](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/1d6795d2dfd44d5baba4027c7bc52feb).
 
-### Следующий подготовленный контроль: MaxViT@512
+| Epoch | Native stage2 AIC | Dice positive | FPR clean | Mask / class / min-area |
+|---|---:|---:|---:|---|
+| 1 | 0.4005569620594672 | 0.25626973098022615 | 0.08333333333333333 | 0.80 / 0.1 / 0 |
+| 2 | 0.3996900550692673 | 0.25628957032886720 | 0.09259259259259259 | 0.60 / 0 / 0 |
+| **3, best** | **0.7131087429660858** | **0.6206356988080257** | **0.16203703703703703** | **0.95 / 0 / 0** |
+| 4 | 0.7117387711437776 | 0.6160645391223270 | 0.15740740740740740 | 0.95 / 0 / 0 |
+| 5 | 0.7109365641263139 | 0.6173524116815129 | 0.16203703703703703 | 0.90 / 0.3 / 0 |
+| 6, last | 0.7107326035573341 | 0.6170448805942390 | 0.16203703703703703 | 0.95 / 0 / 0 |
 
-После cold-MoE resume запланирован `scripts/train_final_maxvit.sh`;
-**MaxViT@512 ещё не обучен**. Рецепт использует `tu-maxvit_tiny_tf_512.in1k`,
+Router accuracy0.849568 у best измерена на positives двух этапов, не stage2-only.
+Ранний провал FLUX восстановился к epoch3 без нового BN-fix; тогда же
+аномальная EMA variance последнего блока expert1 вернулась к обычному масштабу.
+Это временная связь, а не доказанная причина. Числа/ограничения сохранены в
+[warm-MoE diagnostic](warm_moe_diagnostic.md); отдельные веса epoch1 не сохранены.
+До posthoc best hard-route MoE не превосходит baseline AIC0.71336794408 или
+matched warm-single AIC0.72540065775. Политики ещё не откалиброваны.
+
+Best3 EMA checkpoint SHA256:
+`646ef390de43c26cad6dd17dc7aa38e5a6f0ea7f0ce94dbe3abd7bec1ebf385e`.
+После завершения всех 6 эпох его saved thresholds использованы для одного
+валидированного/Comet-logged ZIP, сохранённого на Mac:
+`artifacts/experiments/b4-768-moe-warm/b4-768-moe-warm.zip`, SHA256
+`a5641b8092fdabc5e0eae1428461a6eab012208bc46d6fc8a0415717e35da739`.
+
+### MaxViT@512: обучение началось, результат предварительный
+
+После завершившегося ошибкой cold-MoE resume в08:15 UTC запущен
+`scripts/train_final_maxvit.sh`. Первая эпоха около08:21 UTC:
+**AIC0.37220012347003567**. Это промежуточная validation, не финальный результат
+и не основание выбирать победителя. Рецепт использует `tu-maxvit_tiny_tf_512.in1k`,
 ImageNet initialization и `--encoder-normalization`, добавленный в commit
 `c4ba2b5`. Dataset сохраняет legacy ImageNet mean/std, а внутри модели перед
 forensic stem применяется аффинное преобразование к ожидаемым TF mean/std
@@ -218,7 +261,7 @@ forensic stem применяется аффинное преобразовани
 Для старых B4 checkpoint отсутствие флага означает `False`: дополнительного
 преобразования нет, state keys сохранены. CPU-регрессия на загруженном
 warm-single best при размере32 подтвердила побитно прежнее поведение B4.
-Эта проверка не подтверждает точность ещё не обученного MaxViT или H100 latency.
+Эта проверка не подтверждает итоговую точность MaxViT или H100 latency.
 
 Присланные образцы submission содержат 1 890 строк img_path/prediction_path;
 формат соответствует predictions/<stem>_pred.png и текущему aic.predict. Прочитаны
@@ -230,8 +273,8 @@ SHA256 template CSV: 57582352ae66652181202a5a8f7b2791e4e9868927c66adc49b7af8def4
 Дорогой H100 не арендован по пожеланию пользователя. SSH к hse-hpc не ответил;
 H100 80 GB deadline остаётся неподтверждённым. Для следующего обучения найден
 RTX4090 около $0.4833/h с 60 GB; перенос подготовленных 19 GB оценивается в
-$0.124 трафика. Это предложение ещё не арендовано. Основной сервер продолжает
-исходные pilots, чтобы не менять ход эксперимента; лимит общих расходов $20.
+$0.124 трафика. Это историческая оценка предложения до завершённого переноса;
+актуальный сервер/цена указаны в разделе расходов выше. Лимит всех расходов $20.
 
 Завершённый baseline: лучший checkpoint epoch8 AIC0.7133679440795548; last epoch10 AIC0.7086223829832987. Оба сохраняются на сервере до окончательного сравнения.
 
@@ -280,6 +323,8 @@ schedule. Старый checkpoint не сохранял RNG воркеров и 
 не является побитно тождественным непрерывному обучению. Частичные шаги
 эпохи7 отбрасываются. Код `scripts/resume_final_moe.sh` использует encoder
 weights none, поэтому дополнительного скачивания при возобновлении нет.
+Последующая guarded попытка на56007062 завершилась nonfinite-gradient ошибкой;
+эти настройки описывают план/попытку resume, а не успешное завершение epoch7.
 
 После пилота сравниваем контроль single-head warm и MoE warm от одной
 **baseline EMA epoch8**,6×12000,LR5e-5, одинаковые split/seed/аугментации.

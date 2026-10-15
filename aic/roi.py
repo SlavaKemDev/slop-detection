@@ -65,7 +65,6 @@ class GraphedSegmenter(torch.nn.Module):
         return self.outputs
 
 
-
 @torch.no_grad()
 def _run(model, img: np.ndarray) -> tuple[np.ndarray, float]:
     device = next(model.parameters()).device
@@ -76,25 +75,51 @@ def _run(model, img: np.ndarray) -> tuple[np.ndarray, float]:
     return torch.sigmoid(mask_logits.float())[0, 0].cpu().numpy(), float(torch.sigmoid(cls_logits.float()).item())
 
 
-def roi_predict(img: np.ndarray, model_a, size_a: int, model_b, size_b: int, interpolation: int):
-    """RGB uint8 HxWx3 -> (A map, ROI map, cls_A, cls_B), maps at native HxW."""
+def _window_score(small: np.ndarray, k: int, select: str) -> np.ndarray:
+    """Score of a k x k window centred at each cell of the 8x-reduced A map."""
+    if select == "mass":  # total probability in the window: favours the largest predicted blob
+        return cv2.boxFilter(small, -1, (k, k), normalize=False, borderType=cv2.BORDER_CONSTANT)
+    if select == "peak":  # strongest local response: small confident edits win over large weak ones
+        return cv2.GaussianBlur(small, (0, 0), sigmaX=max(1.0, k / 8))
+    raise ValueError(f"unknown window selection: {select}")
+
+
+def roi_predict(img: np.ndarray, model_a, size_a: int, crops, interpolation: int,
+                select: str = "mass", fuse: str = "replace"):
+    """RGB uint8 HxWx3 -> (A map, ROI map, cls_A, [cls_B per crop]), maps at native HxW.
+
+    ``crops`` is a list of (model_b, size_b); windows are taken greedily, each excluding the cells
+    already covered, so a second crop looks at the next most suspicious region.
+    """
     h, w = img.shape[:2]
     pa, cls_a = _run(model_a, cv2.resize(img, (size_a, size_a), interpolation=interpolation))
     pa = cv2.resize(pa, (w, h), interpolation=cv2.INTER_LINEAR)
-    if min(h, w) < size_b:  # no native crop fits: A only
-        return pa, pa, cls_a, cls_a
-    # window with the largest A mass, found on an 8x smaller map
+    roi, cls_b = pa.copy(), []
     small = cv2.resize(pa, (w // 8, h // 8), interpolation=cv2.INTER_AREA)
-    k = size_b // 8
-    mass = cv2.boxFilter(small, -1, (k, k), normalize=False, borderType=cv2.BORDER_CONSTANT)
-    cy, cx = np.unravel_index(int(mass.argmax()), mass.shape)
-    y0 = int(np.clip(cy * 8 - size_b // 2, 0, h - size_b))
-    x0 = int(np.clip(cx * 8 - size_b // 2, 0, w - size_b))
-    pb, cls_b = _run(model_b, np.ascontiguousarray(img[y0:y0 + size_b, x0:x0 + size_b]))
-    roi = pa.copy()
-    roi[y0:y0 + size_b, x0:x0 + size_b] = cv2.resize(pb, (size_b, size_b), interpolation=cv2.INTER_LINEAR)
+    for model_b, size_b in crops:
+        if min(h, w) < size_b:  # no native crop fits: A only
+            continue
+        k = size_b // 8
+        cy, cx = np.unravel_index(int(_window_score(small, k, select).argmax()), small.shape)
+        y0 = int(np.clip(cy * 8 - size_b // 2, 0, h - size_b))
+        x0 = int(np.clip(cx * 8 - size_b // 2, 0, w - size_b))
+        pb, cb = _run(model_b, np.ascontiguousarray(img[y0:y0 + size_b, x0:x0 + size_b]))
+        pb = cv2.resize(pb, (size_b, size_b), interpolation=cv2.INTER_LINEAR)
+        window = roi[y0:y0 + size_b, x0:x0 + size_b]
+        if fuse == "replace":
+            window[:] = pb
+        elif fuse == "max":
+            np.maximum(window, pb, out=window)
+        elif fuse == "mean":
+            window[:] = (pa[y0:y0 + size_b, x0:x0 + size_b] + pb) / 2
+        else:
+            raise ValueError(f"unknown fusion: {fuse}")
+        cls_b.append(cb)
+        small[y0 // 8:(y0 + size_b) // 8, x0 // 8:(x0 + size_b) // 8] = 0  # next crop looks elsewhere
     return pa, roi, cls_a, cls_b
 
 
-def gate_score(policy: str, cls_a: float, cls_b: float) -> float:
-    return {"A": cls_a, "B": cls_b, "AB": max(cls_a, cls_b), "none": 1.0}[policy]
+def gate_score(policy: str, cls_a: float, cls_b: list[float]) -> float:
+    """Frame-level clean/fake score; B crops vote with their maximum, frames without a crop use A."""
+    b = max(cls_b) if cls_b else cls_a
+    return {"A": cls_a, "B": b, "AB": max(cls_a, b), "none": 1.0}[policy]

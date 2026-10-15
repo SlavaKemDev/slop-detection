@@ -1,7 +1,8 @@
-"""Test inference of the two-pass ROI pipeline (aic.roi) and submission packing.
+"""Test inference of the ROI pipeline (aic.roi) and submission packing.
 
-Thresholds and the gate policy come from the stage2-val evaluation JSON (work_omp/eval_roi.py), never
-from test data. Output layout matches aic.predict: submission.csv + predictions/<stem>_pred.png (+ zip).
+Checkpoints, crop sizes, window selection, fusion, thresholds and the gate policy all come from the
+stage2-val evaluation JSON (scripts/eval_roi.py), never from test data. Output layout matches
+aic.predict: submission.csv + predictions/<stem>_pred.png (+ zip).
 """
 
 from __future__ import annotations
@@ -23,9 +24,7 @@ from .sources import make_source
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--a", required=True, help="full-frame checkpoint (pass A)")
-    p.add_argument("--b", required=True, help="native-crop checkpoint (pass B)")
-    p.add_argument("--policy-json", required=True, help="eval_roi.py output on stage2 val")
+    p.add_argument("--policy-json", required=True, help="scripts/eval_roi.py output on stage2 val")
     p.add_argument("--policy", default="roi_gateA", help="key in the policy JSON")
     p.add_argument("--data", required=True)
     p.add_argument("--test-csv", required=True)
@@ -36,17 +35,26 @@ def main() -> None:
                    help="fp16 CUDA-graph replay of both passes (latency); outputs match eager")
     args = p.parse_args()
 
-    policy = json.loads(Path(args.policy_json).read_text())[args.policy]
+    summary = json.loads(Path(args.policy_json).read_text())
+    policy, config = summary[args.policy], summary["config"]
     base_policy = args.policy.removesuffix("_safe")
     gate = {"A_only": "A", "roi_gateA": "A", "roi_gateB": "B", "roi_gateAB": "AB"}[base_policy]
-    model_a, size_a, gf_a, saved = load_segmenter(args.a)
-    model_b, size_b, gf_b, _ = load_segmenter(args.b)
-    if gf_a + gf_b >= 100.0:
-        raise SystemExit(f"pipeline is {gf_a + gf_b:.2f} strict GFLOPs, over the 100 limit")
-    interp = encoder_preprocessing(saved["encoder"])["interpolation"]
+    model_a, size_a, gf_a, saved = load_segmenter(config["a"])
+    loaded = {}
+    for path in config["b"]:
+        if path not in loaded:
+            model, size, flops, _ = load_segmenter(path)
+            loaded[path] = [GraphedSegmenter(model, size) if args.cuda_graphs else model, size, flops]
+    total = gf_a + sum(loaded[b][2] for b in config["b"])
+    if total >= 100.0:
+        raise SystemExit(f"pipeline is {total:.2f} strict GFLOPs, over the 100 limit")
     if args.cuda_graphs:
-        model_a, model_b = GraphedSegmenter(model_a, size_a), GraphedSegmenter(model_b, size_b)
-    print(f"A {size_a}px + B {size_b}px = {gf_a + gf_b:.3f} GFLOPs; policy {args.policy}: {policy}", flush=True)
+        model_a = GraphedSegmenter(model_a, size_a)
+    crops = [(loaded[b][0], loaded[b][1]) for b in config["b"]]
+    assert [size_a] + [c[1] for c in crops] == config["sizes"], "checkpoints changed since validation"
+    interp = encoder_preprocessing(saved["encoder"])["interpolation"]
+    print(f"sizes {config['sizes']} = {total:.3f} GFLOPs, select={config['select']} fuse={config['fuse']}; "
+          f"policy {args.policy}: {policy}", flush=True)
 
     with open(args.test_csv, newline="", encoding="utf-8") as f:
         rows = [r["img_path"].strip() for r in csv.DictReader(f)]
@@ -56,7 +64,8 @@ def main() -> None:
     sub = []
     for i, rel in enumerate(rows):
         img = np.asarray(Image.open(io.BytesIO(source.read(args.path_prefix + rel))).convert("RGB"))
-        pa, roi, cls_a, cls_b = roi_predict(img, model_a, size_a, model_b, size_b, interp)
+        pa, roi, cls_a, cls_b = roi_predict(img, model_a, size_a, crops, interp,
+                                            select=config["select"], fuse=config["fuse"])
         prob = pa if base_policy == "A_only" else roi
         mask = prob >= policy["mask_t"]
         if gate_score(gate, cls_a, cls_b) < policy["cls_t"]:

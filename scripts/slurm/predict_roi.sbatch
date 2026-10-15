@@ -6,19 +6,19 @@
 #SBATCH --time=00:40:00
 #SBATCH --output=/scratch/ws/aaturevich-aic/logs/%x-%j.out
 
-# Stage2 test inference of the two-pass ROI pipeline with the policy chosen on stage2 val
-# (work_omp/eval_roi.py JSON), then a format check of the zip against the official template.
-# Usage: A=<ckpt> B=<ckpt> POLICY_JSON=<json> POLICY=roi_gateA NAME=<out name> sbatch predict_roi.sbatch
+# Stage2 test inference of the ROI pipeline exactly as validated (checkpoints, sizes, selection,
+# fusion, thresholds from the scripts/eval_roi.py JSON), then a format check against the template.
+# Usage: POLICY_JSON=<json> POLICY=roi_gateA NAME=<out name> sbatch predict_roi.sbatch
 
 set -euo pipefail
 W=/scratch/ws/aaturevich-aic
 PY=$W/venv_s2/bin/python
 TEST=$W/data_stage2/test_stage2
 OUT=$W/submissions_omp/$NAME
-: "${A:?}" "${B:?}" "${POLICY_JSON:?}" "${POLICY:?}" "${NAME:?}"
+: "${POLICY_JSON:?}" "${POLICY:?}" "${NAME:?}"
 cd "$W/work_omp/code"
 nvidia-smi --query-gpu=name --format=csv,noheader
-"$PY" -m aic.predict_roi --a "$A" --b "$B" --policy-json "$POLICY_JSON" --policy "$POLICY" \
+"$PY" -m aic.predict_roi --policy-json "$POLICY_JSON" --policy "$POLICY" \
   --data "$TEST" --test-csv "$TEST/test.csv" --out "$OUT" --zip
 "$PY" - "$OUT.zip" "$TEST" <<'EOF'
 import io, sys, zipfile

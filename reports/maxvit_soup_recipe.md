@@ -1,10 +1,21 @@
 # Fixed MaxViT576 control/v5-core weight soup
 
-Подготовлен один posthoc эксперимент: **равное усреднение полных EMA state
-двух завершённых six-epoch single-head children**, control и v5-core.
-Это пока код и synthetic-проверки; реальный native VAL проход не запускался,
-результат качества неизвестен. Коэффициент 0.5 фиксирован заранее;
+15 октября 2026 в19:26:37 UTC завершён один posthoc эксперимент:
+**равное усреднение полных EMA state двух завершённых six-epoch single-head
+children**, control и v5-core. Native VAL AIC **0.8755638412394613**,
+positive Dice0.7873037285864959, FPR6/432, gates0.55/0.99/0.
+Это ниже текущего calibrated MoE0.8782086519548886; выигрыша нет.
+Коэффициент 0.5 фиксирован заранее;
 alpha-grid, дообучения и новых экспертов нет.
+
+[Comet](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/92a1c25be27047bb8e7b99fd6f273f42).
+Один итоговый ZIP **2834115 bytes**, SHA256
+`95b5ec9d74d01c7b352e4ce988eeee919eaca06154b37d5e6333f94b7d563488`,
+сохранён вместе с JSON/NPZ в
+`artifacts/experiments/maxvit-576-control-v5-core-soup05/`.
+Source/local SHA, все1890 native PNG, бинарность, CSV coverage/order и размеры
+проверены collector; proof `maxvit_collection_verification.json`.
+Веса проигравшего soup на Mac не скачивались.
 
 Оба children должны происходить от одного base EMA **epoch12** с SHA256
 `eec0137d859d7ffc301a9fc9c2d079e7811b882df07c4ec59a2ecbaec72db9e3`.

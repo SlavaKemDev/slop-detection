@@ -181,6 +181,8 @@ class DatasetConfig:
     forensic_size: int | None = None
     # RGB view is input_scale*size (model pixel_unshuffle); the mask target stays at size
     input_scale: int = 1
+    # train only: native-resolution input_size crops instead of a resized full frame (ROI refiner)
+    native_crop: bool = False
 
     def __post_init__(self) -> None:
         for name in ("size", "augmentation_size", "forensic_size", "input_scale"):
@@ -298,7 +300,14 @@ class ManipulationDataset(Dataset):
 
         orig_h, orig_w = img.shape[:2]
         size = self.cfg.size
-        if self.cfg.train:
+        label = float(self.labels[idx])
+        if self.cfg.train and self.cfg.native_crop:
+            img, mask = self._native_crop(img, mask, self.cfg.input_size, label > 0.5, mask_interpolation)
+            out = self.augs(image=img, mask=mask)
+            img, mask = out["image"], out["mask"]
+            # a crop that misses the edit is clean content for this model
+            label = float(mask.max() > 0.5)
+        elif self.cfg.train:
             canvas = self.cfg.canvas_size
             img = cv2.resize(img, (canvas, canvas), interpolation=self.cfg.interpolation)
             mask = cv2.resize(mask, (canvas, canvas), interpolation=mask_interpolation)
@@ -311,11 +320,33 @@ class ManipulationDataset(Dataset):
         return {
             **rgb_views(img, self.cfg.input_size, self.cfg.forensic_size, self.cfg.interpolation),
             "mask": torch.from_numpy(mask.astype(np.float32)).unsqueeze(0),
-            "label": torch.tensor(float(self.labels[idx])),
+            "label": torch.tensor(label),
             "index": idx,
             "orig_h": orig_h,
             "orig_w": orig_w,
         }
+
+    def _native_crop(self, img: np.ndarray, mask: np.ndarray, crop: int, positive: bool,
+                     mask_interpolation: int) -> tuple[np.ndarray, np.ndarray]:
+        """Native-scale crop (ROI refiner): around a random edit pixel with jitter for 80% of
+        positives, uniformly elsewhere; frames smaller than the crop are upscaled to fit."""
+        h, w = img.shape[:2]
+        if min(h, w) < crop:
+            scale = crop / min(h, w)
+            w, h = int(np.ceil(w * scale)), int(np.ceil(h * scale))
+            img = cv2.resize(img, (w, h), interpolation=self.cfg.interpolation)
+            mask = cv2.resize(mask, (w, h), interpolation=mask_interpolation)
+        ys, xs = np.nonzero(mask > 0.5) if positive else ((), ())
+        if len(ys) and np.random.random() < 0.8:
+            k = np.random.randint(len(ys))
+            jitter = np.random.randint(-crop // 3, crop // 3 + 1, size=2)
+            cy, cx = ys[k] + jitter[0], xs[k] + jitter[1]
+        else:
+            cy, cx = np.random.randint(h), np.random.randint(w)
+        y0 = int(np.clip(cy - crop // 2, 0, h - crop))
+        x0 = int(np.clip(cx - crop // 2, 0, w - crop))
+        return (np.ascontiguousarray(img[y0:y0 + crop, x0:x0 + crop]),
+                np.ascontiguousarray(mask[y0:y0 + crop, x0:x0 + crop]))
 
     def load_native_mask(self, idx: int, shape: tuple[int, int]) -> np.ndarray:
         """GT в исходном размере для validation, идентичного test postprocessing."""

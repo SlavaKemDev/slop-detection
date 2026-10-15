@@ -42,8 +42,8 @@ srun --ntasks=1 --cpus-per-task="${SLURM_CPUS_PER_TASK:-8}" \
   --encoder-weights none \
   --decoder unet \
   --decoder-channels 128 64 32 16 8 \
-  --size 576 \
-  --img-size 576 \
+  --size "${SIZE:-576}" \
+  --img-size "${SIZE:-576}" \
   --drop-path 0.1 \
   --forensic-activation abs \
   --no-decoder-attention \

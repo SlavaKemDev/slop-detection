@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
+import torch.nn.functional as F
 from PIL import Image, ImageDraw
 from torch.utils.data import DataLoader
 
@@ -75,6 +76,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--img-size", type=int, default=None)
     parser.add_argument("--input-unshuffle", type=int, default=1,
                         help="feed an r*size RGB as pixel_unshuffle(r) channels; mask stays at size")
+    parser.add_argument("--native-crop", action="store_true",
+                        help="train on native-resolution size crops (ROI refiner); val stays full frame")
     parser.add_argument("--drop-path", type=float, default=0.0)
     parser.add_argument("--no-forensic-stem", "--no-forensic-branch",
                         dest="no_forensic_stem", action="store_true")
@@ -229,6 +232,12 @@ def _load_relaxed(model: torch.nn.Module, state: dict[str, torch.Tensor]) -> Non
             r2 = mine.shape[1] // value.shape[1]
             state = {**state, key: value.repeat_interleave(r2, dim=1) / r2}
             print(f"relaxed load: {key} expanded {tuple(value.shape)} -> {tuple(mine.shape)}", flush=True)
+        elif (mine is not None and key.endswith("relative_position_bias_table") and mine.shape != value.shape
+              and mine.shape[0] == value.shape[0]):
+            # MaxViT at another img_size: bicubic resize of the relative position bias table
+            resized = F.interpolate(value[None].float(), size=mine.shape[-2:], mode="bicubic",
+                                    align_corners=False)[0].to(value.dtype)
+            state = {**state, key: resized}
     compatible = {
         key: value for key, value in state.items()
         if key in own and own[key].shape == value.shape
@@ -618,7 +627,8 @@ def main() -> None:
         DatasetConfig(size=args.size, train=True, aug_preset=args.aug_preset,
                       seed=args.seed, interpolation=preprocessing["interpolation"],
                       soft_mask=args.soft_mask, forensic_size=args.forensic_size,
-                      augmentation_size=args.augmentation_size, input_scale=args.input_unshuffle),
+                      augmentation_size=args.augmentation_size, input_scale=args.input_unshuffle,
+                      native_crop=args.native_crop),
     )
     val_dataset = ManipulationDataset(
         val_index, val_image_source, mask_source,

@@ -34,12 +34,18 @@ classification продолжают обучаться на clean-примера
 ## Запуск и проверка
 
 `bash scripts/train_final_maxvit_fusion.sh` на согласованном GPU-сервере:
-MaxViT-T@512, 10×12 000 samples, batch8/workers6, LR2e-4, EMA0.99,
+MaxViT-T@512, 16×16 000 samples, batch8/workers6, LR2e-4, EMA0.99,
 75% stage2 / 30% clean, тот же grouped manifest SHA
 `2cda35ff539da10f9ef57c195f7ed0e5d2679105117c504d65904634d82ff329`.
 Существующий output не перезаписывается; при отсутствии index launcher
 останавливается, а не скачивает данные. Comet project:
 `aiijc26-slava-stage2-eda-moe`, run `maxvit-512-fusion-posdice`.
+
+Длиннее обучаем только этот ещё не запущенный fresh-рецепт: 256 000 draws
+вместо 120 000 у пилота дают в ожидании около 6.9 прохода по stage2 positives
+и 3.8 по выбранным stage1 positives. Это ещё одно отличие совместного рецепта,
+а не измеренный самостоятельный эффект количества update. Ожидаемые примерно
+два часа на текущей RTX4090 стоят около $0.9 и входят в общий лимит $20.
 
 Локальный smoke на одном синтетическом RGB512, без pretrained download:
 `FlopCounterMode` дал **91.395183616 GFLOPs** model forward и 33 427 371

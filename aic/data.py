@@ -187,6 +187,8 @@ class DatasetConfig:
     teacher_size: int | None = None
     # train only: probability of resampling any frame to a nearby non-aligned size + JPEG re-save
     resample_aug: float = 0.0
+    # train only: probability that a clean frame becomes a synthetic, generator-agnostic edit
+    synth_prob: float = 0.0
 
     def __post_init__(self) -> None:
         for name in ("size", "augmentation_size", "forensic_size", "input_scale", "teacher_size"):
@@ -205,6 +207,57 @@ class DatasetConfig:
     def canvas_size(self) -> int:
         return self.augmentation_size or max(self.input_size, self.forensic_size or self.size,
                                              self.teacher_size or self.size)
+
+
+def _random_region(h: int, w: int) -> np.ndarray:
+    """Soft blob mask: rotated ellipse or random polygon, area log-uniform in 0.2%..10% of the frame."""
+    area = np.exp(np.random.uniform(np.log(0.002), np.log(0.10))) * h * w
+    hard = np.zeros((h, w), np.uint8)
+    cy, cx = np.random.randint(h), np.random.randint(w)
+    if np.random.random() < 0.5:
+        ratio = np.random.uniform(0.4, 2.5)
+        a = np.sqrt(area / np.pi * ratio)
+        cv2.ellipse(hard, (int(cx), int(cy)), (max(2, int(a)), max(2, int(area / np.pi / max(a, 1)))),
+                    float(np.random.uniform(0, 180)), 0, 360, 1, -1)
+    else:
+        r = np.sqrt(area / np.pi)
+        angles = np.sort(np.random.uniform(0, 2 * np.pi, np.random.randint(5, 10)))
+        radii = r * np.random.uniform(0.6, 1.4, len(angles))
+        pts = np.stack([cx + radii * np.cos(angles), cy + radii * np.sin(angles)], 1).astype(np.int32)
+        cv2.fillPoly(hard, [pts], 1)
+    sigma = np.random.uniform(1.0, 4.0)
+    return np.clip(cv2.GaussianBlur(hard.astype(np.float32), (0, 0), sigma) * 1.2, 0, 1)
+
+
+def synthesize_edit(img: np.ndarray, soft: bool) -> tuple[np.ndarray, np.ndarray]:
+    """Generator-agnostic manipulation of a clean frame (training data only).
+
+    Region content is replaced by one of: classical inpainting (cv2.inpaint), copy-move from elsewhere
+    in the same frame, or a self-blend (the region re-sampled, re-coloured and re-compressed); the
+    result is alpha-blended through a feathered mask. Teaches seams/resampling inconsistencies that
+    every editor leaves, instead of traces of the three stage2 generators only.
+    """
+    h, w = img.shape[:2]
+    alpha = _random_region(h, w)
+    if alpha.max() < 0.5:
+        return img, np.zeros((h, w), np.float32 if soft else np.uint8)
+    kind = np.random.randint(3)
+    if kind == 0:
+        fake = cv2.inpaint(img, (alpha > 0.05).astype(np.uint8), 5,
+                           cv2.INPAINT_TELEA if np.random.random() < 0.5 else cv2.INPAINT_NS)
+    elif kind == 1:
+        dy, dx = np.random.randint(-h // 3, h // 3 + 1), np.random.randint(-w // 3, w // 3 + 1)
+        fake = np.roll(img, (dy, dx), axis=(0, 1))
+    else:
+        s = np.random.uniform(0.5, 0.9)
+        small = cv2.resize(img, (max(8, int(w * s)), max(8, int(h * s))), interpolation=cv2.INTER_AREA)
+        fake = cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+        fake = fake * np.random.uniform(0.9, 1.1, 3) + np.random.uniform(-10, 10, 3)
+        fake = recompress(np.clip(fake, 0, 255).astype(np.uint8), int(np.random.randint(70, 96)))
+    a = alpha[..., None]
+    out = np.clip(img.astype(np.float32) * (1 - a) + fake.astype(np.float32) * a, 0, 255).astype(np.uint8)
+    out = recompress(out, 100)  # everything in stage2 is a q100 4:4:4 JPEG
+    return out, (alpha if soft else (alpha > 0.5).astype(np.uint8))
 
 
 def rgb_views(image: np.ndarray, size: int, forensic_size: int | None,
@@ -314,6 +367,9 @@ class ManipulationDataset(Dataset):
         orig_h, orig_w = img.shape[:2]
         size = self.cfg.size
         label = float(self.labels[idx])
+        if self.cfg.train and label < 0.5 and np.random.random() < self.cfg.synth_prob:
+            img, mask = synthesize_edit(img, soft=mask.dtype == np.float32)
+            label = 1.0
         if self.cfg.train and self.cfg.native_crop:
             img, mask = self._native_crop(img, mask, self.cfg.input_size, label > 0.5, mask_interpolation)
             out = self.augs(image=img, mask=mask)

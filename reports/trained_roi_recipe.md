@@ -1,4 +1,4 @@
-# Обучаемый native ROI: фиксированные A448 + B384
+# Обучаемый native ROI: warm EMA576 → фиксированные A448 + B384
 
 Подготовлен один двухмодельный рецепт; результатов обучения на момент этой
 записи нет. Цель — дать fine-модели нативные пиксели небольшой области,
@@ -14,18 +14,46 @@ backbone в двух проходах не переносится в этот р
 
 Обе модели — single-head `tu-maxvit_tiny_tf_512.in1k`, UNet
 `(64,32,16,8,8)`, forensic branch, encoder normalization и forensic fusion.
-Они независимо начинают с уже кешированных ImageNet weights. Старые
-stage1-trained checkpoints, warm-start и перенос positional weights из A
-в B не используются. `HF_HUB_OFFLINE=1` запрещает launcher скачивать веса;
-перед реальным запуском требуется проверить наличие нужного кеша.
+Обе независимо инициализируются **одним и тем же EMA** завершённого
+16-epoch `maxvit-576-fusion-posdice/best.pth` на нашем frozen final fold.
+Это parent, обученный из ImageNet, без warm-init, ROI и v5 loss. Старые
+stage1-trained checkpoints не используются. B инициализируется parent576,
+а A подключается к B отдельно как замороженная coarse-модель для VAL и
+инференса. `encoder_weights=none` и `HF_HUB_OFFLINE=1` исключают pretrained
+downloads при создании новых моделей.
 
 Каждая модель обучается **6 × 16 000** sampled rows: batch8/workers6,
-seed42, AdamW LR2e-4 для decoder/classifier/forensic и 4e-5 для encoder
-(`encoder_lr_scale=0.2`), EMA0.99, stage2 fraction0.75 и negative fraction0.3.
+seed42, свежие AdamW и scheduler, LR3e-5 для всех параметров
+(`encoder_lr_scale=1`), EMA0.99, stage2 fraction0.75 и negative fraction0.3.
 Аугментации stage1 — base, stage2 — lightfreq. Loss исходный:
 pixel BCE по всему batch + positive-only Dice + 0.5 classification BCE;
 `v5_core_loss=False`. Никакого дополнительного loss/threshold/size grid в
 этот launcher не добавлено.
+
+## Ограниченный перенос геометрии
+
+Новый `--roi-warm-start` вместе с `--init-from P --init-from-ema` включает
+отдельный `init_roi_from_576`; прежний generic warm-helper сохраняет запрет
+смены разрешения. Переносятся все EMA tensors, включая decoder, classifier
+и forensic branch. Изменяются только **22** известные
+`net.encoder.model.stages_{s}.blocks.{b}.attn_{block,grid}.attn.rel_pos.relative_position_bias_table`.
+Для576 окно18 и TF bias35×35 превращаются в окно14/bias27×27 у A448 либо
+окно12/bias23×23 у B384; число heads2/4/8/16 сохраняется.
+
+Используется установленный timm `resize_rel_pos_bias_table` с восстановлением
+TF3D shape, как в штатном `checkpoint_filter_fn`. Остальные state keys,
+формы, dtype/layout и конечность значений проверяются до единственного
+strict load; parent tensors не изменяются. Target разрешён только single
+fusion/slim64 normalized A448 либо native-crop B384, epochs6 и
+`roi_warm_start=True`. Parent обязан иметь полную adjacent history1..16,
+реальный best epoch, EMA и тот же manifest.
+
+`initialization`/`initial.json` фиксируют recipe `maxvit576_ema_to_roi`,
+parent epoch/epochs16, `source_state=ema`, source_size576, target_size,
+`resized_bias_tables=22`, manifest и SHA256 исходного checkpoint. Изменение
+attention geometry и resize входа не сохраняют функцию576: **равенство AIC
+zero-step новому и исходному parent не требуется и не заявляется**. Качество
+проверяется обычной native VAL в ходе этих шести эпох.
 
 ## Crop применяется только при обучении B
 
@@ -69,11 +97,18 @@ predict/Comet logs. Проверяется фактический SHA256 frozen 
 `2cda35ff539da10f9ef57c195f7ed0e5d2679105117c504d65904634d82ff329`.
 Разбиение и validation rows не меняются, partial runs не принимаются.
 
+До старта A проверяются завершённый16 parent и его best EMA; его SHA256
+фиксируется. Перед и после обучения **каждой** модели проверяется
+неизменность parent576; после обучения initializer SHA сопоставляется с
+metadata нового checkpoint. Обе модели должны ссылаться на один P; подмена initializer,
+incomplete history или изменение P останавливают последовательность.
+
 После A проверяются полная история1..6, фактическая лучшая эпоха и EMA.
 Её checkpoint SHA фиксируется и проверяется перед B и после B. Primary
 checkpoint B содержит собственные model/EMA и self-contained `roi_coarse`:
 выбранный EMA A, её args, precision, manifest, source SHA и epoch anchor.
-Bundle валидируется; зависимость от внешнего пути A для инференса отсутствует.
+Bundle также сохраняет warm-initialization provenance A. Bundle валидируется;
+зависимости от внешних путей P/A для инференса нет.
 Best B обязан соответствовать полной истории шести эпох совместной VAL.
 
 Порядок фиксирован: **train A → completed-best guard → один best ZIP A →
@@ -97,6 +132,9 @@ downloads дал A448 **52.133554752 GFLOPs**, B384 **37.093523712 GFLOPs**,
 Synthetic CPU tests проверяют crop/focus/uniform bounds, RGB–GT alignment,
 post-augmentation labels, отсутствие crop и новых RNG calls в legacy/VAL,
 фиксированные launcher flags/offline mode, защиту всех выходов, завершённость
-A/B, неизменность coarse SHA, embedded provenance и остановку при ошибках.
+A/B и parent16, неизменность parent/coarse SHA, совпадение initializer SHA,
+embedded provenance и остановку при ошибках. Отдельные adapter tests
+сравнивают перенос448/384 со штатным timm filter и проверяют atomic rejection
+неподдерживаемых metadata/tensors и сохранение legacy warm-size guard.
 Настоящее обучение, тестовые RGB и реальные checkpoint weights локально
 для этих проверок не загружались.

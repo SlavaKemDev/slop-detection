@@ -81,6 +81,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--teacher", default=None,
                         help="frozen checkpoint to distil from (its own input size, same augmented frame)")
     parser.add_argument("--kd-weight", type=float, default=0.0)
+    parser.add_argument("--resample-aug", type=float, default=0.0,
+                        help="probability of resampling any train frame to a nearby odd size + q100 re-save")
     parser.add_argument("--drop-path", type=float, default=0.0)
     parser.add_argument("--no-forensic-stem", "--no-forensic-branch",
                         dest="no_forensic_stem", action="store_true")
@@ -637,7 +639,8 @@ def main() -> None:
                       seed=args.seed, interpolation=preprocessing["interpolation"],
                       soft_mask=args.soft_mask, forensic_size=args.forensic_size,
                       augmentation_size=args.augmentation_size, input_scale=args.input_unshuffle,
-                      native_crop=args.native_crop, teacher_size=teacher_size),
+                      native_crop=args.native_crop, teacher_size=teacher_size,
+                      resample_aug=args.resample_aug),
     )
     val_dataset = ManipulationDataset(
         val_index, val_image_source, mask_source,

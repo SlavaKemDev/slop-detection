@@ -185,6 +185,8 @@ class DatasetConfig:
     native_crop: bool = False
     # train only: extra RGB view for a distillation teacher at its own input size
     teacher_size: int | None = None
+    # train only: probability of resampling any frame to a nearby non-aligned size + JPEG re-save
+    resample_aug: float = 0.0
 
     def __post_init__(self) -> None:
         for name in ("size", "augmentation_size", "forensic_size", "input_scale", "teacher_size"):
@@ -261,6 +263,14 @@ class ManipulationDataset(Dataset):
         if quality:
             # Выравнивание профиля сжатия; иначе quality станет признаком метки
             img = recompress(img, quality)
+        if self.cfg.train and np.random.random() < self.cfg.resample_aug:
+            # stage2 clean originals are all resized to multiples of 16, edits mostly are not: resample
+            # both classes to a nearby odd size and re-save, so resize traces stop predicting the label
+            h, w = img.shape[:2]
+            dh, dw = np.random.randint(-12, 13, size=2)
+            img = np.asarray(Image.fromarray(img).resize((max(64, w + int(dw)), max(64, h + int(dh))),
+                                                         Image.BICUBIC))
+            img = recompress(img, 100)
         return img
 
     def _load_mask(self, idx: int, shape: tuple[int, int]) -> np.ndarray:

@@ -13,6 +13,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aic.engine import expert_mask_thresholds
+from aic.roi import roi_enabled
 
 
 def sha256(path):
@@ -59,6 +60,8 @@ def log_submission(run_dir, submission, validation):
     thresholds = expert_mask_thresholds(best, saved.get("num_experts", 1))
     if thresholds is not None:
         metadata.update(threshold_expert0=thresholds[0], threshold_expert1=thresholds[1])
+    if roi_enabled(saved):
+        metadata["roi_policy"] = dict(saved["roi_policy"])
     from comet_ml import ExistingExperiment
     experiment = ExistingExperiment(previous_experiment=comet["key"], log_code=False,
                                     log_env_details=False, log_env_host=False, log_env_gpu=False, log_env_cpu=False,

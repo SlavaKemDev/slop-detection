@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import platform
@@ -27,6 +28,7 @@ from aic.data import TestDataset
 from aic.engine import expert_mask_thresholds
 from aic.flops_check import LIMIT_GFLOPS, LIMIT_MS, strict_gflops
 from aic.model import build_model
+from aic.roi import ROI_POLICY, infer_native_roi, roi_enabled
 from aic.sources import make_source
 
 
@@ -44,6 +46,7 @@ class SelectedExpert(torch.nn.Module):
 @torch.no_grad()
 def benchmark(args, checkpoint):
     saved = checkpoint["args"]
+    use_roi = roi_enabled(saved)
     best = checkpoint.get("best", {})
     expert_thresholds = expert_mask_thresholds(best, saved.get("num_experts", 1))
     manifest_path = Path(args.index)
@@ -79,13 +82,18 @@ def benchmark(args, checkpoint):
     if channels_last:
         model = model.to(memory_format=torch.channels_last)
     amp_dtype = torch.bfloat16 if checkpoint.get("amp_dtype") == "bfloat16" else torch.float16
-    gflops = [strict_gflops(SelectedExpert(model, expert) if model.num_experts > 1 else model,
-                           saved["size"], device) for expert in range(model.num_experts)]
+    if use_roi:
+        roi_gflops = [strict_gflops(model, ROI_POLICY[key], device) for key in ("coarse_size", "fine_size")]
+        gflops = [sum(roi_gflops)]
+    else:
+        gflops = [strict_gflops(SelectedExpert(model, expert) if model.num_experts > 1 else model,
+                               saved["size"], device) for expert in range(model.num_experts)]
     assert max(gflops) <= LIMIT_GFLOPS, f"selected branch exceeds 100 GFLOPs: {gflops}"
 
     threshold, cls_threshold, min_area = (best.get("threshold", .5),
                                          best.get("cls_threshold", 0.), best.get("min_area", 0.))
-    dataset = TestDataset(selected["img_path"].tolist(), make_source(args.data), size=saved["size"])
+    source = make_source(args.data)
+    dataset = None if use_roi else TestDataset(selected["img_path"].tolist(), source, size=saved["size"])
 
     def synchronize():
         if device == "cuda":
@@ -94,30 +102,41 @@ def benchmark(args, checkpoint):
     def infer(index, png_path):
         synchronize()
         marks = [time.perf_counter()]
-        sample = dataset[index]
-        images = sample["image"].unsqueeze(0)
-        if device == "cuda":
-            images = images.pin_memory()
-        marks.append(time.perf_counter())
-        images = images.to(device, non_blocking=True)
-        if channels_last:
-            images = images.to(memory_format=torch.channels_last)
-        synchronize()
-        marks.append(time.perf_counter())
-        with torch.autocast(device_type=device, dtype=amp_dtype, enabled=device == "cuda"):
-            if expert_thresholds is None:
-                mask_logits, cls_logits = model(images)
-            else:
-                mask_logits, cls_logits, router_logits = model(images, return_router=True)
-        synchronize()
-        marks.append(time.perf_counter())
-        probabilities = torch.sigmoid(mask_logits.float()).cpu().numpy()[0, 0]
-        cls_probability = torch.sigmoid(cls_logits.float().flatten()).cpu().numpy()[0]
-        synchronize()
-        marks.append(time.perf_counter())
-        h, w = sample["orig_h"], sample["orig_w"]
-        probability = cv2.resize(probabilities, (w, h), interpolation=cv2.INTER_LINEAR)
-        mask_threshold = threshold if expert_thresholds is None else expert_thresholds[int(router_logits.argmax(1).item())]
+        if use_roi:
+            original = np.asarray(Image.open(io.BytesIO(source.read(selected.iloc[index]["img_path"]))).convert("RGB"))
+            h, w = original.shape[:2]
+            marks.append(time.perf_counter())
+            probability, cls_probability = infer_native_roi(model, original, device, amp_dtype, channels_last)
+            synchronize()
+            marks.append(time.perf_counter())
+            mask_threshold = threshold
+            names = ("read", "roi_inference", "postprocess", "png_save")
+        else:
+            sample = dataset[index]
+            images = sample["image"].unsqueeze(0)
+            if device == "cuda":
+                images = images.pin_memory()
+            marks.append(time.perf_counter())
+            images = images.to(device, non_blocking=True)
+            if channels_last:
+                images = images.to(memory_format=torch.channels_last)
+            synchronize()
+            marks.append(time.perf_counter())
+            with torch.autocast(device_type=device, dtype=amp_dtype, enabled=device == "cuda"):
+                if expert_thresholds is None:
+                    mask_logits, cls_logits = model(images)
+                else:
+                    mask_logits, cls_logits, router_logits = model(images, return_router=True)
+            synchronize()
+            marks.append(time.perf_counter())
+            probabilities = torch.sigmoid(mask_logits.float()).cpu().numpy()[0, 0]
+            cls_probability = torch.sigmoid(cls_logits.float().flatten()).cpu().numpy()[0]
+            synchronize()
+            marks.append(time.perf_counter())
+            h, w = sample["orig_h"], sample["orig_w"]
+            probability = cv2.resize(probabilities, (w, h), interpolation=cv2.INTER_LINEAR)
+            mask_threshold = threshold if expert_thresholds is None else expert_thresholds[int(router_logits.argmax(1).item())]
+            names = ("read_preprocess", "h2d", "forward", "d2h", "postprocess", "png_save")
         mask = probability >= mask_threshold
         if cls_probability < cls_threshold or mask.mean() < min_area:
             mask = np.zeros_like(mask)
@@ -130,7 +149,6 @@ def benchmark(args, checkpoint):
             output = np.asarray(png)
             assert png.mode == "L" and output.shape == (h, w)
             assert set(np.unique(output)).issubset({0, 255})
-        names = ("read_preprocess", "h2d", "forward", "d2h", "postprocess", "png_save")
         durations = {name: 1000 * (end - start) for name, start, end in zip(names, marks, marks[1:])}
         durations["full"] = 1000 * (marks[-1] - marks[0])
         return {"img_path": selected.iloc[index]["img_path"], "label": int(selected.iloc[index]["label"]),
@@ -140,7 +158,7 @@ def benchmark(args, checkpoint):
         directory = Path(directory)
         for _ in range(3):
             infer(0, directory / "warmup.png")
-        samples = [infer(i, directory / f"sample_{i}.png") for i in range(len(dataset))]
+        samples = [infer(i, directory / f"sample_{i}.png") for i in range(len(selected))]
     latency = {name: {"p50_ms": float(np.percentile([r["ms"][name] for r in samples], 50)),
                       "p95_ms": float(np.percentile([r["ms"][name] for r in samples], 95)),
                       "max_ms": float(max(r["ms"][name] for r in samples))}
@@ -185,6 +203,10 @@ def benchmark(args, checkpoint):
     }
     if expert_thresholds is not None:
         report["model"].update(threshold_expert0=expert_thresholds[0], threshold_expert1=expert_thresholds[1])
+    if use_roi:
+        report["model"]["roi_policy"] = dict(saved["roi_policy"])
+        report["strict_gflops_roi_passes"] = roi_gflops
+        report["measurement"] += " ROI inference includes both448/640 forwards, selection, preprocessing and transfers."
     output = Path(args.out)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
@@ -220,7 +242,8 @@ def main():
         experiment.log_asset(args.out)
         print(json.dumps({"report": str(Path(args.out).resolve()), "comet": experiment.url,
                           "hardware": report["hardware"], "calibration": report["calibration"],
-                          "full": report["latency"]["full"], "forward": report["latency"]["forward"]}, indent=2))
+                          "full": report["latency"]["full"], "forward": report["latency"].get("forward"),
+                          "roi_inference": report["latency"].get("roi_inference")}, indent=2))
     finally:
         experiment.end()
 

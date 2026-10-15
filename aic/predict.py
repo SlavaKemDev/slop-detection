@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import zipfile
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from tqdm.auto import tqdm as _tqdm
 from .data import TestDataset
 from .engine import expert_mask_thresholds
 from .model import build_model
+from .roi import infer_native_roi, roi_enabled
 from .sources import make_source
 
 
@@ -60,6 +62,9 @@ def main() -> None:
     ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     saved = ckpt["args"]
     best = ckpt.get("best", {})
+    use_roi = roi_enabled(saved)
+    if use_roi and args.batch_size != 1:
+        raise ValueError("Frozen native ROI inference requires --batch-size 1")
     expert_thresholds = expert_mask_thresholds(best, saved.get("num_experts", 1), args.threshold)
 
     # Пороги по умолчанию — подобранные на валидации
@@ -94,9 +99,12 @@ def main() -> None:
     print(f"тестовых изображений: {len(rows)}", flush=True)
 
     source = make_source(args.data)
-    ds = TestDataset([args.path_prefix + r for r in rows], source, size=saved["size"])
-    loader = DataLoader(ds, batch_size=args.batch_size, shuffle=False,
-                        num_workers=args.num_workers, pin_memory=True)
+    if use_roi:
+        loader = rows
+    else:
+        ds = TestDataset([args.path_prefix + r for r in rows], source, size=saved["size"])
+        loader = DataLoader(ds, batch_size=args.batch_size, shuffle=False,
+                            num_workers=args.num_workers, pin_memory=True)
 
     out_dir = Path(args.out)
     pred_dir = out_dir / "predictions"
@@ -105,26 +113,31 @@ def main() -> None:
     sub_rows = []
     idx = 0
     for batch in tqdm(loader, desc="predict"):
-        images = batch["image"].to(device, non_blocking=True)
-        if channels_last:
-            images = images.to(memory_format=torch.channels_last)
-        with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype,
-                            enabled=device == "cuda"):
-            if expert_thresholds is None:
-                mask_logits, cls_logits = model(images)
-            else:
-                mask_logits, cls_logits, router_logits = model(images, return_router=True)
-        probs = torch.sigmoid(mask_logits.float()).cpu().numpy()[:, 0]
-        cls_probs = torch.sigmoid(cls_logits.float().flatten()).cpu().numpy()
-        if expert_thresholds is not None:
-            routes = router_logits.argmax(1).cpu().numpy()
+        if use_roi:
+            original = np.asarray(Image.open(io.BytesIO(source.read(args.path_prefix + batch))).convert("RGB"))
+            probability, cls_probability = infer_native_roi(model, original, device, amp_dtype, channels_last)
+            probs, cls_probs = probability[None], [cls_probability]
+        else:
+            images = batch["image"].to(device, non_blocking=True)
+            if channels_last:
+                images = images.to(memory_format=torch.channels_last)
+            with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype,
+                                enabled=device == "cuda"):
+                if expert_thresholds is None:
+                    mask_logits, cls_logits = model(images)
+                else:
+                    mask_logits, cls_logits, router_logits = model(images, return_router=True)
+            probs = torch.sigmoid(mask_logits.float()).cpu().numpy()[:, 0]
+            cls_probs = torch.sigmoid(cls_logits.float().flatten()).cpu().numpy()
+            if expert_thresholds is not None:
+                routes = router_logits.argmax(1).cpu().numpy()
 
         for i in range(probs.shape[0]):
-            h, w = int(batch["orig_h"][i]), int(batch["orig_w"][i])
+            h, w = probs[i].shape if use_roi else (int(batch["orig_h"][i]), int(batch["orig_w"][i]))
             # Растягиваем вероятности и только потом бинаризуем: пороговать в
             # рабочем разрешении и увеличивать готовую маску — значит получить
             # ступенчатую границу и потерять доли Dice
-            prob_full = cv2.resize(probs[i], (w, h), interpolation=cv2.INTER_LINEAR)
+            prob_full = probs[i] if use_roi else cv2.resize(probs[i], (w, h), interpolation=cv2.INTER_LINEAR)
             mask_threshold = threshold if expert_thresholds is None else expert_thresholds[int(routes[i])]
             m = prob_full >= mask_threshold
             # Кадр признан чистым либо пятно слишком мало — отдаём пустую маску

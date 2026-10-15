@@ -146,32 +146,37 @@ def collect_val_stats(
     kind: np.ndarray | None = None,
     channels_last: bool = False,
     native_masks: bool = False,
+    native_predict=None,
 ) -> ValStats:
     """Один проход по валидации со сбором статистик по сетке порогов."""
     model.eval()
+    if native_predict is not None and (not native_masks or getattr(model, "num_experts", 1) != 1):
+        raise ValueError("native_predict requires native masks and one model expert")
     thr_t = torch.as_tensor(thresholds, device=device, dtype=torch.float32)
 
     dice_rows, area_rows, labels, cls_probs = [], [], [], []
     route_predictions, route_targets = [], []
     for batch in tqdm(loader, desc=desc, leave=False):
-        images = batch["image"].to(device, non_blocking=True)
-        if channels_last:
-            images = images.to(memory_format=torch.channels_last)
-        masks = batch["mask"].to(device, non_blocking=True)
+        if native_predict is None:
+            images = batch["image"].to(device, non_blocking=True)
+            if channels_last:
+                images = images.to(memory_format=torch.channels_last)
+            masks = batch["mask"].to(device, non_blocking=True)
 
-        with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype,
-                            enabled=device.startswith("cuda")):
-            if getattr(model, "num_experts", 1) > 1:
-                mask_logits, cls_logits, route_logits = model(images, return_router=True)
-                route_predictions.append(route_logits.argmax(1).cpu().numpy())
-                route_targets.append(batch["expert"].numpy())
-            else:
-                mask_logits, cls_logits = model(images)
-        probs = torch.sigmoid(mask_logits.float())
+            with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype,
+                                enabled=device.startswith("cuda")):
+                if getattr(model, "num_experts", 1) > 1:
+                    mask_logits, cls_logits, route_logits = model(images, return_router=True)
+                    route_predictions.append(route_logits.argmax(1).cpu().numpy())
+                    route_targets.append(batch["expert"].numpy())
+                else:
+                    mask_logits, cls_logits = model(images)
+            probs = torch.sigmoid(mask_logits.float())
 
         if native_masks:
             import cv2
             ds = loader.dataset
+            native_cls = []
             for j, idx in enumerate(batch["index"].tolist()):
                 # Same resize-before-threshold as submission, including tiny native GT regions.
                 original = ds._load_image(idx)
@@ -179,7 +184,14 @@ def collect_val_stats(
                 h, w = original.shape[:2]
                 if mask.shape != (h, w):
                     mask = cv2.resize(mask.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST).astype(bool)
-                p = cv2.resize(probs[j, 0].cpu().numpy(), (w, h), interpolation=cv2.INTER_LINEAR)
+                if native_predict is None:
+                    p = cv2.resize(probs[j, 0].cpu().numpy(), (w, h), interpolation=cv2.INTER_LINEAR)
+                else:
+                    p, cls_probability = native_predict(model, original, device, amp_dtype, channels_last)
+                    if (p.shape != (h, w) or p.dtype != np.float32 or not np.isfinite(p).all()
+                            or not np.isfinite(cls_probability) or not 0 <= cls_probability <= 1):
+                        raise ValueError("native_predict must return finite native FP32 probabilities and class probability")
+                    native_cls.append(cls_probability)
                 gt_sum = mask.sum()
                 dice_row, area_row = [], []
                 for threshold in thresholds:
@@ -190,7 +202,8 @@ def collect_val_stats(
                 dice_rows.append(np.asarray([dice_row]))
                 area_rows.append(np.asarray([area_row]))
             labels.append(batch["label"].numpy())
-            cls_probs.append(torch.sigmoid(cls_logits.float().flatten()).cpu().numpy())
+            cls_probs.append(torch.sigmoid(cls_logits.float().flatten()).cpu().numpy() if native_predict is None
+                             else np.asarray(native_cls, dtype=np.float32))
             continue
 
         gt_bool = masks > 0.5

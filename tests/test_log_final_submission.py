@@ -9,6 +9,7 @@ from unittest import mock
 
 import torch
 
+from aic.roi import ROI_POLICY
 from scripts.log_final_submission import log_submission
 
 
@@ -54,6 +55,21 @@ class SubmissionLoggingTest(unittest.TestCase):
                 metadata = log_submission(root, submission, validation)
                 self.assertEqual((metadata["threshold_expert0"], metadata["threshold_expert1"]), (.7, .9))
                 self.assertTrue(all(type(metadata[key]) is float for key in ("threshold_expert0", "threshold_expert1")))
+                calibrated["args"].update(encoder="timm-efficientnet-b4", size=768, no_forensic_stem=False,
+                    num_experts=1, encoder_normalization=False, forensic_fusion=False,
+                    decoder_channels=[256, 128, 64, 32, 16], roi_policy=dict(ROI_POLICY))
+                for key in ("threshold_expert0", "threshold_expert1"):
+                    calibrated["best"].pop(key)
+                torch.save(calibrated, root / "best.pth")
+                metadata = log_submission(root, submission, validation)
+                self.assertEqual(metadata["roi_policy"], ROI_POLICY)
+                self.assertEqual(json.loads(Path(str(submission) + ".comet.json").read_text())["roi_policy"], ROI_POLICY)
+                calibrated["args"]["roi_policy"]["version"] = 2
+                torch.save(calibrated, root / "best.pth")
+                constructor.reset_mock()
+                with self.assertRaisesRegex(ValueError, "Unknown ROI"):
+                    log_submission(root, submission, validation)
+                constructor.assert_not_called()
                 for flag in ("coverage_and_order_verified", "png_mode_and_binary_verified", "native_sizes_verified"):
                     with self.subTest(flag=flag):
                         constructor.reset_mock()

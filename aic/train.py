@@ -78,6 +78,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--dice-weight", type=float, default=1.0)
     p.add_argument("--positive-only-dice", action="store_true",
                    help="усреднять Dice loss только по непустым GT; BCE/classification сохраняют негативы")
+    p.add_argument("--v5-core-loss", action="store_true",
+                   help="fixed positive BCE+Dice, .5 Lovasz, .1 negative-area hinge and .5 all-image cls BCE")
     p.add_argument("--bce-weight", type=float, default=1.0)
     p.add_argument("--focal", action="store_true")
     p.add_argument("--ema-decay", type=float, default=0.999)
@@ -308,6 +310,7 @@ def main() -> None:
         bce_weight=args.bce_weight, dice_weight=args.dice_weight,
         cls_weight=args.cls_weight, use_focal=args.focal,
         positive_only_dice=args.positive_only_dice,
+        v5_core_loss=args.v5_core_loss,
     )
     optimizer = build_optimizer(model, args.lr, args.weight_decay, args.encoder_lr_scale)
     total_steps = len(train_loader) * args.epochs
@@ -338,6 +341,8 @@ def main() -> None:
             raise ValueError("Checkpoint uses different decoder_channels; pass the matching training widths")
         if args.resume and ckpt.get("args", {}).get("positive_only_dice", False) != args.positive_only_dice:
             raise ValueError("Resume checkpoint uses different positive_only_dice; pass the matching training flag")
+        if args.resume and ckpt.get("args", {}).get("v5_core_loss", False) != args.v5_core_loss:
+            raise ValueError("Resume checkpoint uses different v5_core_loss; pass the matching training flag")
         if args.resume and ckpt.get("args", {}).get("encoder_lr_scale", 1.) != args.encoder_lr_scale:
             raise ValueError("Resume checkpoint uses different encoder_lr_scale; pass the matching training scale")
         if args.resume and ckpt.get("manifest_sha256", split_hash) != split_hash:

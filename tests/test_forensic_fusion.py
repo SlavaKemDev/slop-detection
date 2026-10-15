@@ -176,20 +176,38 @@ class ForensicFusionTest(unittest.TestCase):
                     self.assertEqual(image.size, (16, 16))
                     self.assertTrue(set(np.unique(np.asarray(image))).issubset({0, 255}))
             self.assertFalse(checkpoint["args"]["positive_only_dice"])
+            self.assertFalse(checkpoint["args"]["v5_core_loss"])
             altered = {**checkpoint, "args": {**checkpoint["args"], "positive_only_dice": True}}
             positive_path = root / "positive-only.pth"
             torch.save(altered, positive_path)
+            core_path = root / "v5-core.pth"
+            torch.save({**checkpoint, "args": {**checkpoint["args"], "v5_core_loss": True}}, core_path)
             for source, override, error in ((path, ["--positive-only-dice"], "positive_only_dice"),
                     (positive_path, [], "positive_only_dice"),
+                    (path, ["--v5-core-loss"], "v5_core_loss"),
+                    (core_path, [], "v5_core_loss"),
                     (path, ["--decoder-channels", "256", "128", "64", "32", "16"], "decoder_channels")):
                 original_bytes = source.read_bytes()
                 with mock.patch("sys.argv", command + ["--resume", str(source)] + override), \
-                        mock.patch.object(train, "train_one_epoch") as epoch, mock.patch.object(torch, "save") as save:
+                        mock.patch.object(train, "train_one_epoch") as epoch, mock.patch.object(torch, "save") as save, \
+                        mock.patch.object(torch.optim.AdamW, "load_state_dict") as optimizer_load:
                     with self.assertRaisesRegex(ValueError, error):
                         train.main()
                     epoch.assert_not_called()  # Optimizer updates only occur inside the epoch.
                     save.assert_not_called()
+                    optimizer_load.assert_not_called()
                 self.assertEqual(source.read_bytes(), original_bytes)
+            parent_bytes = path.read_bytes()
+            with mock.patch("sys.argv", command + ["--out", str(root / "warm-core"), "--init-from", str(path),
+                    "--init-from-ema", "--positive-only-dice", "--v5-core-loss"]):
+                train.main()
+            warm = torch.load(root / "warm-core/best.pth", map_location="cpu", weights_only=False)
+            self.assertTrue(warm["args"]["v5_core_loss"])
+            self.assertTrue(warm["args"]["positive_only_dice"])
+            self.assertEqual(warm["initialization"]["source_state"], "ema")
+            self.assertIn("lovasz", warm["history"][0])
+            self.assertIn("neg_area", warm["history"][0])
+            self.assertEqual(path.read_bytes(), parent_bytes)
 
 
 if __name__ == "__main__":

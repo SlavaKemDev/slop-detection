@@ -196,6 +196,7 @@ def main():
               "encoder_normalization": saved.get("encoder_normalization", False),
               "forensic_fusion": saved.get("forensic_fusion", False),
               "encoder_lr_scale": saved.get("encoder_lr_scale", 1.),
+              "v5_core_loss": saved.get("v5_core_loss", False),
               "decoder_channels": list(saved.get("decoder_channels", (256, 128, 64, 32, 16))),
               "test_accessed": False, "validation_evaluated": False, "fresh_optimizer_policy": "saved LR and schedule, reset moments", "cases": {}}
     from comet_ml import Experiment
@@ -238,7 +239,8 @@ def main():
                 scaler = torch.amp.GradScaler(device, enabled=device == "cuda" and amp == torch.float16)
                 scaler.load_state_dict(checkpoint["scaler"])
                 criterion = SegmentationLoss(saved["bce_weight"], saved["dice_weight"], saved["cls_weight"], saved["focal"],
-                                             positive_only_dice=saved.get("positive_only_dice", False))
+                                             positive_only_dice=saved.get("positive_only_dice", False),
+                                             v5_core_loss=saved.get("v5_core_loss", False))
                 report["cases"][name] = diagnose_case(model, optimizer, loader, criterion, device, amp_dtype=amp,
                     channels_last=saved["channels_last"], router_weight=saved["router_weight"], scheduler=scheduler, scaler=scaler,
                     steps=args.steps)

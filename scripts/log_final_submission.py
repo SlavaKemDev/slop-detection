@@ -13,6 +13,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aic.engine import expert_mask_thresholds
+from aic.model import mean_experts_enabled
 from aic import roi
 from aic.roi import roi_enabled, validate_roi_bundle
 
@@ -47,6 +48,7 @@ def log_submission(run_dir, submission, validation):
     keep_small_masks = saved.get("keep_small_masks", False)
     if type(keep_small_masks) is not bool:
         raise ValueError("keep_small_masks must be a bool")
+    mean_experts = mean_experts_enabled(saved, best)
     roi_coarse = validate_roi_bundle(checkpoint)
     git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[1],
                          capture_output=True, text=True, check=False)
@@ -67,6 +69,8 @@ def log_submission(run_dir, submission, validation):
         metadata.update(threshold_expert0=thresholds[0], threshold_expert1=thresholds[1])
     if keep_small_masks:
         metadata["keep_small_masks"] = True
+    if mean_experts:
+        metadata["mean_experts"] = True
     if roi_enabled(saved):
         metadata["roi_policy"] = dict(saved["roi_policy"])
     if roi_coarse is not None:

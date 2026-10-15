@@ -359,7 +359,8 @@ def expert_mask_thresholds(best: dict, num_experts: int,
 
 def tune_expert_thresholds(stats: ValStats, routes: np.ndarray,
                            cls_thresholds: np.ndarray | None = None,
-                           min_areas: np.ndarray | None = None) -> dict:
+                           min_areas: np.ndarray | None = None,
+                           keep_small_masks: bool = False) -> dict:
     """Tune two mask thresholds using predicted RGB routes and shared gates."""
     routes = np.asarray(routes)
     if (routes.shape != (len(stats.label),)
@@ -372,7 +373,8 @@ def tune_expert_thresholds(stats: ValStats, routes: np.ndarray,
             selected = replace(stats, thresholds=np.array([threshold0]),
                 dice=np.where(routes == 0, stats.dice[:, i], stats.dice[:, j])[:, None],
                 area=np.where(routes == 0, stats.area[:, i], stats.area[:, j])[:, None])
-            candidate = tune_thresholds(selected, cls_thresholds, min_areas, neg_kinds=None)
+            candidate = tune_thresholds(selected, cls_thresholds, min_areas, neg_kinds=None,
+                                        keep_small_masks=keep_small_masks)
             if candidate["aic"] > best["aic"]:
                 best = {**candidate, "threshold_expert0": float(threshold0),
                         "threshold_expert1": float(threshold1)}

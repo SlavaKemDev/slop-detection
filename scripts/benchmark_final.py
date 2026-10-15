@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aic.data import TestDataset
 from aic.engine import expert_mask_thresholds, suppressed_by_gates
 from aic.flops_check import LIMIT_GFLOPS, LIMIT_MS, strict_gflops
-from aic.model import build_model
+from aic.model import build_model, mean_experts_enabled
 from aic.roi import (ROI_POLICY, infer_native_roi, infer_native_roi_pair, load_roi_coarse,
                      roi_enabled, validate_roi_bundle)
 from aic.sources import make_source
@@ -50,9 +50,10 @@ def benchmark(args, checkpoint):
     keep_small_masks = saved.get("keep_small_masks", False)
     if type(keep_small_masks) is not bool:
         raise ValueError("keep_small_masks must be a bool")
+    best = checkpoint.get("best", {})
+    mean_experts = mean_experts_enabled(saved, best)
     roi_coarse = validate_roi_bundle(checkpoint)
     use_roi = roi_enabled(saved)
-    best = checkpoint.get("best", {})
     expert_thresholds = expert_mask_thresholds(best, saved.get("num_experts", 1))
     manifest_path = Path(args.index)
     manifest_hash = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
@@ -79,7 +80,8 @@ def benchmark(args, checkpoint):
                         encoder_normalization=saved.get("encoder_normalization", False),
                         forensic_fusion=saved.get("forensic_fusion", False),
                         decoder_channels=tuple(saved.get("decoder_channels", (256, 128, 64, 32, 16))),
-                        img_size=saved["size"] if saved.get("forensic_fusion", False) else None)
+                        img_size=saved["size"] if saved.get("forensic_fusion", False) else None,
+                        **({"mean_experts": True} if mean_experts else {}))
     use_ema = bool(checkpoint.get("ema"))
     model.load_state_dict(checkpoint["ema"] if use_ema else checkpoint["model"])
     model = model.to(device).eval()
@@ -93,6 +95,8 @@ def benchmark(args, checkpoint):
             if coarse_model is not None else
             [strict_gflops(model, ROI_POLICY[key], device) for key in ("coarse_size", "fine_size")])
         gflops = [sum(roi_gflops)]
+    elif mean_experts:
+        gflops = [strict_gflops(model, saved["size"], device)]
     else:
         gflops = [strict_gflops(SelectedExpert(model, expert) if model.num_experts > 1 else model,
                                saved["size"], device) for expert in range(model.num_experts)]
@@ -214,6 +218,8 @@ def benchmark(args, checkpoint):
         report["model"].update(threshold_expert0=expert_thresholds[0], threshold_expert1=expert_thresholds[1])
     if keep_small_masks:
         report["model"]["keep_small_masks"] = True
+    if mean_experts:
+        report["model"]["mean_experts"] = True
     if use_roi:
         report["model"]["roi_policy"] = dict(saved["roi_policy"])
         report["strict_gflops_roi_passes"] = roi_gflops

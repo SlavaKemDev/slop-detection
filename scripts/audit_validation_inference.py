@@ -116,7 +116,7 @@ def main():
         raise ValueError("Unsupported ROI policy in scalar baseline audit")
     if {"threshold_expert0", "threshold_expert1"}.intersection(best):
         raise ValueError("Unsupported expert thresholds in scalar baseline audit")
-    if (saved.get("num_experts", 1) != 1 or not checkpoint.get("ema")
+    if (saved.get("num_experts", 1) != 1 or saved.get("mean_experts", False) is not False or not checkpoint.get("ema")
             or not saved.get("prepared_index") or not saved.get("native_val") or saved.get("limit_val")):
         raise ValueError("Expected the untruncated single-head baseline EMA with native fixed validation")
     if any(not np.isfinite(best[key]) or not 0 <= best[key] <= 1

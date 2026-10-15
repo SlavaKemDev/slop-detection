@@ -20,7 +20,7 @@ from torch.utils.data import DataLoader
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aic.data import DatasetConfig, ManipulationDataset
 from aic.engine import aic_from_stats, collect_val_stats, seed_worker, set_seed, tune_thresholds
-from aic.model import build_model
+from aic.model import build_model, mean_experts_enabled
 from aic.roi import ROI_MANIFEST_SHA256, infer_native_roi_pair, load_roi_coarse, validate_roi_bundle
 from aic.sources import make_source
 from scripts.evaluate_final_experts import final_validation
@@ -98,12 +98,14 @@ def evaluate_policies(stats, saved_policy: dict, keep_small_masks: bool = False)
 def frozen_model(parent: dict, state: dict, device: str):
     """Replay every inference architecture/geometry flag exactly as aic.predict."""
     saved = parent["args"]
+    mean_experts = mean_experts_enabled(saved, parent.get("best"))
     model = build_model(encoder=saved["encoder"], decoder=saved["decoder"], encoder_weights=None,
         use_forensic_stem=not saved["no_forensic_stem"], num_experts=saved.get("num_experts", 1),
         encoder_normalization=saved.get("encoder_normalization", False),
         forensic_fusion=saved.get("forensic_fusion", False),
         decoder_channels=tuple(saved.get("decoder_channels", (256, 128, 64, 32, 16))),
-        img_size=saved["size"] if saved.get("forensic_fusion", False) else None)
+        img_size=saved["size"] if saved.get("forensic_fusion", False) else None,
+        **({"mean_experts": True} if mean_experts else {}))
     model.load_state_dict(state, strict=True)
     model = model.to(device).eval()
     return model.to(memory_format=torch.channels_last) if saved.get("channels_last") else model

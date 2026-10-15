@@ -169,6 +169,8 @@ def main():
     torch.multiprocessing.set_sharing_strategy("file_system")
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     saved = checkpoint["args"]
+    if type(saved.get("mean_experts", False)) is not bool or saved.get("mean_experts", False):
+        raise ValueError("mean_experts checkpoints are inference-only; training diagnostics are forbidden")
     batch_size = saved["batch_size"] if args.batch_size is None else args.batch_size
     if batch_size < 1 or args.steps < 1:
         raise ValueError("Diagnostic batch size and step count must be positive")

@@ -377,6 +377,8 @@ def main() -> None:
     ckpt_path = args.resume or args.init_from
     if ckpt_path:
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if type(ckpt.get("args", {}).get("mean_experts", False)) is not bool or ckpt.get("args", {}).get("mean_experts", False):
+            raise ValueError("mean_experts checkpoints are inference-only; training/resume is forbidden")
         if args.resume and ckpt.get("args", {}).get("roi_warm_start", False) != args.roi_warm_start:
             raise ValueError("Resume checkpoint uses different roi_warm_start; pass the matching training flag")
         roi_coarse = validate_roi_bundle(ckpt)

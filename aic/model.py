@@ -109,6 +109,19 @@ class ForensicFeatures(nn.Module):
         return self.project(F.avg_pool2d(residuals, kernel_size=4, stride=4))
 
 
+def mean_experts_enabled(saved: dict, best: dict | None = None) -> bool:
+    """Validate the one inference-only probability-mean checkpoint policy."""
+    enabled = saved.get("mean_experts", False)
+    if type(enabled) is not bool:
+        raise ValueError("mean_experts must be a bool")
+    if enabled and (saved.get("num_experts", 1) != 2 or saved.get("decoder") != "unet"
+            or saved.get("forensic_fusion", False) is not True or saved.get("no_forensic_stem", False)
+            or saved.get("roi_policy") is not None
+            or any(key in (best or {}) for key in ("threshold_expert0", "threshold_expert1"))):
+        raise ValueError("mean_experts requires two forensic-fusion UNet heads, no ROI and scalar thresholds")
+    return enabled
+
+
 class ManipulationSegmenter(nn.Module):
     """Сегментатор с дополнительной головой «есть ли правка на кадре»."""
 
@@ -123,8 +136,11 @@ class ManipulationSegmenter(nn.Module):
         encoder_normalization: bool = False,
         forensic_fusion: bool = False,
         img_size: int | None = None,
+        mean_experts: bool = False,
     ):
         super().__init__()
+        self.mean_experts = mean_experts_enabled(dict(mean_experts=mean_experts, num_experts=num_experts,
+            decoder=decoder, forensic_fusion=forensic_fusion, no_forensic_stem=not use_forensic_stem))
         if num_experts not in (1, 2, 3):
             raise ValueError("num_experts должен быть 1, 2 или 3")
         if forensic_fusion and (decoder != "unet" or num_experts not in (1, 2) or not use_forensic_stem):
@@ -182,11 +198,13 @@ class ManipulationSegmenter(nn.Module):
 
     def forward(self, x: torch.Tensor, expert_index: torch.Tensor | None = None,
                 return_router: bool = False) -> tuple:
-        """Общий энкодер и top-1 декодер; expert_index задаётся только при обучении.
+        """Общий энкодер: default top-1, opt-in inference-only probability mean двух heads.
 
         Router обучается отдельно по семействам генераторов из train metadata;
         обычный вызов модели требует только RGB и возвращает прежние две головы.
         """
+        if self.mean_experts and (self.training or expert_index is not None):
+            raise ValueError("mean_experts is inference-only and forbids forced routes")
         if expert_index is not None:
             if (expert_index.shape != (x.shape[0],)
                     or expert_index.dtype not in (torch.int32, torch.int64)
@@ -218,6 +236,15 @@ class ManipulationSegmenter(nn.Module):
         if self.forensic_fusion:
             noise = F.interpolate(self.forensic(raw), size=x.shape[-2:], mode="bilinear", align_corners=False)
             forensic_residual = self.forensic_mix(noise)
+        if self.mean_experts:
+            logits0 = self.net.segmentation_head(self.net.decoder(features) + forensic_residual)
+            logits1 = self.extra_segmentation_heads[0](self.extra_decoders[0](features) + forensic_residual)
+            probability = (torch.sigmoid(logits0.float()) + torch.sigmoid(logits1.float())) * .5
+            if not torch.isfinite(probability).all():
+                raise ValueError("Non-finite mean_experts probability")
+            mask_logits = torch.logit(probability.clamp(torch.finfo(torch.float32).eps,
+                                                       1-torch.finfo(torch.float32).eps))
+            return (mask_logits, cls_logits, router_logits) if return_router else (mask_logits, cls_logits)
         mask_logits = features[-1].new_empty((x.shape[0], 1, x.shape[2], x.shape[3]))
         decoders = [self.net.decoder, *self.extra_decoders]
         heads = [self.net.segmentation_head, *self.extra_segmentation_heads]

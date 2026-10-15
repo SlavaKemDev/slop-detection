@@ -22,7 +22,7 @@ from tqdm.auto import tqdm as _tqdm
 
 from .data import TestDataset
 from .engine import expert_mask_thresholds, suppressed_by_gates
-from .model import build_model
+from .model import build_model, mean_experts_enabled
 from .roi import infer_native_roi, infer_native_roi_pair, load_roi_coarse, roi_enabled, validate_roi_bundle
 from .sources import make_source
 
@@ -65,6 +65,7 @@ def main() -> None:
     if type(keep_small_masks) is not bool:
         raise ValueError("keep_small_masks must be a bool")
     best = ckpt.get("best", {})
+    mean_experts = mean_experts_enabled(saved, best)
     roi_coarse = validate_roi_bundle(ckpt)
     use_roi = roi_enabled(saved)
     if use_roi and args.batch_size != 1:
@@ -86,6 +87,7 @@ def main() -> None:
         forensic_fusion=saved.get("forensic_fusion", False),
         decoder_channels=tuple(saved.get("decoder_channels", (256, 128, 64, 32, 16))),
         img_size=saved["size"] if saved.get("forensic_fusion", False) else None,
+        **({"mean_experts": True} if mean_experts else {}),
     )
     state = ckpt["ema"] if (args.use_ema and ckpt.get("ema")) else ckpt["model"]
     model.load_state_dict(state)

@@ -6,6 +6,43 @@ from aic.engine import EPS, ValStats, expert_mask_thresholds, tune_expert_thresh
 
 
 class ExpertThresholdTest(unittest.TestCase):
+    def test_small_mask_calibration_matches_binary_bruteforce_at_strict_one_percent_boundary(self):
+        labels = np.array([1, 0] * 4)
+        masks = np.zeros((8, 10, 100), dtype=bool)
+        masks[labels == 1, :, :1] = True
+        probs = np.full(masks.shape, .1)
+        for i, count in enumerate((9, 9, 10, 10, 11, 11, 8, 12)):
+            probs[i].flat[:count] = .9
+            probs[i].flat[count:count+3] = .5
+        cls, routes = np.array([.1, .1, .8, .1, .1, .8, .1, .1]), np.array([0, 1] * 4)
+        ts, cs, areas = np.array([.3, .7]), np.array([0., .5, .9]), np.array([0., .006])
+        preds = probs[:, None] >= ts[None, :, None, None]
+        dice = 2 * (preds & masks[:, None]).sum((2, 3)) / (preds.sum((2, 3)) + masks.sum((1, 2))[:, None] + EPS)
+        stats = ValStats(ts, dice, preds.mean((2, 3)), labels, cls)
+        for small in (False, True):
+            expected = {"aic": -1.}
+            for t0 in ts:
+                for t1 in ts:
+                    for ct in cs:
+                        for ma in areas:
+                            pred = probs >= np.where(routes == 0, t0, t1)[:, None, None]
+                            candidate_area = pred.mean((1, 2))
+                            class_fail = (cls < ct) & (candidate_area >= .01) if small else cls < ct
+                            pred[class_fail | (candidate_area < ma)] = False
+                            d = (2 * (pred & masks).sum((1, 2)) / (pred.sum((1, 2)) + masks.sum((1, 2)) + EPS))[labels == 1].mean()
+                            f = (pred.mean((1, 2))[labels == 0] >= .01).mean()
+                            specificity = 1-f
+                            score = 2*d*specificity/(d+specificity) if d+specificity else 0.
+                            if score > expected["aic"]:
+                                expected = dict(aic=score, dice_pos=d, fpr_neg=f, threshold=t0,
+                                    threshold_expert0=t0, threshold_expert1=t1, cls_threshold=ct, min_area=ma)
+            actual = tune_expert_thresholds(stats, routes, cs, areas, keep_small_masks=small)
+            self.assertEqual(actual, expected)
+            if not small:
+                self.assertEqual(actual, tune_expert_thresholds(stats, routes, cs, areas))
+        with self.assertRaisesRegex(ValueError, "bool"):
+            tune_expert_thresholds(stats, routes, cs, areas, keep_small_masks=1)
+
     def test_search_matches_independent_masks_and_gates_and_contains_scalar_policy(self):
         for seed in (42, 123):
             rng = np.random.default_rng(seed)

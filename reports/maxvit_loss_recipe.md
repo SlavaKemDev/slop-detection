@@ -1,8 +1,11 @@
 # Matched warm follow-ups: v5 core loss, контроль и family MoE2
 
 Подготовлены три запуска от **одного и того же завершённого
-16-epoch `maxvit-576-fusion-posdice/best.pth` EMA**. Реальных результатов этих
-follow-ups на момент подготовки нет. Один single-head контроль используется
+16-epoch `maxvit-576-fusion-posdice/best.pth` EMA**. Все три уже завершили6/6;
+raw best AIC v5-core0.8543721599, control0.8564160487, MoE0.8519618780.
+После frozen small-mask калибровки —0.8773247191/0.8690554839/0.8779924550;
+[полные результаты и provenance](final_experiments.md). Это один fold/seed,
+победы loss над контролем статистически не установлено. Один single-head контроль используется
 для двух сравнений: loss и family MoE2, без повторного обучения второго
 одинакового контроля. Старые stage1-trained веса не используются;
 переносится фиксированная идея loss из исторического рецепта.

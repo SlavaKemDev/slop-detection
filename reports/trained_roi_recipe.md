@@ -1,11 +1,50 @@
 # Обучаемый native ROI: warm EMA576 → фиксированные A448 + B384
 
-Подготовлен один двухмодельный рецепт; **обучение ROI ещё не запускалось**.
-Он следует только после успешного завершения всех трёх warm follow-ups
-v5-core → single-control → MoE. Цель — дать fine-модели нативные пиксели небольшой области,
-сохранив контекст coarse-модели и лимит вычислений. Размеры, sampling и
-обучение фиксируются до оценки VAL. Прежний posthoc B4 ROI с одним и тем же
-backbone в двух проходах не переносится в этот рецепт.
+Статус 15 октября 2026, 16:35 UTC: **A448 завершил 6/6 эпох**; best и last —
+epoch6. B384 завершил первую совместную VAL: AIC0.8783972196300925,
+Dice0.7918974755501476, FPR0.013888888888888888, gates0.9/0/0,
+tiny Dice0.5537479162501779. В epoch2 обучение остановлено guard нечислового
+градиента: history содержит только1/6, best/last epoch1 сохранены.
+Это **не завершённый six-epoch run**, ZIP B по промежуточной эпохе не создавался.
+Причина сбоя не установлена; оба downstream operator завершились exit1,
+GPU свободна, калибровки/JPEG-аудит вслед за ROI ещё не выполнялись.
+Нужны проверка checkpoint и TRAIN-only численная диагностика перед восстановлением.
+Первое A+B число не объявляется окончательным результатом ROI.
+Ниже — результат coarse A отдельно.
+
+| A448, native stage2 VAL | Значение |
+|---|---:|
+| AIC, best/last6 | **0.7721093067698639** |
+| Dice positives | 0.6824509304816755 |
+| FPR source-clean | 0.1111111111111111 |
+| Dice, GT<1% | 0.36901679303465657 |
+| Mask / class / min-area | 0.9 / 0 / 0 |
+
+[Comet A448](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/bdc216484c434a1da5699a9cdb85c767).
+Все 9 малых source-файлов/ZIP скачаны в
+`artifacts/experiments/maxvit-448-roi-coarse/`: SHA/bytes, полная history1..6
+и actual best6 проверены. ZIP **3 771 206 bytes**, SHA256
+`b8eabf6acf82d3e21759f1b3e7a3a92c8f8b1b5fedda3258a2954c5cb933a015`.
+CSV coverage/order и 1890 PNG L, только 0/255, проверены локально;
+серверная native-size validation подтверждена, все размеры совпали с
+проверенным baseline. Proof — `maxvit_collection_verification.json`.
+Веса A на Mac не скачивались; серверный best SHA256 из проверенного Comet sidecar:
+`0b92496146f0775897203bdd1c703db7a73f7386815f1f2789717115efa4275e`.
+
+Actual `initial.json` подтверждает `maxvit576_ema_to_roi`, parent EMA12 из
+16 эпох, SHA `eec0137d859d7ffc301a9fc9c2d079e7811b882df07c4ec59a2ecbaec72db9e3`,
+source576→target448, 22 resized bias tables и прежний manifest2cda35ff….
+`validation_semantics=geometry_changed_no_parent_AIC_replay`: равенство с
+parent при смене геометрии не заявлялось. A448 после шести эпох ниже выбранного
+576-parent (AIC0.8489271396621427) и текущей frozen MoE policy (AIC0.8779924549775528).
+Различаются геометрия и дообученные веса; это не изолированная оценка эффекта
+разрешения. A отдельно не заменяет текущий выбор; полное B-обучение ещё не завершено.
+
+Фиксированный двухмодельный рецепт запущен после завершения трёх warm follow-ups
+v5-core → single-control → MoE и четырёх frozen-калибровок. Цель — дать
+fine-модели нативные пиксели небольшой области, сохранив контекст coarse-модели
+и лимит вычислений. Размеры, sampling и обучение фиксировались до оценки VAL.
+Прежний posthoc B4 ROI с одним backbone в двух проходах не переносится в этот рецепт.
 
 `bash scripts/train_final_native_roi.sh` запускает последовательно:
 

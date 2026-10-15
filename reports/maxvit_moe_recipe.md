@@ -19,7 +19,9 @@ encoder. В новой ветке `forensic_fusion=True, num_experts=2` forensic
 segmentation head. Decoder/head независимы; на одном изображении работает
 одна пара. Forensic BN видит весь batch один раз, не подмножества семей.
 
-Новых flags и dense-forward API нет. Existing `expert_index` задаёт маршруты
+Действующий frozen ZIP использует hard routing. Отдельно подготовлена
+[posthoc mean-policy](maxvit_moe_posthoc_recipe.md) с флагом `mean_experts=True`;
+её качество ещё не оценено. Existing `expert_index` задаёт маршруты
 только для train; обычный inference выбирает `argmax(router(RGB))`.
 Train metadata задаёт expert0 для PS/stage1, expert1 для FLUX; clean получают
 маршрут в процессе обучения. Это два семейства преобразований, не два этапа.
@@ -93,10 +95,11 @@ forensic/encoder/mix вызов, один forensic BN update на batch, кон�
 ## CPU feasibility: обе головы с одним encoder, пока без inference policy
 
 15 октября отдельно проверена вычислимость двух decoder/head на общих
-features MaxViT576. Это **исследовательский профиль**, а не реализованный
-output ensemble: production по-прежнему исполняет один выбранный маршрут.
-Новых policy, threshold calibration или запусков обучения для смеси нет;
-улучшение качества не измерено и не заявляется.
+features MaxViT576. Это первоначальный **исследовательский профиль** до
+реализации mean-policy; действующий frozen ZIP исполняет один выбранный
+маршрут. Позднее подготовлена opt-in реализация и отдельный профиль полного
+forward97.448472128GF, описанные в [posthoc-рецепте](maxvit_moe_posthoc_recipe.md).
+Качество этой смеси ещё не измерено и улучшение не заявляется.
 
 Один synthetic CPU FP32 forward реальной модели `weights=None` через
 `strict_gflops(SelectedExpert(model,0),576)` дал **93.005327936 GFLOPs**.

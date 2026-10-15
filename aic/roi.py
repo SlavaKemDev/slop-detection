@@ -34,6 +34,8 @@ def validate_roi_policy(policy) -> bool:
 def _validate_pair_architecture(saved, size, native_crop):
     if not isinstance(saved, dict):
         raise ValueError("Missing ROI model arguments")
+    if saved.get("mean_experts", False) is not False:
+        raise ValueError("Trained ROI does not support mean_experts")
     expected = {"encoder": "tu-maxvit_tiny_tf_512.in1k", "decoder": "unet", "size": size,
                 "no_forensic_stem": False, "num_experts": 1, "encoder_normalization": True,
                 "forensic_fusion": True, "native_crop": native_crop}

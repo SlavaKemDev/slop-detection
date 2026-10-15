@@ -12,6 +12,16 @@ GPU свободна, калибровки/JPEG-аудит вслед за ROI �
 Первое A+B число не объявляется окончательным результатом ROI.
 Ниже — результат coarse A отдельно.
 
+Перед восстановлением в 16:42 UTC серверная CPU-проверка подтвердила конечность
+628 tensors model, 628 EMA, 1476 Adam и 628 embedded-A tensors. Все 492 вторых
+момента Adam неотрицательны; минимум BN variance raw/EMA —1.6662e-5/1.7469e-5.
+Минимальный модуль Bayar denominator raw/EMA —0.722145/0.722223, поэтому
+близкий к нулю знаменатель у сохранённого checkpoint не подтверждён.
+Полные best1/last1 по617148990 bytes и metadata защищены в серверной
+`recovery-epoch1/`, source SHA не изменились. На Mac перенесён только JSON
+`artifacts/final-metrics/roi-failure-epoch1-preflight.json`, без B weights/RGB.
+Это проверка сохранённого состояния, не воспроизведение неудачного backward.
+
 | A448, native stage2 VAL | Значение |
 |---|---:|
 | AIC, best/last6 | **0.7721093067698639** |

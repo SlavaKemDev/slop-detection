@@ -1,19 +1,23 @@
-"""Four TRAIN batches per independent state/optimizer case; write JSON only.
+"""Bounded TRAIN diagnostics; only JSON is published to Comet.
 
 Server: bash scripts/run_comet.sh scripts/diagnose_training_resume.py --checkpoint
 .../last.pth --index .../index.csv --data ... --out .../resume-diagnostic
 Fresh optimizer cases reset moments, preserving the saved LR/scheduler clock.
+The first CUDA failure also saves a server-local tensor/state/RNG capture.
 """
 from __future__ import annotations
 
 import argparse
 import copy
+from contextlib import nullcontext
 import hashlib
 import itertools
 import json
 import math
 import os
+import random
 import sys
+import time
 from pathlib import Path
 
 os.environ.setdefault("OMP_NUM_THREADS", "4")
@@ -35,6 +39,40 @@ from scripts.log_final_submission import sha256
 
 def bad_names(items):
     return [name for name, value in items if value is not None and not torch.isfinite(value).all()]
+
+
+def rng_state(device):
+    return dict(torch=torch.get_rng_state(), cuda=torch.cuda.get_rng_state_all() if device.startswith("cuda") else [],
+                python=random.getstate(), numpy=np.random.get_state(),
+                cudnn_deterministic=torch.backends.cudnn.deterministic, cudnn_benchmark=torch.backends.cudnn.benchmark,
+                cudnn_tf32=torch.backends.cudnn.allow_tf32, matmul_tf32=torch.backends.cuda.matmul.allow_tf32)
+
+
+def validate_capture(capture, train, manifest_sha, checkpoint_sha):
+    meta, batch = capture["metadata"], capture["batch"]
+    ids = meta["train_indices"]
+    if (meta["manifest_sha256"] != manifest_sha or meta["checkpoint_sha256"] != checkpoint_sha
+            or not ids or any(type(i) is not int or not 0 <= i < len(train) for i in ids)
+            or not train.iloc[ids].split.eq("train").all()
+            or train.iloc[ids].img_path.tolist() != meta["img_path"]
+            or batch["index"].tolist() != ids):
+        raise ValueError("Failure capture must match the exact checkpoint and fixed TRAIN rows")
+    if (any(len(batch[k]) != len(ids) for k in ("image", "mask", "label"))
+            or batch["image"].ndim != 4 or batch["mask"].ndim != 4
+            or bad_names(capture["model"].items())):
+        raise ValueError("Failure capture requires aligned materialized tensors and finite pre-forward state")
+
+
+def diagnostic_model(saved, state, device, channels_last):
+    model = build_model(encoder=saved["encoder"], decoder=saved["decoder"], encoder_weights=None,
+        use_forensic_stem=not saved["no_forensic_stem"], num_experts=saved["num_experts"],
+        encoder_normalization=saved.get("encoder_normalization", False), forensic_fusion=saved.get("forensic_fusion", False),
+        decoder_channels=tuple(saved.get("decoder_channels", (256, 128, 64, 32, 16))),
+        img_size=saved["size"] if saved.get("forensic_fusion", False) else None).to(device)
+    if channels_last:
+        model = model.to(memory_format=torch.channels_last)
+    model.load_state_dict(state, strict=True)
+    return model
 
 
 def fp32_batchnorm_hooks(model):
@@ -87,7 +125,8 @@ def initial_diagnostics(model, optimizer):
 
 def diagnose_case(model, optimizer, loader, criterion, device, *, steps=4,
                   amp_dtype=torch.bfloat16, channels_last=False, router_weight=.2,
-                  scheduler=None, scaler=None):
+                  scheduler=None, scaler=None, capture_path=None, capture_metadata=None,
+                  train_index=None, backward_only=False):
     model.train()
     scaler = scaler or torch.amp.GradScaler(device, enabled=False)
     result = {"initial": initial_diagnostics(model, optimizer), "successful_steps": 0, "batches": []}
@@ -96,12 +135,20 @@ def diagnose_case(model, optimizer, loader, criterion, device, *, steps=4,
         result["batches"].append(record)
         if "index" in batch:
             record["train_indices"] = batch["index"].tolist()
+        if capture_path is not None:
+            snapshot = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            before_rng = rng_state(device)
         try:
             images, masks, labels = (batch[key].to(device) for key in ("image", "mask", "label"))
             if channels_last:
                 images = images.to(memory_format=torch.channels_last)
+            elif backward_only:
+                images = images.contiguous()
             optimizer.zero_grad(set_to_none=True)
-            with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype, enabled=device.startswith("cuda")):
+            if backward_only:
+                record["nonfinite_inputs"] = bad_names((("image", images), ("mask_target", masks), ("label", labels)))
+            with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype,
+                                enabled=device.startswith("cuda") and amp_dtype is not None):
                 if getattr(model, "num_experts", 1) > 1:
                     expert = batch["expert"].to(device)
                     known = expert >= 0
@@ -120,6 +167,9 @@ def diagnose_case(model, optimizer, loader, criterion, device, *, steps=4,
             invalid = bad_names((("image", images), ("mask_target", masks), ("label", labels),
                                  ("mask_logits", mask), ("cls_logits", cls), ("router_logits", router), ("loss", loss)))
             invalid += bad_names(model.named_buffers())
+            if backward_only:
+                record["nonfinite_inputs"] = bad_names((("image", images), ("mask_target", masks), ("label", labels)))
+                record["nonfinite_state"] = bad_names(model.state_dict().items())
             if invalid:
                 record.update(failure_stage=stage, nonfinite=invalid)
                 break
@@ -127,9 +177,16 @@ def diagnose_case(model, optimizer, loader, criterion, device, *, steps=4,
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             invalid = bad_names((name, parameter.grad) for name, parameter in model.named_parameters())
+            if backward_only:
+                record.update(nonfinite_gradients=invalid, **gradient_diagnostics(model))
             if invalid:
                 record.update(failure_stage=stage, nonfinite=invalid, **gradient_diagnostics(model))
                 break
+            if not backward_only:
+                record.update(**gradient_diagnostics(model))
+            if backward_only:
+                result["successful_backwards"] = 1
+                break  # No clipping, optimizer/scaler update or scheduler step in replay.
             record["gradient_norm"] = clip_gradients(model.parameters(), 1., error_if_nonfinite=True).item()
             stage = "optimizer"
             scaler.step(optimizer)
@@ -147,10 +204,67 @@ def diagnose_case(model, optimizer, loader, criterion, device, *, steps=4,
             result["successful_steps"] += 1
         except Exception as exc:
             record.update(failure_stage=stage, error=f"{type(exc).__name__}: {exc}")
+            if backward_only:
+                record["nonfinite_state"] = bad_names(model.state_dict().items())
             if stage == "backward":
-                record.update(**gradient_diagnostics(model))
+                record.update(nonfinite_gradients=bad_names((n, p.grad) for n, p in model.named_parameters()),
+                              **gradient_diagnostics(model))
             break
+    if capture_path is not None and result["batches"] and "failure_stage" in record:
+        capture = dict(model=snapshot, rng=before_rng,
+            batch={k: v.detach().cpu().clone() for k, v in batch.items() if torch.is_tensor(v)},
+            metadata={**capture_metadata, "train_indices": record["train_indices"],
+                      "img_path": train_index.iloc[record["train_indices"]].img_path.tolist(), "step": record["step"],
+                      "failure_stage": record["failure_stage"], "nonfinite": record.get("nonfinite", [])})
+        validate_capture(capture, train_index, capture_metadata["manifest_sha256"], capture_metadata["checkpoint_sha256"])
+        path = Path(capture_path)
+        if path.exists() or path.with_suffix(".partial").exists():
+            raise FileExistsError("Preserve the existing materialized failure capture")
+        torch.save(capture, path.with_suffix(".partial"))
+        path.with_suffix(".partial").rename(path)
+        record["failure_capture"] = str(path)
+        record["failure_capture_sha256"] = sha256(path)
     return result
+
+
+def replay_failure(capture, saved, criterion, device, detect_anomaly=False):
+    results = {}
+    for name, dtype, nhwc, bn in (("original_bf16_nhwc", torch.bfloat16, True, False),
+            ("fp32_nhwc", None, True, False), ("bf16_nchw", torch.bfloat16, False, False),
+            ("bf16_fp32_bn", torch.bfloat16, True, True)):
+        model = optimizer = None
+        handles = []
+        if device.startswith("cuda"):
+            torch.cuda.synchronize(device)
+            torch.cuda.reset_peak_memory_stats(device)
+        started = time.perf_counter()
+        try:
+            model = diagnostic_model(saved, capture["model"], device, nhwc)
+            optimizer = torch.optim.SGD(model.parameters(), lr=0.)
+            handles = fp32_batchnorm_hooks(model) if bn else []
+            state = capture["rng"]
+            torch.set_rng_state(state["torch"]); random.setstate(state["python"]); np.random.set_state(state["numpy"])
+            torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark = state["cudnn_deterministic"], state["cudnn_benchmark"]
+            torch.backends.cudnn.allow_tf32, torch.backends.cuda.matmul.allow_tf32 = state["cudnn_tf32"], state["matmul_tf32"]
+            if state["cuda"]:
+                torch.cuda.set_rng_state_all(state["cuda"])
+            # SGD supplies zero_grad/unscale plumbing only; backward_only forbids every update.
+            with torch.autograd.detect_anomaly(check_nan=True) if detect_anomaly and name.startswith("original") else nullcontext():
+                result = diagnose_case(model, optimizer, [capture["batch"]],
+                    criterion, device, steps=1, amp_dtype=dtype, channels_last=nhwc,
+                    router_weight=saved["router_weight"], backward_only=True)
+        except Exception as exc:
+            result = {"successful_steps": 0, "failure_stage": "setup_or_replay", "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            if device.startswith("cuda"):
+                torch.cuda.synchronize(device)
+            results[name] = dict(autocast=str(dtype) if dtype is not None else None, channels_last=nhwc,
+                fp32_batchnorm=bn, optimizer_steps=0, elapsed_seconds=time.perf_counter() - started,
+                peak_cuda_allocated_bytes=torch.cuda.max_memory_allocated(device) if device.startswith("cuda") else 0, **result)
+            for handle in handles:
+                handle.remove()
+            del optimizer, model
+    return results
 
 
 def main():
@@ -161,6 +275,8 @@ def main():
     parser.add_argument("--batch-size", type=int, default=None, help="smaller diagnostic batch when another model is training")
     parser.add_argument("--steps", type=int, default=4)
     parser.add_argument("--fp32-batchnorm", action="store_true", help="diagnose FP32 BN arithmetic only; no checkpoint export")
+    parser.add_argument("--replay-failure", type=Path, help="replay one server-local materialized TRAIN capture without data loading or updates")
+    parser.add_argument("--detect-anomaly", action="store_true", help="autograd anomaly trace for the original replay case only")
     parser.add_argument("--comet-project", default="aiijc26-slava-stage2-eda-moe")
     args = parser.parse_args()
     if not os.environ.get("COMET_API_KEY") or not os.environ.get("COMET_WORKSPACE"):
@@ -195,39 +311,51 @@ def main():
               "batch_size": batch_size, "parent_batch_size": saved["batch_size"], "steps": args.steps,
               "amp_dtype": checkpoint["amp_dtype"], "device": device, "num_workers": args.num_workers, "seed": saved["seed"],
               "fp32_batchnorm": args.fp32_batchnorm,
+              "native_crop": saved.get("native_crop", False),
               "encoder_normalization": saved.get("encoder_normalization", False),
               "forensic_fusion": saved.get("forensic_fusion", False),
               "encoder_lr_scale": saved.get("encoder_lr_scale", 1.),
               "v5_core_loss": saved.get("v5_core_loss", False),
               "decoder_channels": list(saved.get("decoder_channels", (256, 128, 64, 32, 16))),
               "test_accessed": False, "validation_evaluated": False, "fresh_optimizer_policy": "saved LR and schedule, reset moments", "cases": {}}
+    report["data_stream"] = "fresh fixed-seed loader; interrupted persistent-worker RNG is not restored; replay uses captured tensors"
+    capture = None
+    if args.replay_failure:
+        report["fresh_optimizer_policy"] = "no optimizer updates; gradients only"
+        capture = torch.load(args.replay_failure, map_location="cpu", weights_only=False)
+        validate_capture(capture, train, manifest_sha, report["checkpoint_sha256"])
+        if (capture["metadata"]["model_args"] != saved or capture["metadata"]["amp_dtype"] != "bfloat16"
+                or not saved["channels_last"] or capture["metadata"].get("fp32_batchnorm", False)):
+            raise ValueError("Replay requires the original BF16/NHWC checkpoint arguments")
+        report["replay_capture"] = {"path": str(args.replay_failure), "sha256": sha256(args.replay_failure),
+                                    "train_indices": capture["metadata"]["train_indices"]}
+        report["replay_backend"] = {key: capture["rng"][key] for key in
+            ("cudnn_deterministic", "cudnn_benchmark", "cudnn_tf32", "matmul_tf32")}
     from comet_ml import Experiment
     experiment = Experiment(project_name=args.comet_project, workspace=os.environ["COMET_WORKSPACE"],
-                            auto_metric_logging=False, auto_param_logging=False, log_code=False, log_env_details=False, log_env_host=False)
-    experiment.set_name("moe-resume-numerical-diagnostic")
+                            auto_metric_logging=False, auto_param_logging=False, auto_output_logging=False,
+                            log_code=False, log_env_details=False, log_env_host=False, log_env_gpu=False,
+                            log_env_cpu=False, log_git_metadata=False, log_git_patch=False)
+    experiment.set_name("roi-native-crop-numerical-diagnostic" if saved.get("native_crop", False) else "moe-resume-numerical-diagnostic")
     try:
-        for name, state, resume in (("raw_resumeoptim", "model", True), ("raw_freshoptim", "model", False), ("ema_freshoptim", "ema", False)):
+        if capture is not None:
+            report["cases"] = replay_failure(capture, saved, SegmentationLoss(saved["bce_weight"], saved["dice_weight"],
+                saved["cls_weight"], saved["focal"], positive_only_dice=saved.get("positive_only_dice", False),
+                v5_core_loss=saved.get("v5_core_loss", False)), device, args.detect_anomaly)
+        for name, state, resume in (() if capture is not None else (("raw_resumeoptim", "model", True), ("raw_freshoptim", "model", False), ("ema_freshoptim", "ema", False))):
             model = optimizer = scheduler = scaler = loader = dataset = None
             bn_hooks = []
             try:
                 set_seed(saved["seed"])
                 source = make_source(str(args.data))
                 dataset = ManipulationDataset(train, source, make_source(saved["mask_data"]) if saved.get("mask_data") else source,
-                    DatasetConfig(size=saved["size"], train=True, aug_preset=saved["aug_preset"], seed=saved["seed"], stage2_aug_preset=saved.get("stage2_aug_preset")))
+                    DatasetConfig(size=saved["size"], train=True, aug_preset=saved["aug_preset"], seed=saved["seed"], stage2_aug_preset=saved.get("stage2_aug_preset"), native_crop=saved.get("native_crop", False)))
                 sampler = make_balanced_sampler(train, saved["neg_fraction"], saved["seed"], num_samples=saved["epoch_samples"],
                     stage2_fraction=saved["stage2_fraction"], stage1_official_neg_fraction=saved.get("stage1_official_neg_fraction"))
                 loader = DataLoader(dataset, batch_size=batch_size, sampler=sampler, shuffle=sampler is None,
                     num_workers=args.num_workers, pin_memory=True, drop_last=True, persistent_workers=args.num_workers > 0,
                     worker_init_fn=seed_worker, generator=torch.Generator().manual_seed(saved["seed"]))
-                model = build_model(encoder=saved["encoder"], decoder=saved["decoder"], encoder_weights=None,
-                    use_forensic_stem=not saved["no_forensic_stem"], num_experts=saved["num_experts"],
-                    encoder_normalization=saved.get("encoder_normalization", False),
-                    forensic_fusion=saved.get("forensic_fusion", False),
-                    decoder_channels=tuple(saved.get("decoder_channels", (256, 128, 64, 32, 16))),
-                    img_size=saved["size"] if saved.get("forensic_fusion", False) else None).to(device)
-                if saved["channels_last"]:
-                    model = model.to(memory_format=torch.channels_last)
-                model.load_state_dict(checkpoint[state], strict=True)
+                model = diagnostic_model(saved, checkpoint[state], device, saved["channels_last"])
                 if args.fp32_batchnorm:
                     bn_hooks = fp32_batchnorm_hooks(model)
                 optimizer = build_optimizer(model, saved["lr"], saved["weight_decay"], saved.get("encoder_lr_scale", 1.))
@@ -245,7 +373,10 @@ def main():
                                              v5_core_loss=saved.get("v5_core_loss", False))
                 report["cases"][name] = diagnose_case(model, optimizer, loader, criterion, device, amp_dtype=amp,
                     channels_last=saved["channels_last"], router_weight=saved["router_weight"], scheduler=scheduler, scaler=scaler,
-                    steps=args.steps)
+                    steps=args.steps, capture_path=(args.out / "failure_capture.pth") if device == "cuda" and not (args.out / "failure_capture.pth").exists() else None,
+                    train_index=train, capture_metadata={"manifest_sha256": manifest_sha, "checkpoint_sha256": report["checkpoint_sha256"],
+                        "model_args": saved, "amp_dtype": checkpoint["amp_dtype"], "case": name, "source_state": state,
+                        "fp32_batchnorm": args.fp32_batchnorm})
                 print(json.dumps({"case": name, "successful_steps": report["cases"][name]["successful_steps"], "last_batch": report["cases"][name]["batches"][-1:]}), flush=True)
             except Exception as exc:
                 report["cases"][name] = {"failure_stage": "setup_or_data", "error": f"{type(exc).__name__}: {exc}"}
@@ -259,6 +390,18 @@ def main():
         path = args.out / "diagnostic.json"
         path.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
         experiment.log_parameters({key: value for key, value in report.items() if key != "cases"})
+        for name, case in report["cases"].items():
+            last = case.get("batches", [{}])[-1]
+            values = {"successful_steps": case.get("successful_steps", 0),
+                      "invalid_grad_count": len(last.get("nonfinite_gradients", last.get("nonfinite", []))) if last.get("failure_stage") == "backward" else 0,
+                      "finite_loss": int(isinstance(last.get("loss_parts", {}).get("total"), (int, float)))}
+            norm = last.get("finite_gradients_norm_fp64")
+            if norm is not None and math.isfinite(norm):
+                values["norm_fp64"] = norm
+            for key in ("elapsed_seconds", "peak_cuda_allocated_bytes"):
+                if key in case:
+                    values[key] = case[key]
+            experiment.log_metrics({f"{name}/{key}": value for key, value in values.items()})
         experiment.log_asset(str(path))
     finally:
         experiment.end()

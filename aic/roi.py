@@ -1,0 +1,71 @@
+"""Two-pass ROI inference within the 100 GFLOPs budget.
+
+Pass A sees the whole frame resized to its square input (coarse map + clean/fake score). Pass B sees
+one native-resolution crop (no resize) placed where A's probability mass is largest and replaces A's
+map inside the crop. Small edits are where resizing destroys evidence; B gets them at native scale.
+Validation (work_omp/eval_roi.py) and test inference (aic.predict_roi) call the same functions.
+"""
+
+from __future__ import annotations
+
+import cv2
+import numpy as np
+import torch
+from torch.utils.flop_counter import FlopCounterMode
+
+from .model import build_model
+
+
+def load_segmenter(path: str, device: str = "cuda"):
+    """Checkpoint -> (eval model, square RGB input size, strict GFLOPs, saved args)."""
+    ck = torch.load(path, map_location="cpu", weights_only=False)
+    s = ck["args"]
+    model = build_model(
+        encoder=s["encoder"], decoder=s["decoder"], encoder_weights=None,
+        use_forensic_stem=not s["no_forensic_stem"], decoder_channels=tuple(s["decoder_channels"]),
+        decoder_attention=None if s.get("no_decoder_attention") else "scse",
+        deep_supervision=not s.get("no_deep_supervision", False), img_size=s.get("img_size") or s["size"],
+        drop_path_rate=s.get("drop_path", 0.0), forensic_activation=s.get("forensic_activation", "abs"),
+        classifier_mode=s.get("classifier_mode", "encoder"),
+        mask_evidence_fraction=s.get("mask_evidence_fraction", 0.005),
+        input_unshuffle=s.get("input_unshuffle", 1))
+    model.load_state_dict(ck["ema"] or ck["model"])
+    size = s["size"] * s.get("input_unshuffle", 1)
+    with FlopCounterMode(display=False) as counter, torch.no_grad():
+        model.eval()(torch.rand(1, 3, size, size))
+    model = model.to(device).eval().to(memory_format=torch.channels_last)
+    return model, size, counter.get_total_flops() / 1e9, s
+
+
+@torch.no_grad()
+def _run(model, img: np.ndarray) -> tuple[np.ndarray, float]:
+    device = next(model.parameters()).device
+    x = torch.from_numpy(img).to(device).permute(2, 0, 1)[None].float().div(255)
+    x = x.contiguous(memory_format=torch.channels_last)
+    with torch.autocast(device.type, dtype=torch.float16, enabled=device.type == "cuda"):
+        mask_logits, cls_logits = model(x)
+    return torch.sigmoid(mask_logits.float())[0, 0].cpu().numpy(), float(torch.sigmoid(cls_logits.float()).item())
+
+
+def roi_predict(img: np.ndarray, model_a, size_a: int, model_b, size_b: int, interpolation: int):
+    """RGB uint8 HxWx3 -> (A map, ROI map, cls_A, cls_B), maps at native HxW."""
+    h, w = img.shape[:2]
+    pa, cls_a = _run(model_a, cv2.resize(img, (size_a, size_a), interpolation=interpolation))
+    pa = cv2.resize(pa, (w, h), interpolation=cv2.INTER_LINEAR)
+    if min(h, w) < size_b:  # no native crop fits: A only
+        return pa, pa, cls_a, cls_a
+    # window with the largest A mass, found on an 8x smaller map
+    small = cv2.resize(pa, (w // 8, h // 8), interpolation=cv2.INTER_AREA)
+    k = size_b // 8
+    mass = cv2.boxFilter(small, -1, (k, k), normalize=False, borderType=cv2.BORDER_CONSTANT)
+    cy, cx = np.unravel_index(int(mass.argmax()), mass.shape)
+    y0 = int(np.clip(cy * 8 - size_b // 2, 0, h - size_b))
+    x0 = int(np.clip(cx * 8 - size_b // 2, 0, w - size_b))
+    pb, cls_b = _run(model_b, np.ascontiguousarray(img[y0:y0 + size_b, x0:x0 + size_b]))
+    roi = pa.copy()
+    roi[y0:y0 + size_b, x0:x0 + size_b] = cv2.resize(pb, (size_b, size_b), interpolation=cv2.INTER_LINEAR)
+    return pa, roi, cls_a, cls_b
+
+
+def gate_score(policy: str, cls_a: float, cls_b: float) -> float:
+    return {"A": cls_a, "B": cls_b, "AB": max(cls_a, cls_b), "none": 1.0}[policy]

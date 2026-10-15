@@ -1,0 +1,79 @@
+"""Test inference of the two-pass ROI pipeline (aic.roi) and submission packing.
+
+Thresholds and the gate policy come from the stage2-val evaluation JSON (work_omp/eval_roi.py), never
+from test data. Output layout matches aic.predict: submission.csv + predictions/<stem>_pred.png (+ zip).
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import io
+import json
+import zipfile
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from .data import encoder_preprocessing
+from .roi import gate_score, load_segmenter, roi_predict
+from .sources import make_source
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--a", required=True, help="full-frame checkpoint (pass A)")
+    p.add_argument("--b", required=True, help="native-crop checkpoint (pass B)")
+    p.add_argument("--policy-json", required=True, help="eval_roi.py output on stage2 val")
+    p.add_argument("--policy", default="roi_gateA", help="key in the policy JSON")
+    p.add_argument("--data", required=True)
+    p.add_argument("--test-csv", required=True)
+    p.add_argument("--path-prefix", default="")
+    p.add_argument("--out", required=True)
+    p.add_argument("--zip", action="store_true")
+    args = p.parse_args()
+
+    policy = json.loads(Path(args.policy_json).read_text())[args.policy]
+    gate = {"A_only": "A", "roi_gateA": "A", "roi_gateB": "B", "roi_gateAB": "AB"}[args.policy]
+    model_a, size_a, gf_a, saved = load_segmenter(args.a)
+    model_b, size_b, gf_b, _ = load_segmenter(args.b)
+    if gf_a + gf_b >= 100.0:
+        raise SystemExit(f"pipeline is {gf_a + gf_b:.2f} strict GFLOPs, over the 100 limit")
+    interp = encoder_preprocessing(saved["encoder"])["interpolation"]
+    print(f"A {size_a}px + B {size_b}px = {gf_a + gf_b:.3f} GFLOPs; policy {args.policy}: {policy}", flush=True)
+
+    with open(args.test_csv, newline="", encoding="utf-8") as f:
+        rows = [r["img_path"].strip() for r in csv.DictReader(f)]
+    source = make_source(args.data)
+    out = Path(args.out)
+    (out / "predictions").mkdir(parents=True, exist_ok=True)
+    sub = []
+    for i, rel in enumerate(rows):
+        img = np.asarray(Image.open(io.BytesIO(source.read(args.path_prefix + rel))).convert("RGB"))
+        pa, roi, cls_a, cls_b = roi_predict(img, model_a, size_a, model_b, size_b, interp)
+        prob = pa if args.policy == "A_only" else roi
+        mask = prob >= policy["mask_t"]
+        if gate_score(gate, cls_a, cls_b) < policy["cls_t"]:
+            mask[:] = False
+        name = Path(rel).stem + "_pred.png"
+        Image.fromarray(mask.astype(np.uint8) * 255).save(out / "predictions" / name, optimize=True)
+        sub.append({"img_path": rel, "prediction_path": f"predictions/{name}"})
+        if i % 300 == 0:
+            print(i, len(rows), flush=True)
+    with open(out / "submission.csv", "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=["img_path", "prediction_path"])
+        writer.writeheader()
+        writer.writerows(sub)
+    print(f"{len(sub)} rows", flush=True)
+    if args.zip:
+        zip_path = Path(str(out) + ".zip")
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+            z.write(out / "submission.csv", "submission.csv")
+            for r in sub:
+                z.write(out / r["prediction_path"], r["prediction_path"])
+        print(f"{zip_path}: {zip_path.stat().st_size / 2**20:.1f} MB", flush=True)
+
+
+if __name__ == "__main__":
+    main()

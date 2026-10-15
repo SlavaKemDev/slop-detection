@@ -15,7 +15,8 @@ class ExpertExportTest(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(1)
         torch.manual_seed(42)
-        self.kwargs = dict(encoder="resnet18", encoder_weights=None, use_forensic_stem=False)
+        self.kwargs = dict(encoder="resnet18", encoder_weights=None, use_forensic_stem=False,
+                           decoder_channels=(64, 32, 16, 8, 8))
 
     def test_converted_head1_matches_forced_rgb_forward_and_predict_checkpoint_loading(self):
         routed = build_model(**self.kwargs, num_experts=2).eval()
@@ -23,7 +24,7 @@ class ExpertExportTest(unittest.TestCase):
             routed.extra_segmentation_heads[0][0].bias.fill_(0.7)
         parent = dict(epoch=3, model={}, ema=routed.state_dict(), manifest_sha256="manifest",
                       args=dict(encoder="resnet18", decoder="unet", no_forensic_stem=True,
-                                num_experts=2, size=64), amp_dtype="bfloat16",
+                                num_experts=2, size=64, decoder_channels=[64, 32, 16, 8, 8]), amp_dtype="bfloat16",
                       optimizer={"must": "drop"}, scheduler={}, scaler={})
         best = dict(aic=0.6, threshold=0.45, cls_threshold=0.2, min_area=0.0)
         exported = export_checkpoint(parent, "head1", best, {"parent_checkpoint_sha256": "parent"})
@@ -33,7 +34,8 @@ class ExpertExportTest(unittest.TestCase):
             checkpoint = torch.load(path, map_location="cpu", weights_only=False)
         saved = checkpoint["args"]
         model = build_model(encoder=saved["encoder"], decoder=saved["decoder"], encoder_weights=None,
-                            use_forensic_stem=not saved["no_forensic_stem"], num_experts=saved["num_experts"]).eval()
+                            use_forensic_stem=not saved["no_forensic_stem"], num_experts=saved["num_experts"],
+                            decoder_channels=tuple(saved["decoder_channels"])).eval()
         model.load_state_dict(checkpoint["ema"] or checkpoint["model"])
         image = torch.randn(2, 3, 64, 64)
         with torch.no_grad():
@@ -42,6 +44,7 @@ class ExpertExportTest(unittest.TestCase):
         for left, right in zip(actual, expected):
             torch.testing.assert_close(left, right)
         self.assertEqual(saved["num_experts"], 1)
+        self.assertEqual(saved["decoder_channels"], [64, 32, 16, 8, 8])
         self.assertIsNone(checkpoint["ema"])
         self.assertEqual(checkpoint["best"], best)
         self.assertEqual(checkpoint["amp_dtype"], "bfloat16")

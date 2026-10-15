@@ -259,13 +259,6 @@ class ManipulationDataset(Dataset):
         }
 
 
-def preprocess_rgb(img: np.ndarray, size: int) -> torch.Tensor:
-    """Submission RGB resize and normalization, shared with the demo."""
-    img = cv2.resize(img, (size, size), interpolation=cv2.INTER_LINEAR)
-    x = (img.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
-    return torch.from_numpy(x.transpose(2, 0, 1).copy())
-
-
 class TestDataset(Dataset):
     """Тестовые изображения: отдаём вместе с исходным размером для обратного ресайза."""
 
@@ -281,8 +274,10 @@ class TestDataset(Dataset):
         path = self.paths[idx]
         img = np.asarray(Image.open(io.BytesIO(self.source.read(path))).convert("RGB"))
         h, w = img.shape[:2]
+        img = cv2.resize(img, (self.size, self.size), interpolation=cv2.INTER_LINEAR)
+        x = (img.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
         return {
-            "image": preprocess_rgb(img, self.size),
+            "image": torch.from_numpy(x.transpose(2, 0, 1).copy()),
             "path": path,
             "orig_h": h,
             "orig_w": w,

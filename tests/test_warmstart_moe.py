@@ -102,6 +102,7 @@ class WarmstartMoeTest(unittest.TestCase):
                  (checkpoint, {**self.args, "decoder": "fpn"}, "fixed-manifest"),
                  (checkpoint, {**self.args, "no_forensic_stem": True}, "fixed-manifest"),
                  (checkpoint, {**self.args, "size": 32}, "fixed-manifest"),
+                 (checkpoint, {**self.args, "decoder_channels": [64, 32, 16, 8, 8]}, "fixed-manifest"),
                  (checkpoint, {**self.args, "encoder_normalization": True}, "fixed-manifest"),
                  (checkpoint, {**self.args, "forensic_fusion": True}, "fixed-manifest"),
                  ({**checkpoint, "args": {**checkpoint["args"], "forensic_fusion": True}}, self.args, "fixed-manifest"),
@@ -126,6 +127,8 @@ class WarmstartMoeTest(unittest.TestCase):
                 self.assertTrue(torch.equal(value, before[key]), key)
         raw_parent = {**checkpoint, "ema": None}
         self.assertEqual(init_experts_from_single(target, raw_parent, self.args, "fixed-manifest"), "model")
+        explicit_widths = {**checkpoint, "args": {**checkpoint["args"], "decoder_channels": [256, 128, 64, 32, 16]}}
+        self.assertEqual(init_experts_from_single(target, explicit_widths, self.args, "fixed-manifest"), "ema")
 
 
 if __name__ == "__main__":

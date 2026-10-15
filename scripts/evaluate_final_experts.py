@@ -158,6 +158,7 @@ def main() -> None:
                 "source_state": "ema" if checkpoint.get("ema") else "model",
                 "encoder_normalization": saved.get("encoder_normalization", False),
                 "forensic_fusion": saved.get("forensic_fusion", False),
+                "decoder_channels": list(saved.get("decoder_channels", (256, 128, 64, 32, 16))),
                 "manifest_sha256": checkpoint["manifest_sha256"], "stage2_val_rows": len(val),
                 "stage2_val_positives": int(val["label"].sum()),
                 "stage2_val_clean": int((val["label"] == 0).sum())}
@@ -197,7 +198,9 @@ def main() -> None:
                                     encoder_weights=None, use_forensic_stem=not saved["no_forensic_stem"],
                                     num_experts=candidate["args"]["num_experts"],
                                     encoder_normalization=saved.get("encoder_normalization", False),
-                                    forensic_fusion=saved.get("forensic_fusion", False))
+                                    forensic_fusion=saved.get("forensic_fusion", False),
+                                    decoder_channels=tuple(saved.get("decoder_channels", (256, 128, 64, 32, 16))),
+                                    img_size=saved["size"] if saved.get("forensic_fusion", False) else None)
                 model.load_state_dict(candidate["model"])
                 model = model.to(device)
                 if saved.get("channels_last"):

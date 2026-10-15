@@ -19,7 +19,8 @@ class SubmissionLoggingTest(unittest.TestCase):
             (root / "comet.json").write_text(json.dumps(dict(key="existing-training-key")))
             torch.save(dict(epoch=8, model=dict(weight=torch.zeros(1)), ema=dict(weight=torch.ones(1)),
                             args=dict(encoder="resnet18", decoder="unet", size=64, channels_last=True,
-                                      encoder_normalization=True, forensic_fusion=True),
+                                      encoder_normalization=True, forensic_fusion=True,
+                                      decoder_channels=[64, 32, 16, 8, 8]),
                             best=dict(aic=.713, threshold=.7, cls_threshold=.2, min_area=.0001),
                             amp_dtype="bfloat16"), root / "best.pth")
             submission, validation = root / "submission.zip", root / "validation.json"
@@ -38,6 +39,7 @@ class SubmissionLoggingTest(unittest.TestCase):
                 self.assertEqual(result["weight_source"], "ema")
                 self.assertTrue(result["encoder_normalization"])
                 self.assertTrue(result["forensic_fusion"])
+                self.assertEqual(result["decoder_channels"], [64, 32, 16, 8, 8])
                 self.assertEqual(result["batch_size"], 1)
                 self.assertTrue(all(name.startswith("submission/submission/") for name in experiment.log_parameters.call_args.args[0]))
                 experiment.log_metrics.assert_not_called()

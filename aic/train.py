@@ -50,6 +50,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--encoder-normalization", action="store_true",
                    help="преобразовать legacy ImageNet input в нормализацию encoder weights перед stem")
     p.add_argument("--decoder", default="unet")
+    p.add_argument("--decoder-channels", type=int, nargs="+", default=(256, 128, 64, 32, 16))
     p.add_argument("--no-forensic-stem", action="store_true")
     p.add_argument("--forensic-fusion", action="store_true",
                    help="single UNet: raw-RGB SRM/Bayar features fused into decoder instead of RGB stem")
@@ -272,6 +273,8 @@ def main() -> None:
         num_experts=args.num_experts,
         encoder_normalization=args.encoder_normalization,
         forensic_fusion=args.forensic_fusion,
+        decoder_channels=tuple(args.decoder_channels),
+        img_size=args.size if args.forensic_fusion else None,
     ).to(device)
     if args.channels_last:
         # NHWC заметно ускоряет свёрточные энкодеры в fp16 на тензорных ядрах
@@ -310,6 +313,8 @@ def main() -> None:
             raise ValueError("Checkpoint uses different encoder_normalization; pass the matching training flag")
         if ckpt.get("args", {}).get("forensic_fusion", False) != args.forensic_fusion:
             raise ValueError("Checkpoint uses different forensic_fusion; pass the matching training flag")
+        if tuple(ckpt.get("args", {}).get("decoder_channels", (256, 128, 64, 32, 16))) != tuple(args.decoder_channels):
+            raise ValueError("Checkpoint uses different decoder_channels; pass the matching training widths")
         if args.resume and ckpt.get("args", {}).get("positive_only_dice", False) != args.positive_only_dice:
             raise ValueError("Resume checkpoint uses different positive_only_dice; pass the matching training flag")
         if args.resume and ckpt.get("manifest_sha256", split_hash) != split_hash:

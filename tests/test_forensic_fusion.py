@@ -110,8 +110,27 @@ class ForensicFusionTest(unittest.TestCase):
                     build_model(forensic_fusion=True, **kwargs)
                 constructor.assert_not_called()
 
+    def test_tu_encoder_size_override_and_slim_decoder_leave_legacy_kwargs_and_state_unchanged(self):
+        widths = (64, 32, 16, 8, 8)
+        with mock.patch("aic.model.smp.Unet", side_effect=TinyUnet) as constructor:
+            slim = build_model(encoder="tu-maxvit_tiny_tf_512.in1k", encoder_weights=None,
+                               forensic_fusion=True, decoder_channels=widths, img_size=576)
+            self.assertEqual(constructor.call_args.kwargs["img_size"], 576)
+            self.assertEqual(constructor.call_args.kwargs["decoder_channels"], widths)
+            self.assertEqual(slim.forensic_mix.out_channels, widths[-1])
+            for encoder, override in (("tu-maxvit_tiny_tf_512.in1k", None), ("fixture", 576)):
+                with self.subTest(encoder=encoder):
+                    torch.manual_seed(42)
+                    legacy = build_model(encoder=encoder, encoder_weights=None)
+                    torch.manual_seed(42)
+                    explicit = build_model(encoder=encoder, encoder_weights=None, img_size=override)
+                    self.assertNotIn("img_size", constructor.call_args.kwargs)
+                    self.assertEqual(set(legacy.state_dict()), set(explicit.state_dict()))
+                    for key, value in legacy.state_dict().items():
+                        self.assertTrue(torch.equal(value, explicit.state_dict()[key]), key)
+
     def test_real_train_and_predict_with_tiny_backbone_save_and_replay_fusion_flag(self):
-        with tempfile.TemporaryDirectory() as temporary, mock.patch("aic.model.smp.Unet", side_effect=TinyUnet), \
+        with tempfile.TemporaryDirectory() as temporary, mock.patch("aic.model.smp.Unet", side_effect=TinyUnet) as constructor, \
                 mock.patch("torch.cuda.is_available", return_value=False):
             root = Path(temporary)
             rows = []
@@ -129,7 +148,8 @@ class ForensicFusionTest(unittest.TestCase):
                     recompress=0, source="ps", kind=f"{stage}_pos" if positive else "src_neg", area_frac=.2 if positive else 0))
             pd.DataFrame(rows).to_csv(root / "index.csv", index=False)
             command = ["train", "--data", str(root), "--index", str(root / "index.csv"), "--out", str(root / "run"),
-                       "--prepared-index", "--native-val", "--encoder", "fixture", "--encoder-weights", "none",
+                       "--prepared-index", "--native-val", "--encoder", "tu-maxvit_tiny_tf_512.in1k", "--encoder-weights", "none",
+                       "--decoder-channels", "64", "32", "16", "8", "8",
                        "--forensic-fusion", "--size", "16", "--epochs", "1", "--batch-size", "2",
                        "--epoch-samples", "4", "--num-workers", "0", "--channels-last"]
             with mock.patch("sys.argv", command):
@@ -137,6 +157,9 @@ class ForensicFusionTest(unittest.TestCase):
             path = root / "run/best.pth"
             checkpoint = torch.load(path, map_location="cpu", weights_only=False)
             self.assertTrue(checkpoint["args"]["forensic_fusion"])
+            self.assertEqual(checkpoint["args"]["decoder_channels"], [64, 32, 16, 8, 8])
+            self.assertEqual(constructor.call_args.kwargs["img_size"], 16)
+            self.assertEqual(constructor.call_args.kwargs["decoder_channels"], (64, 32, 16, 8, 8))
             self.assertIn("forensic.bayar.weight", checkpoint["ema"])
             (root / "rows.csv").write_text("img_path\nimage4.png\nimage5.png\n")
             args = argparse.Namespace(checkpoint=path, threshold=None, cls_threshold=None, min_area=None, use_ema=True,
@@ -145,6 +168,8 @@ class ForensicFusionTest(unittest.TestCase):
             with mock.patch.object(predict, "parse_args", return_value=args), mock.patch.object(predict, "build_model", wraps=build_model) as builder:
                 predict.main()
             self.assertTrue(builder.call_args.kwargs["forensic_fusion"])
+            self.assertEqual(builder.call_args.kwargs["decoder_channels"], (64, 32, 16, 8, 8))
+            self.assertEqual(builder.call_args.kwargs["img_size"], 16)
             for i in (4, 5):
                 with Image.open(args.out / f"predictions/image{i}_pred.png") as image:
                     self.assertEqual(image.mode, "L")
@@ -154,11 +179,13 @@ class ForensicFusionTest(unittest.TestCase):
             altered = {**checkpoint, "args": {**checkpoint["args"], "positive_only_dice": True}}
             positive_path = root / "positive-only.pth"
             torch.save(altered, positive_path)
-            for source, override in ((path, ["--positive-only-dice"]), (positive_path, [])):
+            for source, override, error in ((path, ["--positive-only-dice"], "positive_only_dice"),
+                    (positive_path, [], "positive_only_dice"),
+                    (path, ["--decoder-channels", "256", "128", "64", "32", "16"], "decoder_channels")):
                 original_bytes = source.read_bytes()
                 with mock.patch("sys.argv", command + ["--resume", str(source)] + override), \
                         mock.patch.object(train, "train_one_epoch") as epoch, mock.patch.object(torch, "save") as save:
-                    with self.assertRaisesRegex(ValueError, "positive_only_dice"):
+                    with self.assertRaisesRegex(ValueError, error):
                         train.main()
                     epoch.assert_not_called()  # Optimizer updates only occur inside the epoch.
                     save.assert_not_called()

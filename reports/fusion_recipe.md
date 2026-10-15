@@ -28,18 +28,20 @@ classification продолжают обучаться на clean-примера
 и убирает blur/noise/downscale; stage1 сохраняет base-аугментации.
 
 Это **совместная проверка рецепта**, не абляция одного фактора: изменяются
-место forensic fusion, её инициализация, Dice и stage2 frequency-аугментации.
+место forensic fusion, её инициализация, Dice, разрешение/ширина decoder,
+длительность обучения и stage2 frequency-аугментации.
 Причинный вклад каждого изменения по одному итоговому AIC установить нельзя.
 
 ## Запуск и проверка
 
 `bash scripts/train_final_maxvit_fusion.sh` на согласованном GPU-сервере:
-MaxViT-T@512, 16×16 000 samples, batch8/workers6, LR2e-4, EMA0.99,
+MaxViT-T@576, slim UNet `(64,32,16,8,8)`, 16×16 000 samples,
+batch8/workers6, LR2e-4, EMA0.99,
 75% stage2 / 30% clean, тот же grouped manifest SHA
 `2cda35ff539da10f9ef57c195f7ed0e5d2679105117c504d65904634d82ff329`.
 Существующий output не перезаписывается; при отсутствии index launcher
 останавливается, а не скачивает данные. Comet project:
-`aiijc26-slava-stage2-eda-moe`, run `maxvit-512-fusion-posdice`.
+`aiijc26-slava-stage2-eda-moe`, run `maxvit-576-fusion-posdice`.
 
 Длиннее обучаем только этот ещё не запущенный fresh-рецепт: 256 000 draws
 вместо 120 000 у пилота дают в ожидании около 6.9 прохода по stage2 positives
@@ -47,11 +49,16 @@ MaxViT-T@512, 16×16 000 samples, batch8/workers6, LR2e-4, EMA0.99,
 а не измеренный самостоятельный эффект количества update. Ожидаемые примерно
 два часа на текущей RTX4090 стоят около $0.9 и входят в общий лимит $20.
 
-Локальный smoke на одном синтетическом RGB512, без pretrained download:
-`FlopCounterMode` дал **91.395183616 GFLOPs** model forward и 33 427 371
-параметр. Это не замер полного пути до PNG и не подтверждение 50 ms на H100;
+Локальный smoke без pretrained download сравнил геометрию на синтетическом
+RGB. Full-decoder512 дал 91.395183616 GFLOPs; slim-decoder576 —
+**93.005325888 GFLOPs** и 30 887 835 параметров, позволяя увеличить число
+входных пикселей на 26.6%. Slim640 дал 119.915540736 GFLOPs и исключён.
+`img_size=576` передаётся tu-encoder при его создании; размер и decoder widths
+восстанавливаются из checkpoint во всех inference builders. Это не замер
+полного пути до PNG и не подтверждение 50 ms на H100;
 аппаратный замер пропущен по указанию пользователя. Результат сохранён в
-`artifacts/final-metrics/maxvit-fusion-flops.json`.
+`artifacts/final-metrics/maxvit-fusion-resolution-profile.json` и
+`artifacts/final-metrics/maxvit-576-fusion-flops.json`.
 
 На момент подготовки записи реального обучения и validation этого варианта
 ещё нет. Выбор эпохи/порогов — только по прежней stage2 train-validation;

@@ -194,6 +194,7 @@ def main():
               "fp32_batchnorm": args.fp32_batchnorm,
               "encoder_normalization": saved.get("encoder_normalization", False),
               "forensic_fusion": saved.get("forensic_fusion", False),
+              "decoder_channels": list(saved.get("decoder_channels", (256, 128, 64, 32, 16))),
               "test_accessed": False, "validation_evaluated": False, "fresh_optimizer_policy": "saved LR and schedule, reset moments", "cases": {}}
     from comet_ml import Experiment
     experiment = Experiment(project_name=args.comet_project, workspace=os.environ["COMET_WORKSPACE"],
@@ -216,7 +217,9 @@ def main():
                 model = build_model(encoder=saved["encoder"], decoder=saved["decoder"], encoder_weights=None,
                     use_forensic_stem=not saved["no_forensic_stem"], num_experts=saved["num_experts"],
                     encoder_normalization=saved.get("encoder_normalization", False),
-                    forensic_fusion=saved.get("forensic_fusion", False)).to(device)
+                    forensic_fusion=saved.get("forensic_fusion", False),
+                    decoder_channels=tuple(saved.get("decoder_channels", (256, 128, 64, 32, 16))),
+                    img_size=saved["size"] if saved.get("forensic_fusion", False) else None).to(device)
                 if saved["channels_last"]:
                     model = model.to(memory_format=torch.channels_last)
                 model.load_state_dict(checkpoint[state], strict=True)

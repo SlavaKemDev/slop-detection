@@ -73,6 +73,7 @@ class EncoderNormalizationTest(unittest.TestCase):
                 saved.update(encoder="tu-maxvit_tiny_tf_512.in1k", no_forensic_stem=True, size=4)
                 if not enabled:
                     saved.pop("encoder_normalization")  # Existing checkpoints lack this field.
+                    saved.pop("decoder_channels")
                 model = build_model(encoder=saved["encoder"], encoder_weights=None,
                                     use_forensic_stem=False, encoder_normalization=enabled)
                 checkpoint = root / f"checkpoint-{enabled}.pth"
@@ -86,6 +87,8 @@ class EncoderNormalizationTest(unittest.TestCase):
                         mock.patch("aic.predict.build_model", wraps=build_model) as builder:
                     predict()
                 self.assertEqual(builder.call_args.kwargs["encoder_normalization"], enabled)
+                self.assertEqual(builder.call_args.kwargs["decoder_channels"], (256, 128, 64, 32, 16))
+                self.assertIsNone(builder.call_args.kwargs["img_size"])
                 self.assertIsNone(builder.call_args.kwargs["encoder_weights"])
                 with Image.open(args.out / "predictions/fixture_pred.png") as mask:
                     self.assertEqual(mask.size, (5, 3))

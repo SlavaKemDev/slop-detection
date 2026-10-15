@@ -69,7 +69,9 @@ def benchmark(args, checkpoint):
                         encoder_weights=None, use_forensic_stem=not saved["no_forensic_stem"],
                         num_experts=saved.get("num_experts", 1),
                         encoder_normalization=saved.get("encoder_normalization", False),
-                        forensic_fusion=saved.get("forensic_fusion", False))
+                        forensic_fusion=saved.get("forensic_fusion", False),
+                        decoder_channels=tuple(saved.get("decoder_channels", (256, 128, 64, 32, 16))),
+                        img_size=saved["size"] if saved.get("forensic_fusion", False) else None)
     use_ema = bool(checkpoint.get("ema"))
     model.load_state_dict(checkpoint["ema"] if use_ema else checkpoint["model"])
     model = model.to(device).eval()
@@ -164,6 +166,7 @@ def benchmark(args, checkpoint):
                   "num_experts": model.num_experts, "use_ema": use_ema, "channels_last": channels_last,
                   "encoder_normalization": saved.get("encoder_normalization", False),
                   "forensic_fusion": saved.get("forensic_fusion", False),
+                  "decoder_channels": list(saved.get("decoder_channels", (256, 128, 64, 32, 16))),
                   "autocast_dtype": str(amp_dtype) if device == "cuda" else None,
                   "threshold": threshold, "cls_threshold": cls_threshold, "min_area": min_area},
         "hardware": {"device": device, "gpu": gpu_name, "gpu_memory_gib": gpu_memory,

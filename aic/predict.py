@@ -52,71 +52,39 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def load_inference(ckpt: dict, device: str, use_ema: bool = True, *, threshold=None,
-                   cls_threshold=None, min_area=None) -> tuple:
-    """Restore submission weights and policy without fetching pretrained weights."""
+@torch.no_grad()
+def main() -> None:
+    args = parse_args()
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     saved = ckpt["args"]
     best = ckpt.get("best", {})
-    config = dict(size=saved.get("size"),
-                  expert_thresholds=expert_mask_thresholds(best, saved.get("num_experts", 1), threshold),
-                  threshold=threshold if threshold is not None else best.get("threshold", .5),
-                  cls_threshold=cls_threshold if cls_threshold is not None else best.get("cls_threshold", 0.),
-                  min_area=min_area if min_area is not None else best.get("min_area", 0.),
-                  channels_last=saved.get("channels_last", False),
-                  amp_dtype=torch.bfloat16 if ckpt.get("amp_dtype") == "bfloat16" else torch.float16)
+    expert_thresholds = expert_mask_thresholds(best, saved.get("num_experts", 1), args.threshold)
+
+    # Пороги по умолчанию — подобранные на валидации
+    threshold = args.threshold if args.threshold is not None else best.get("threshold", 0.5)
+    cls_threshold = (args.cls_threshold if args.cls_threshold is not None
+                     else best.get("cls_threshold", 0.0))
+    min_area = args.min_area if args.min_area is not None else best.get("min_area", 0.0)
+    print(f"пороги: маска={expert_thresholds or threshold} cls={cls_threshold} min_area={min_area}", flush=True)
+
     model = build_model(
         encoder=saved["encoder"], decoder=saved["decoder"],
         encoder_weights=None, use_forensic_stem=not saved["no_forensic_stem"],
         num_experts=saved.get("num_experts", 1),
         encoder_normalization=saved.get("encoder_normalization", False),
         forensic_fusion=saved.get("forensic_fusion", False),
+        decoder_channels=tuple(saved.get("decoder_channels", (256, 128, 64, 32, 16))),
+        img_size=saved["size"] if saved.get("forensic_fusion", False) else None,
     )
-    state = ckpt["ema"] if (use_ema and ckpt.get("ema")) else ckpt["model"]
+    state = ckpt["ema"] if (args.use_ema and ckpt.get("ema")) else ckpt["model"]
     model.load_state_dict(state)
     model = model.to(device).eval()
-    if config["channels_last"]:
+    channels_last = saved.get("channels_last", False)
+    if channels_last:
         model = model.to(memory_format=torch.channels_last)
-    return model, config
-
-
-@torch.no_grad()
-def infer_batch(model, images: torch.Tensor, config: dict, device: str) -> tuple:
-    """The same transfer, precision, RGB routing and sigmoid as CLI inference."""
-    images = images.to(device, non_blocking=True)
-    if config["channels_last"]:
-        images = images.to(memory_format=torch.channels_last)
-    with torch.autocast(device_type=device.split(":")[0], dtype=config["amp_dtype"], enabled=device == "cuda"):
-        if config["expert_thresholds"] is None:
-            mask_logits, cls_logits = model(images)
-            routes = None
-        else:
-            mask_logits, cls_logits, router_logits = model(images, return_router=True)
-            routes = router_logits.argmax(1).cpu().numpy()
-    return (torch.sigmoid(mask_logits.float()).cpu().numpy()[:, 0],
-            torch.sigmoid(cls_logits.float().flatten()).cpu().numpy(), routes)
-
-
-def native_mask(probability: np.ndarray, shape: tuple[int, int], cls_probability: float,
-                config: dict, route: int | None = None) -> np.ndarray:
-    """Resize probabilities before applying the frozen policy; return native L/0–255."""
-    h, w = shape
-    probability = cv2.resize(probability, (w, h), interpolation=cv2.INTER_LINEAR)
-    threshold = config["threshold"] if config["expert_thresholds"] is None else config["expert_thresholds"][int(route)]
-    mask = probability >= threshold
-    if cls_probability < config["cls_threshold"] or mask.mean() < config["min_area"]:
-        mask = np.zeros_like(mask)
-    return mask.astype(np.uint8) * 255
-
-
-@torch.no_grad()
-def main() -> None:
-    args = parse_args()
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
-    model, config = load_inference(ckpt, device, args.use_ema, threshold=args.threshold,
-                                  cls_threshold=args.cls_threshold, min_area=args.min_area)
-    print(f"пороги: маска={config['expert_thresholds'] or config['threshold']} "
-          f"cls={config['cls_threshold']} min_area={config['min_area']}", flush=True)
+    amp_dtype = torch.bfloat16 if ckpt.get("amp_dtype") == "bfloat16" else torch.float16
 
     with open(args.test_csv, newline="", encoding="utf-8") as f:
         rows = [r["img_path"].strip() for r in csv.DictReader(f)]
@@ -126,7 +94,7 @@ def main() -> None:
     print(f"тестовых изображений: {len(rows)}", flush=True)
 
     source = make_source(args.data)
-    ds = TestDataset([args.path_prefix + r for r in rows], source, size=config["size"])
+    ds = TestDataset([args.path_prefix + r for r in rows], source, size=saved["size"])
     loader = DataLoader(ds, batch_size=args.batch_size, shuffle=False,
                         num_workers=args.num_workers, pin_memory=True)
 
@@ -137,10 +105,32 @@ def main() -> None:
     sub_rows = []
     idx = 0
     for batch in tqdm(loader, desc="predict"):
-        probs, cls_probs, routes = infer_batch(model, batch["image"], config, device)
+        images = batch["image"].to(device, non_blocking=True)
+        if channels_last:
+            images = images.to(memory_format=torch.channels_last)
+        with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype,
+                            enabled=device == "cuda"):
+            if expert_thresholds is None:
+                mask_logits, cls_logits = model(images)
+            else:
+                mask_logits, cls_logits, router_logits = model(images, return_router=True)
+        probs = torch.sigmoid(mask_logits.float()).cpu().numpy()[:, 0]
+        cls_probs = torch.sigmoid(cls_logits.float().flatten()).cpu().numpy()
+        if expert_thresholds is not None:
+            routes = router_logits.argmax(1).cpu().numpy()
+
         for i in range(probs.shape[0]):
             h, w = int(batch["orig_h"][i]), int(batch["orig_w"][i])
-            mask = native_mask(probs[i], (h, w), cls_probs[i], config, None if routes is None else routes[i])
+            # Растягиваем вероятности и только потом бинаризуем: пороговать в
+            # рабочем разрешении и увеличивать готовую маску — значит получить
+            # ступенчатую границу и потерять доли Dice
+            prob_full = cv2.resize(probs[i], (w, h), interpolation=cv2.INTER_LINEAR)
+            mask_threshold = threshold if expert_thresholds is None else expert_thresholds[int(routes[i])]
+            m = prob_full >= mask_threshold
+            # Кадр признан чистым либо пятно слишком мало — отдаём пустую маску
+            if cls_probs[i] < cls_threshold or m.mean() < min_area:
+                m = np.zeros_like(m)
+            mask = m.astype(np.uint8) * 255
 
             rel = rows[idx]
             name = Path(rel).stem + "_pred.png"

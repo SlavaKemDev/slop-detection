@@ -121,6 +121,7 @@ class ManipulationSegmenter(nn.Module):
         num_experts: int = 1,
         encoder_normalization: bool = False,
         forensic_fusion: bool = False,
+        img_size: int | None = None,
     ):
         super().__init__()
         if num_experts not in (1, 2, 3):
@@ -135,6 +136,8 @@ class ManipulationSegmenter(nn.Module):
             classes=1,
             aux_params=aux_params,
         )
+        if encoder.startswith("tu-") and img_size is not None:
+            common["img_size"] = img_size
         if decoder == "unet":
             self.net = smp.Unet(decoder_channels=decoder_channels, **common)
         elif decoder == "unetplusplus":
@@ -240,6 +243,9 @@ def init_experts_from_single(model: ManipulationSegmenter, checkpoint: dict,
     for key in ("encoder", "decoder", "no_forensic_stem", "size"):
         if key not in saved or key not in target_args or saved[key] != target_args[key]:
             raise ValueError(f"Warm-start architecture differs: {key}")
+    if (tuple(saved.get("decoder_channels", (256, 128, 64, 32, 16)))
+            != tuple(target_args.get("decoder_channels", (256, 128, 64, 32, 16)))):
+        raise ValueError("Warm-start architecture differs: decoder_channels")
     if (saved.get("encoder_normalization", False) != target_args.get("encoder_normalization", False)
             or model.encoder_normalization != target_args.get("encoder_normalization", False)):
         raise ValueError("Warm-start architecture differs: encoder_normalization")

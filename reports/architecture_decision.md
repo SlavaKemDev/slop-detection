@@ -69,6 +69,16 @@ has **not been trained**; preserving tiny edit evidence may also increase
 compression shortcuts or false positives. It is not combined with a sampler
 change when attributing an effect to frequency augmentation.
 
+`scripts/train_final_maxvit.sh` also prepares a MaxViT-T @512 control using
+ImageNet encoder initialization, without a competition-trained stage1 ancestor.
+It retains the B4 pilot's fixed manifest, 10 × 12,000 draws, batch8, LR2e-4,
+EMA0.99 and base augmentations; backbone and input size are the two differences.
+The historical stage1 result below motivates the comparison, while the measured
+91.227936 GFLOPs fits the model-forward budget. Neither its final-stage accuracy
+nor its H100 runtime has been established. Old competition-trained weights are
+not used: their ancestor training groups would have to be audited against the
+current held-out scenes, even if subsequent fine-tuning uses the current split.
+
 ## Measured compute
 
 Local CPU, PyTorch 2.5.1 / SMP 0.5.0, no pretrained download, batch 1,

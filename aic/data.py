@@ -179,19 +179,25 @@ class DatasetConfig:
     soft_mask: bool = False
     augmentation_size: int | None = None
     forensic_size: int | None = None
+    # RGB view is input_scale*size (model pixel_unshuffle); the mask target stays at size
+    input_scale: int = 1
 
     def __post_init__(self) -> None:
-        for name in ("size", "augmentation_size", "forensic_size"):
+        for name in ("size", "augmentation_size", "forensic_size", "input_scale"):
             value = getattr(self, name)
             if value is not None and (not isinstance(value, int) or value <= 0):
                 raise ValueError(f"{name} must be a positive integer")
         if self.augmentation_size is not None and self.augmentation_size < max(
-                self.size, self.forensic_size or self.size):
+                self.input_size, self.forensic_size or self.size):
             raise ValueError("augmentation_size cannot be smaller than either input view")
 
     @property
+    def input_size(self) -> int:
+        return self.size * self.input_scale
+
+    @property
     def canvas_size(self) -> int:
-        return self.augmentation_size or max(self.size, self.forensic_size or self.size)
+        return self.augmentation_size or max(self.input_size, self.forensic_size or self.size)
 
 
 def rgb_views(image: np.ndarray, size: int, forensic_size: int | None,
@@ -303,7 +309,7 @@ class ManipulationDataset(Dataset):
         # Нормализация выполняется внутри модели. Так forensic-ветка видит
         # настоящий RGB [0, 1], а encoder — свою model-specific нормализацию.
         return {
-            **rgb_views(img, size, self.cfg.forensic_size, self.cfg.interpolation),
+            **rgb_views(img, self.cfg.input_size, self.cfg.forensic_size, self.cfg.interpolation),
             "mask": torch.from_numpy(mask.astype(np.float32)).unsqueeze(0),
             "label": torch.tensor(float(self.labels[idx])),
             "index": idx,

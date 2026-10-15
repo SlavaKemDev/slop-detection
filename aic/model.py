@@ -130,6 +130,7 @@ class ManipulationSegmenter(nn.Module):
         mask_evidence_fraction: float = 0.005,
         forensic_input_size: int | None = None,
         image_classifier: bool = True,
+        input_unshuffle: int = 1,
     ):
         super().__init__()
         if classifier_mode not in {"encoder", "detached_mask", "joint_mask"}:
@@ -174,6 +175,16 @@ class ManipulationSegmenter(nn.Module):
             self.net = smp.DeepLabV3Plus(**common)
         else:
             raise ValueError(f"неизвестный декодер: {decoder}")
+        # Lossless high-res input: the encoder sees an r-times larger RGB as r*r*3 channels on
+        # its usual grid (pixel_unshuffle), so FLOPs stay those of the img_size encoder.
+        self.input_unshuffle = input_unshuffle
+        if input_unshuffle > 1:
+            stem = next(m for m in self.net.encoder.modules()
+                        if isinstance(m, nn.Conv2d) and m.in_channels == 3)
+            r2 = input_unshuffle * input_unshuffle
+            # Equal split over the r*r sub-pixels == the old conv on an r-times box-downscaled image.
+            stem.weight = nn.Parameter(stem.weight.detach().repeat_interleave(r2, dim=1) / r2)
+            stem.in_channels = 3 * r2
 
         preprocessing = smp.encoders.get_preprocessing_params(
             encoder, pretrained="imagenet"
@@ -243,7 +254,12 @@ class ManipulationSegmenter(nn.Module):
                     self.forensic_input_size, self.forensic_input_size):
                 raise ValueError("forensic input spatial size mismatch")
         raw = x if forensic_image is None else forensic_image
+        if self.input_unshuffle > 1 and forensic_image is None:
+            # full-res SRM/Bayar would push the model over 100 GFLOPs; keep it on the encoder grid
+            raw = F.avg_pool2d(raw, self.input_unshuffle)
         normalized = (x - self.input_mean) / self.input_std
+        if self.input_unshuffle > 1:
+            normalized = F.pixel_unshuffle(normalized, self.input_unshuffle)
         features = self.net.encoder(normalized)
         if self.decoder_name == "unet":
             decoded, stages = self._decode_unet(features)

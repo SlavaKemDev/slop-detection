@@ -117,6 +117,7 @@ def main() -> None:
         classifier_mode=saved.get("classifier_mode", "encoder"),
         mask_evidence_fraction=saved.get("mask_evidence_fraction", 0.005),
         forensic_input_size=saved.get("forensic_size"),
+        input_unshuffle=saved.get("input_unshuffle", 1),
     )
     state = ckpt["ema"] if (args.use_ema and ckpt.get("ema")) else ckpt["model"]
     model.load_state_dict(state)
@@ -132,7 +133,8 @@ def main() -> None:
     source = make_source(args.data)
     preprocessing = encoder_preprocessing(saved["encoder"])
     ds = TestDataset(
-        [args.path_prefix + r for r in rows], source, size=saved["size"],
+        [args.path_prefix + r for r in rows], source,
+        size=saved["size"] * saved.get("input_unshuffle", 1),
         interpolation=preprocessing["interpolation"],
         forensic_size=saved.get("forensic_size"),
     )

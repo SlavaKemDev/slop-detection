@@ -11,7 +11,8 @@
 # Thresholds/checkpoint are chosen on stage2 val with FPR over stage2 src + official
 # stage1 negatives. The zero-step validation of INIT is saved as initial_validation.json.
 #
-# Usage: INIT=<ckpt> RUN=<name> [LR=1e-4] [EPOCHS=8] [SAMPLES=25000] [EXTRA="..."] sbatch stage2_transfer.sbatch
+# Usage: INIT=<ckpt> RUN=<name> [LR=1e-4] [EPOCHS=8] [SAMPLES=25000] [UNSHUFFLE=1] [EXTRA="..."] sbatch stage2_transfer.sbatch
+# UNSHUFFLE=2: encoder gets a 1152 RGB as pixel_unshuffle channels (99.49 strict GFLOPs), canvas 1152.
 
 set -euo pipefail
 
@@ -61,7 +62,8 @@ srun --ntasks=1 --cpus-per-task="${SLURM_CPUS_PER_TASK:-8}" \
   --stage2-fraction 0.75 \
   --fpr-neg-kinds src_neg,stage1_neg \
   --small-boost 0.0 \
-  --augmentation-size 1024 \
+  --input-unshuffle "${UNSHUFFLE:-1}" \
+  --augmentation-size "$(( ${UNSHUFFLE:-1} > 1 ? 576 * ${UNSHUFFLE:-1} : 1024 ))" \
   --cls-weight 0.5 \
   --dice-weight 1.0 \
   --bce-weight 1.0 \

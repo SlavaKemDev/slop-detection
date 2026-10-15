@@ -73,6 +73,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--augmentation-size", type=int, default=None,
                         help="shared train augmentation canvas before deriving input views")
     parser.add_argument("--img-size", type=int, default=None)
+    parser.add_argument("--input-unshuffle", type=int, default=1,
+                        help="feed an r*size RGB as pixel_unshuffle(r) channels; mask stays at size")
     parser.add_argument("--drop-path", type=float, default=0.0)
     parser.add_argument("--no-forensic-stem", "--no-forensic-branch",
                         dest="no_forensic_stem", action="store_true")
@@ -183,7 +185,7 @@ def parse_args() -> argparse.Namespace:
         parser.error("expert route boundary must lie inside the train overlap")
     try:
         DatasetConfig(size=args.size, forensic_size=args.forensic_size,
-                      augmentation_size=args.augmentation_size)
+                      augmentation_size=args.augmentation_size, input_scale=args.input_unshuffle)
     except ValueError as exc:
         parser.error(str(exc))
     return args
@@ -218,6 +220,15 @@ def _load_relaxed(model: torch.nn.Module, state: dict[str, torch.Tensor]) -> Non
     for prefix in ("module.", "_orig_mod."):
         if state and all(key.startswith(prefix) for key in state):
             state = {key.removeprefix(prefix): value for key, value in state.items()}
+    for key, value in list(state.items()):
+        mine = own.get(key)
+        # 3-channel stem from a regular checkpoint -> pixel_unshuffle stem (see --input-unshuffle)
+        if (mine is not None and mine.ndim == 4 and value.ndim == 4 and mine.shape[1] != value.shape[1]
+                and mine.shape[1] % value.shape[1] == 0 and mine.shape[0] == value.shape[0]
+                and mine.shape[2:] == value.shape[2:]):
+            r2 = mine.shape[1] // value.shape[1]
+            state = {**state, key: value.repeat_interleave(r2, dim=1) / r2}
+            print(f"relaxed load: {key} expanded {tuple(value.shape)} -> {tuple(mine.shape)}", flush=True)
     compatible = {
         key: value for key, value in state.items()
         if key in own and own[key].shape == value.shape
@@ -607,13 +618,13 @@ def main() -> None:
         DatasetConfig(size=args.size, train=True, aug_preset=args.aug_preset,
                       seed=args.seed, interpolation=preprocessing["interpolation"],
                       soft_mask=args.soft_mask, forensic_size=args.forensic_size,
-                      augmentation_size=args.augmentation_size),
+                      augmentation_size=args.augmentation_size, input_scale=args.input_unshuffle),
     )
     val_dataset = ManipulationDataset(
         val_index, val_image_source, mask_source,
         DatasetConfig(size=args.size, train=False, seed=args.seed,
                       interpolation=preprocessing["interpolation"],
-                      forensic_size=args.forensic_size),
+                      forensic_size=args.forensic_size, input_scale=args.input_unshuffle),
     )
     fixed_samples = _select_fixed_samples(
         train_index, val_index, args.comet_samples_per_class, args.seed
@@ -629,7 +640,7 @@ def main() -> None:
                 train_index, train_image_source, mask_source,
                 DatasetConfig(size=args.size, train=False, seed=args.seed,
                               interpolation=preprocessing["interpolation"],
-                              forensic_size=args.forensic_size),
+                              forensic_size=args.forensic_size, input_scale=args.input_unshuffle),
             ),
             # В UI называем этот размеченный holdout `test`; конкурсный test
             # во время обучения принципиально не читается.
@@ -669,6 +680,7 @@ def main() -> None:
         mask_evidence_fraction=args.mask_evidence_fraction,
         forensic_input_size=args.forensic_size,
         image_classifier=args.image_classifier,
+        input_unshuffle=args.input_unshuffle,
     ).to(device)
     if args.channels_last:
         model = model.to(memory_format=torch.channels_last)

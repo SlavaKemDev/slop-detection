@@ -1,8 +1,16 @@
 # Финальные эксперименты: slava-stage2-eda-moe
 
-Статус на 15 октября 2026, 12:14 UTC: лучший завершённый вариант по прежней
-stage2 validation — frozen warm-single@832, AIC **0.731650429792479**.
-Это те же EMA-веса warm epoch5, обученные при768; inference832 и mask threshold
+Статус на 15 октября 2026, 13:01 UTC: лучший завершённый вариант по прежней
+stage2 validation — **MaxViT576 fusion positive-Dice**, AIC **0.8489271396621427**.
+Все16 эпох завершены; лучшая EMA epoch12, Dice **0.7678980238813498**,
+FPR **0.05092592592592592**, mask/class/min-area **0.95/0/0**.
+ZIP3,079,008 bytes скачан на Mac, проверены все1890 native binary PNG и CSV;
+SHA256 `275f2bcc04e94020686a672e2aa002c6872e67be60fc7218d748d8ef61c74db1`.
+Это VAL-результат; score платформы неизвестен.
+
+Предыдущий лучший завершённый вариант — frozen warm-single@832,
+AIC **0.731650429792479**. Это те же EMA-веса warm epoch5, обученные при768;
+inference832 и mask threshold
 0.975 выбраны без test-сигнала. Исходный warm-single@768 имеет AIC
 **0.7254006577463293**, прирост на этой validation — **0.0062497720461496264**.
 Official-negative warm-control завершил 6/6 эпох: best3
@@ -34,36 +42,41 @@ ZIP и frozen checkpoint832 скачаны и SHA-проверены.
 Он хуже родителя768 на0.030697515090608585; его ZIP сохранён, веса не скачаны.
 [Все три frozen-проверки](frozen_inference_experiments.md).
 
-В10:59 UTC запущен MaxViT@576 со slim decoder на16 эпох, batch8 помещается
-на текущей RTX4090. После девяти полных эпох лучший AIC —
-**0.8475147325099935**, Dice **0.7567848914730384**, FPR
-**0.037037037037037035**, mask/class/min-area **0.95/0/0**.
-Dice для GT<1% — **0.5003738690002676**, GT1–5% — **0.8241308078472591**,
-GT≥5% — **0.9217554870298373**. Маленькие области остаются основным
-ограничением локализации. Это промежуточный результат продолжающегося run;
-ZIP и финальный checkpoint будут выбраны только после всех16 эпох.
+В10:59 UTC запущен и в12:56 UTC завершён MaxViT@576 со slim decoder,
+16×16000 sampled rows, batch8 на текущей RTX4090. Лучший результат epoch12
+приведён в начале отчёта; Dice GT<1% **0.5222635194** остаётся существенно
+ниже крупных правок. Последняя epoch16: AIC **0.847298246073623**,
+Dice **0.7713641733**, FPR **0.0601851852**. ZIP создан только после всех16 эпох.
 [Comet MaxViT576](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/cda2c064e37044c0881ad4111fe1fce0).
 В11:19 UTC после уточнения приоритета пользователем будущие B4 soup,
 десять expert-политик и три B4 tail-проверки сняты с исполнения: дальнейшая
 работа направлена на сильный MaxViT. Старый родитель очереди15266 остановлен
-через SIGSTOP, training PID19541 продолжает выполнять эпохи. После полного
+через SIGSTOP, training PID19541 продолжил и закончил все эпохи. После полного
 завершения `bash scripts/finish_final_maxvit.sh 19541` проверяет
 16 эпох и frozen manifest, готовит один raw-best ZIP, затем VAL threshold-tail
 и его ZIP. Новый finisher20439 ждёт training PID и не использует GPU одновременно
 с ним; лог `/workspace/maxvit-priority.log`, итог `/workspace/maxvit-priority.exit`.
+После завершения19541 старый parent15266 получил TERM+CONT; процессы
+15265/15266/19539/19541 отсутствуют. Старый EXIT-trap записал0 — это значение
+последней команды перед сигналом, не заявление о выполнении отменённых
+follow-up. Сохранены `fusion-final-superseded.exit` и отдельная JSON-запись
+об отмене; его таймер больше не активен.
 Ни soup, ни expert-политики не имеют заявленных результатов: они не запускались.
 
-Следующие осмысленные проверки подготовлены локально: обучаемая пара
-full-frame A448 / native-crop B384 с общим бюджетом **89.227078464 GFLOPs**,
-затем [три matched warm follow-up](maxvit_loss_recipe.md) от одного
-завершённого EMA576: общий single-head контроль, v5-core loss и
+Следующими идут [три matched warm follow-up](maxvit_loss_recipe.md) от одного
+завершённого EMA576: сначала v5-core loss, затем общий single-head контроль и
 [family MoE2](maxvit_moe_recipe.md). Новые loss/MoE пока не имеют train-результатов.
+После них запланирована обучаемая пара full-frame A448 / native-crop B384
+с общим бюджетом **89.227078464 GFLOPs**. Обе начинают с того же лучшего
+завершённого EMA576, а не заново с ImageNet. Штатный timm resize меняет
+только22 relative-position bias tables35×35→27×27/23×23; остальные tensors
+переносятся без изменения. [Точный warm ROI-рецепт](trained_roi_recipe.md).
 ROI обучает B на исходных RGB/GT-кропах, а его checkpoint выбирается по
 совместной native A+B validation; глобальный classifier берётся из A.
 Это отличается от отрицательного frozen B4 ROI, где обе геометрии
 использовали одни и те же веса без обучения на кропах.
-Перед deploy полного нового режима выполнен `unittest discover`:161 тест,
-157 PASS и4 CUDA skip. Общий прогон обнаружил и проверил исправление
+Перед deploy warm ROI выполнен `unittest discover`:174 теста,
+170 PASS и4 CUDA skip. Предыдущий общий прогон обнаружил и проверил исправление
 совместимости исторических checkpoint без `args`; новые ROI guards
 сохраняются. Smoke использовал только tiny synthetic fixtures.
 

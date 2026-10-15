@@ -38,7 +38,48 @@ def bundle_fixture():
                 amp_dtype="bfloat16")
 
 
+def warm_parent_fixture():
+    parent, history = parent_fixture()
+    parent["args"].update(roi_warm_start=True, encoder_weights="none",
+                          init_from="base576/best.pth", init_from_ema=True)
+    parent["initialization"] = dict(recipe="maxvit576_ema_to_roi", parent_epoch=12, parent_epochs=16,
+        source_state="ema", source_size=576, target_size=448, resized_bias_tables=22,
+        manifest_sha256=ROI_MANIFEST_SHA256, parent_checkpoint_sha256="b" * 64,
+        validation_semantics="geometry_changed_no_parent_AIC_replay")
+    return parent, history
+
+
 class TrainedRoiTest(unittest.TestCase):
+    def test_warm_bundle_retains_same_base_ancestry_without_external_paths(self):
+        parent, history = warm_parent_fixture()
+        payload = create_roi_coarse_payload(parent, history, "a" * 64)
+        fine_args = {**parent["args"], "size": 384, "native_crop": True,
+                     "roi_policy": dict(DUAL_ROI_POLICY), "init_from": None, "init_from_ema": False}
+        initialization = {**parent["initialization"], "target_size": 384}
+        bundle = dict(args=fine_args, initialization=initialization, roi_coarse=payload,
+                      manifest_sha256=ROI_MANIFEST_SHA256, amp_dtype="bfloat16")
+        self.assertIs(validate_roi_bundle(bundle), payload)
+        parent["initialization"]["parent_checkpoint_sha256"] = "c" * 64
+        self.assertEqual(payload["initialization"]["parent_checkpoint_sha256"], "b" * 64)
+        with self.assertRaisesRegex(ValueError, "same completed"):
+            validate_roi_bundle({**bundle, "initialization": {**initialization, "parent_checkpoint_sha256": "d" * 64}})
+        cold_args = {**fine_args, "roi_warm_start": False, "encoder_weights": "imagenet"}
+        with self.assertRaisesRegex(ValueError, "recipes must agree"):
+            validate_roi_bundle({**bundle, "args": cold_args, "initialization": None})
+
+    def test_warm_conversion_provenance_cannot_disguise_an_unrelated_initializer(self):
+        parent, history = warm_parent_fixture()
+        for key, value in (("source_state", "model"), ("source_size", 512), ("target_size", 384),
+                           ("parent_epochs", 15), ("parent_epoch", True), ("resized_bias_tables", 21),
+                           ("manifest_sha256", "c" * 64), ("parent_checkpoint_sha256", "bad"),
+                           ("validation_semantics", "same_parent_AIC"), ("recipe", "unknown")):
+            bad = {**parent, "initialization": {**parent["initialization"], key: value}}
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "warm recipe"):
+                create_roi_coarse_payload(bad, history, "a" * 64)
+        for key, value in (("roi_warm_start", False), ("encoder_weights", "imagenet")):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                create_roi_coarse_payload({**parent, "args": {**parent["args"], key: value}}, history, "a" * 64)
+
     def test_fixed_policy_architecture_and_partial_bundle_guards(self):
         bundle = bundle_fixture()
         self.assertTrue(roi_enabled(bundle["args"]))

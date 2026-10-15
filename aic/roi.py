@@ -133,14 +133,30 @@ def infer_native_roi_pair(coarse_model, fine_model, rgb: np.ndarray, device: str
     return coarse, cls_prob
 
 
-def _validate_training_recipe(saved):
+def _validate_training_recipe(saved, initialization=None):
     if (saved.get("epochs") != 6 or type(saved.get("epochs")) is not int
             or saved.get("prepared_index") is not True or saved.get("native_val") is not True
             or saved.get("limit_train") or saved.get("limit_val")
-            or saved.get("encoder_weights") != "imagenet" or saved.get("positive_only_dice") is not True
-            or saved.get("v5_core_loss", False) is not False
-            or saved.get("init_from") or saved.get("init_from_ema", False)):
-        raise ValueError("Trained ROI requires the fixed six-epoch cold ImageNet prepared/native recipe")
+            or saved.get("positive_only_dice") is not True or saved.get("v5_core_loss", False) is not False):
+        raise ValueError("Trained ROI requires the fixed six-epoch positive-Dice prepared/native recipe")
+    if saved.get("roi_warm_start", False) is True:
+        expected = dict(recipe="maxvit576_ema_to_roi", parent_epochs=16, source_state="ema",
+            source_size=576, target_size=saved.get("size"), resized_bias_tables=22,
+            manifest_sha256=ROI_MANIFEST_SHA256,
+            validation_semantics="geometry_changed_no_parent_AIC_replay")
+        if (saved.get("encoder_weights") != "none" or not isinstance(initialization, dict)
+                or saved.get("size") not in (448, 384)
+                or any(type(initialization.get(key)) is not type(value) or initialization[key] != value
+                       for key, value in expected.items())
+                or type(initialization.get("parent_epoch")) is not int
+                or not 1 <= initialization["parent_epoch"] <= 16
+                or not isinstance(initialization.get("parent_checkpoint_sha256"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", initialization["parent_checkpoint_sha256"])):
+            raise ValueError("ROI warm recipe requires the completed MaxViT576 EMA conversion provenance")
+    elif (saved.get("roi_warm_start", False) is not False or initialization is not None
+            or saved.get("encoder_weights") != "imagenet" or saved.get("init_from")
+            or saved.get("init_from_ema", False)):
+        raise ValueError("Cold ROI requires ImageNet without a warm initializer")
 
 
 def _validate_best(best):
@@ -161,7 +177,7 @@ def _validate_coarse_payload(payload):
     if not isinstance(saved, dict):
         raise ValueError("Missing ROI coarse arguments")
     _validate_pair_architecture(saved, 448, False)
-    _validate_training_recipe(saved)
+    _validate_training_recipe(saved, payload.get("initialization"))
     epoch = payload.get("epoch_anchor")
     if (saved.get("roi_policy") is not None or payload.get("posthoc")
             or payload.get("completed_epochs") != 6 or type(payload.get("completed_epochs")) is not int
@@ -184,7 +200,7 @@ def create_roi_coarse_payload(parent: dict, history: list, sourceSHA: str) -> di
     """Embed the completed A run's selected EMA once, independently of its source file."""
     saved, epoch, best = parent.get("args", {}), parent.get("epoch"), parent.get("best")
     _validate_pair_architecture(saved, 448, False)
-    _validate_training_recipe(saved)
+    _validate_training_recipe(saved, parent.get("initialization"))
     _validate_best(best)
     if (parent.get("posthoc") or saved.get("roi_policy") is not None
             or not isinstance(history, list) or len(history) != 6
@@ -204,6 +220,8 @@ def create_roi_coarse_payload(parent: dict, history: list, sourceSHA: str) -> di
         epoch_anchor=epoch, manifest_sha256=parent.get("manifest_sha256"),
         source_checkpoint_sha256=sourceSHA, completed_epochs=6,
         amp_dtype=parent.get("amp_dtype", "float16"))
+    if saved.get("roi_warm_start", False):
+        payload["initialization"] = copy.deepcopy(parent["initialization"])
     _validate_coarse_payload(payload)
     payload["model"] = {key: value.detach().cpu().clone() for key, value in state.items()}
     return payload
@@ -219,10 +237,16 @@ def validate_roi_bundle(checkpoint: dict) -> dict | None:
         if "roi_coarse" in checkpoint:
             raise ValueError("ROI coarse payload requires the fixed dual ROI policy")
         return None
-    _validate_training_recipe(saved)
+    _validate_training_recipe(saved, checkpoint.get("initialization"))
     if checkpoint.get("manifest_sha256") != ROI_MANIFEST_SHA256:
         raise ValueError("ROI bundle requires the exact fixed manifest")
     _validate_coarse_payload(payload)
+    if saved.get("roi_warm_start", False) != payload["args"].get("roi_warm_start", False):
+        raise ValueError("ROI coarse/fine warm recipes must agree")
+    if saved.get("roi_warm_start", False):
+        if (checkpoint["initialization"]["parent_checkpoint_sha256"]
+                != payload["initialization"]["parent_checkpoint_sha256"]):
+            raise ValueError("ROI coarse/fine must initialize from the same completed MaxViT576 EMA")
     if checkpoint.get("amp_dtype", "float16") != payload["amp_dtype"]:
         raise ValueError("ROI coarse/fine inference precision must agree")
     return payload

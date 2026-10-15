@@ -122,12 +122,28 @@ bootstrap по 156 сценам, 2 000 draws/seed42, даёт для прежн�
 Дедупликация только clean меняет AIC на +0.000893910; альтернативное
 перевзвешивание сцен не заменяет основной objective.
 
-Warm-single пока дошёл до epoch2/6 с AIC 0.7162785079383437: это небольшой
-промежуточный прирост, итоговое обучение и сравнение ещё не завершены.
+Warm-single завершил **6/6 эпох**. Initial AIC в точности повторил baseline
+EMA8; лучший checkpoint — epoch5: AIC **0.7254006577463293**, Dice positive
+**0.604209084218689**, source FPR **0.09259259259259259**, mask/class/min-area
+**0.95/0/0**. Последняя epoch6: AIC **0.7248334041548722**. Best и last
+скачаны на Mac с проверкой SHA256; после полного run создан и проверен ZIP
+по best EMA5, 1 890 отдельных native PNG L/0–255.
+[Метрики, пути и SHA артефактов](reports/final_experiments.md),
+[Comet warm-single](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/6c098665dfe94c3fbc0f0ad58e876be8).
+
+Прирост AIC к baseline — +0.012032714 на том же holdout; независимая
+переносимость не подтверждена. Dice <1% у best снизился с 0.359329 до
+0.339992, поэтому общий AIC-прирост не означает улучшения всех типов правок.
+Bootstrap-оговорки и выбор параметров только по train-validation сохраняются.
 Пользовательский public score не является критерием выбора. По текущему
 указанию пользователя для каждого эксперимента один ZIP формируется после
 полного обучения его run, по его лучшему validation checkpoint и сохранённым
 порогам; внутри эпох сохраняются только checkpoints, без test inference/ZIP.
+
+Warm-MoE продолжает run из 6 эпох: initial AIC ≈0.71336753; epoch1 ≈0.400557,
+epoch2 ≈0.399690, epoch3 **0.7131087429660858**. Router accuracy около 0.84
+не является доказательством локализации; сравнение пока не завершено.
+Ранние наблюдения описаны в [отдельном diagnostic](reports/warm_moe_diagnostic.md).
 
 ## Первый эксперимент
 
@@ -146,6 +162,16 @@ PS/stage1 и FLUX. Router обучается по семействам positive;
 Прежние checkpoints, thresholds и любые исторические test-наблюдения не участвуют
 в выборе финального checkpoint. Nanobanana и генерация псевдомасок отложены:
 прошлый labelled-only контроль был лучше, а новые пары требуют выравнивания.
+
+Следующий подготовленный контроль после cold-MoE resume — MaxViT-T@512,
+`tu-maxvit_tiny_tf_512.in1k`, ImageNet initialization; **ещё не обучен**.
+Commit `c4ba2b5` включает для него `encoder_normalization=True`: dataset
+сохраняет ImageNet mean/std, модель перед forensic stem преобразует вход
+к TF mean/std 0.5/0.5. Флаг сохраняется в checkpoint args и воспроизводится
+при predict/eval/benchmark; warm/resume с несовместимым флагом запрещён.
+Старые B4 checkpoints без флага используют `False`, с теми же входом и state
+keys. CPU-регрессия size32 с загруженным warm-single best подтвердила побитно
+прежнее поведение; точность MaxViT и H100 latency этим не проверены.
 
 ## Воспроизведение и артефакты
 

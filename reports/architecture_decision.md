@@ -41,13 +41,14 @@ baseline if routing loses.
 
 ## Current evidence and controlled follow-ups
 
-The single-head B4@768 pilot reached stage2 held-out train-validation
+The completed single-head B4@768 pilot selected stage2 held-out train-validation
 **AIC 0.7133679440795548, Dice positive 0.599966, FPR clean 0.12037 at epoch 8**.
-These are intermediate metrics, not the final checkpoint choice or leaderboard
-results. The matched from-scratch two-head MoE comparison is ongoing; neither
-the family router nor extra heads have established a quality gain yet.
+Its full budget was 10 epochs. The completed warm-single control improves that
+same validation AIC to **0.7254006577463293 at warm epoch5**; the warm-MoE
+comparison is still running. These are allowed train-validation results,
+not leaderboard results or proof of a gain on another image domain.
 
-A separate warm-start pair is prepared in `scripts/train_final_warm_moe.sh`:
+A separate warm-start pair uses `scripts/train_final_warm_moe.sh`:
 single-head control versus two independent family heads, both initialized from
 the same completed baseline EMA checkpoint, **6 epochs × 12,000 samples,
 LR5e-5**. Both retain base augmentation, 75% stage2/30% clean sampling and the
@@ -57,8 +58,30 @@ families visit different heads and clean routes are random, so identical
 initial weights do not imply identical gradients. Tests verify independent
 updates after different family batches. Initial native validation uses the
 parent thresholds; an AIC deviation above 0.01 aborts transfer before training,
-allowing small BF16 differences from routed subbatch sizes. This is a prepared
-follow-up, not evidence that warm-start MoE wins.
+allowing small BF16 differences from routed subbatch sizes.
+
+The single-head control has completed **6/6 epochs**. Its initial AIC exactly
+matched the parent, 0.7133679440795548; best epoch5 has Dice positive
+**0.604209084218689**, source FPR **0.09259259259259259**, mask/class/min-area
+**0.95/0/0**. Last epoch6 AIC is **0.7248334041548722**. Best and last are
+downloaded and SHA-verified on the Mac. The completed run's frozen best-EMA
+submission contains 1,890 validated native binary PNGs; its checkpoint and ZIP
+hashes are recorded in [final experiments](final_experiments.md) and
+[Comet warm-single](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/6c098665dfe94c3fbc0f0ad58e876be8).
+The observed AIC increase is **+0.012032714 on the same holdout**; Dice for
+edits below 1% decreases from 0.359329 to 0.339992. There is no independent
+paired confirmation or claim of a public-best result. The existing
+[scene-bootstrap limits](validation_uncertainty.md) still apply, including
+selection optimism not covered by a CI conditional on chosen weights/thresholds.
+
+Warm-MoE is active within its 6-epoch budget: initial AIC ≈0.71336753,
+epoch1 ≈0.400557, epoch2 ≈0.399690 and epoch3 **0.7131087429660858**.
+Router accuracy around 0.84 is over labelled positives of both stages and
+does not establish useful localization. The run is incomplete; it has not
+established a gain over the warm-single control. See the separate
+[warm-MoE diagnostic](warm_moe_diagnostic.md) for the early-epoch findings.
+Each completed experiment gets one ZIP from its own best-validation checkpoint;
+intermediate epochs save checkpoints without test inference.
 
 An optional separate recipe, `scripts/train_final_lightfreq.sh`, changes only
 stage2 train frequency augmentation to JPEG q85–100 with probability 0.2,
@@ -72,12 +95,30 @@ change when attributing an effect to frequency augmentation.
 `scripts/train_final_maxvit.sh` also prepares a MaxViT-T @512 control using
 ImageNet encoder initialization, without a competition-trained stage1 ancestor.
 It retains the B4 pilot's fixed manifest, 10 × 12,000 draws, batch8, LR2e-4,
-EMA0.99 and base augmentations; backbone and input size are the two differences.
+EMA0.99 and base augmentations; it changes the backbone, input size and the
+backbone's required input normalization. This is the next prepared control
+after cold-MoE resume and **has not been trained**.
 The historical stage1 result below motivates the comparison, while the measured
 91.227936 GFLOPs fits the model-forward budget. Neither its final-stage accuracy
 nor its H100 runtime has been established. Old competition-trained weights are
 not used: their ancestor training groups would have to be audited against the
 current held-out scenes, even if subsequent fine-tuning uses the current split.
+
+Commit `c4ba2b5` adds opt-in `encoder_normalization=True` to this MaxViT
+launcher. The datasets continue returning legacy ImageNet-normalized RGB.
+Before the forensic stem, the model converts that input with
+`gain = ImageNet_std / expected_std` and
+`bias = (ImageNet_mean - expected_mean) / expected_std`. This TF MaxViT tag
+expects RGB mean/std `(0.5, 0.5, 0.5)` / `(0.5, 0.5, 0.5)`; its preprocessing
+metadata comes from the local timm registry, without a config download.
+The saved checkpoint flag is replayed by predict, evaluation and benchmark.
+Warm-start/resume reject a normalization mismatch. Its affine buffers are
+nonpersistent; normalization settings are reconstructed from checkpoint args.
+
+The default remains `False`, including old B4 checkpoints without that field:
+their input path and state keys remain unchanged. A CPU size32 regression
+with the loaded warm-single best confirms bitwise legacy B4 behavior after
+this change. It does not test MaxViT training or full-size CUDA behavior.
 
 ## Measured compute
 
@@ -97,6 +138,11 @@ expert 1 by fixed router bias. UNet channels are `(256,128,64,32,16)`.
 | EfficientNet-B3 | 896 | 2 | 94.992835 | 15,623,262 |
 | EfficientNet-B3 | 1024 | 2 | **124.071136: over limit** | 15,623,262 |
 | EfficientNet-B4 | 768 | 2 | **84.015902** | 22,904,382 |
+
+The MaxViT figures above predate the opt-in input-affine change. They are
+architecture-forward measurements, not a new deployment timing result for
+the normalized, still-untrained control. `benchmark_final.py` replays the
+saved normalization flag when measuring a future trained checkpoint.
 
 The extra stored decoder does not multiply deployed cost. The selected route
 has under 100 GFLOPs. This does **not** establish the 50 ms H100 requirement:
@@ -167,7 +213,7 @@ target unchanged.
 stage/positive-clean sampling stratum, native Dice/area after the same resize
 and threshold order as inference (including GT/RGB size mismatch), and router
 cross entropy applied only to known training-family labels while clean routes
-remain valid. The full local unittest suite runs **48 tests: 44 pass and four
+remain valid. The initial pilot's local unittest suite had **48 tests: 44 pass and four
 skip**; the server CUDA checks above cover hardware-specific cases separately.
 The synthetic end-to-end routed smoke also passes without downloading data or
 pretrained weights. Tests cover

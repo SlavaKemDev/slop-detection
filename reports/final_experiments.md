@@ -1,7 +1,8 @@
 # Финальные эксперименты: slava-stage2-eda-moe
 
-Статус на 15 октября 2026: baseline завершил 10/10 эпох; warm-single дошёл
-до epoch2/6, итоговое сравнение обучения ещё не завершено.
+Статус на 15 октября 2026: baseline завершил 10/10 эпох, warm-single — 6/6;
+warm-MoE продолжает run из 6 эпох, получены epoch1–3. MaxViT@512 подготовлен
+для следующего запуска, но ещё не обучался. Итоговое сравнение не завершено.
 Метрики ниже получены на выделенной stage2 train-validation, не на leaderboard.
 Comet project: `aiijc26-slava-stage2-eda-moe`.
 
@@ -148,15 +149,76 @@ Native zero-step AIC проверяется при порогах parent до о
 и разные градиенты при forced-family batches подтверждены синтетически. На
 RTX4090 прошли все шесть warm-start/zero-step тестов, включая CUDA FP16/BF16,
 оба варианта forensic stem и mixed routes. На момент подготовки этих проверок
-реальное дообучение ещё не запускалось; текущий warm-single уже обучается.
+реальное дообучение ещё не запускалось; теперь warm-single завершён, warm-MoE
+обучается.
 Тогда локальный набор содержал 48 tests, 44 PASS, 4 SKIP (3 CUDA, optional datasets).
 
-Warm-single epoch2/6: AIC **0.7162785079383437**. Это небольшой промежуточный
-прирост к baseline, обучение ещё не завершено. Независимое подтверждение
-прироста отсутствует; checkpoint для ZIP этого run выбирается по лучшей
-validation после полного окончания его обучения. Сравнение экспериментов
-также использует validation. ZIP epoch2 уже подготовлен до уточнения политики;
-дальнейшие промежуточные эпохи сохраняют только checkpoints.
+### Завершённый warm-single: 6/6
+
+[Comet warm-single](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/6c098665dfe94c3fbc0f0ad58e876be8).
+Локальные metadata: `artifacts/experiments/b4-768-single-warm/`
+(`history.json`, `best.json`, `initial.json`, `comet.json`). Начальная native
+validation в точности повторила baseline EMA epoch8: AIC 0.7133679440795548,
+delta 0. Все 6 эпох завершены по прежнему manifest, 6×12 000 samples,
+LR5e-5, batch8, EMA0.99, base-аугментациям и прежним sampler-массам.
+
+| Epoch | Native stage2 AIC | Dice positive | FPR clean | Mask / class / min-area |
+|---|---:|---:|---:|---|
+| 1 | 0.7022144479167303 | 0.5950378968817100 | 0.14351851851851852 | 0.95 / 0 / 0 |
+| 2 | 0.7162785079383437 | 0.6179335670648124 | 0.14814814814814814 | 0.90 / 0 / 0 |
+| 3 | 0.7109516302732853 | 0.5987042515188603 | 0.12500000000000000 | 0.95 / 0 / 0 |
+| 4 | 0.7229487812980747 | 0.6229918687364215 | 0.13888888888888890 | 0.90 / 0 / 0 |
+| **5, best** | **0.7254006577463293** | **0.6042090842186890** | **0.09259259259259259** | **0.95 / 0 / 0** |
+| 6, last | 0.7248334041548722 | 0.6013923323265234 | 0.08796296296296297 | 0.95 / 0 / 0 |
+
+Прирост best AIC к исходному baseline — **+0.012032714** на том же holdout;
+FPR снизился с 52/432 до 40/432, mean Dice вырос на 0.004242748. Это небольшой
+validation-прирост, переносимость на другой домен не проверена и public-best
+не заявляется. Dice edits <1% у best — 0.339991578 против baseline 0.359328796:
+улучшение общей AIC не означает улучшения этой трудной подгруппы. Bootstrap
+оговорки выше сохраняются; независимая парная оценка улучшения не выполнена.
+
+Лучший и последний checkpoints скачаны на Mac и сверены по SHA256:
+
+| Файл внутри `artifacts/experiments/b4-768-single-warm/` | SHA256 |
+|---|---|
+| `best.pth`, epoch5 | `ab79781587ba17e1d55f567ba89a2221163076a9d7e71dffdbbb18593dda035a` |
+| `last.pth`, epoch6 | `742eb545484b417e852aa717891dfa373a6249ffa9fca664ad6738bdd4a4af86` |
+
+После завершения run его best epoch5 EMA с сохранёнными порогами экспортирован
+в `artifacts/experiments/b4-768-single-warm/b4-768-single-warm.zip`.
+SHA256 ZIP: `64a1e6b6e3af3f380875dcbb828593473d49ca893de4fb13497a7c3a3c72e84d`.
+Сохранённый `.validation.json` подтверждает 1 890 строк / 1 890 отдельных PNG,
+точное покрытие и порядок, mode L, бинарность 0/255 и native-размеры;
+`.zip.comet.json` связывает ZIP с этим best SHA и тем же Comet run. Test
+использован только для frozen inference. Более ранний ZIP epoch2 подготовлен
+до уточнения политики и не является итоговым артефактом этого завершённого run.
+
+### Warm-MoE: обучение ещё продолжается
+
+Две головы инициализированы тем же baseline EMA; initial native AIC
+≈0.71336753. Из запланированных 6 эпох сейчас получены AIC epoch1 ≈0.400557,
+epoch2 ≈0.399690, epoch3 **0.7131087429660858**. Router accuracy около 0.84
+на positives двух этапов — не доказательство качества локализации и не
+stage2-only метрика. Улучшение epoch3 не делает незавершённый run победителем.
+Наблюдения по ранним эпохам и границы причинных выводов вынесены в
+[отдельный warm-MoE diagnostic](warm_moe_diagnostic.md); здесь его не подменяем.
+
+### Следующий подготовленный контроль: MaxViT@512
+
+После cold-MoE resume запланирован `scripts/train_final_maxvit.sh`;
+**MaxViT@512 ещё не обучен**. Рецепт использует `tu-maxvit_tiny_tf_512.in1k`,
+ImageNet initialization и `--encoder-normalization`, добавленный в commit
+`c4ba2b5`. Dataset сохраняет legacy ImageNet mean/std, а внутри модели перед
+forensic stem применяется аффинное преобразование к ожидаемым TF mean/std
+`(0.5, 0.5, 0.5)` / `(0.5, 0.5, 0.5)`. Флаг сохраняется в checkpoint args и
+восстанавливается predict/eval/benchmark; warm/resume с несовместимым флагом
+отвергается. Метаданные preprocessing берутся из локального registry.
+
+Для старых B4 checkpoint отсутствие флага означает `False`: дополнительного
+преобразования нет, state keys сохранены. CPU-регрессия на загруженном
+warm-single best при размере32 подтвердила побитно прежнее поведение B4.
+Эта проверка не подтверждает точность ещё не обученного MaxViT или H100 latency.
 
 Присланные образцы submission содержат 1 890 строк img_path/prediction_path;
 формат соответствует predictions/<stem>_pred.png и текущему aic.predict. Прочитаны

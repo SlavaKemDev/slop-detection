@@ -108,6 +108,9 @@ for r in pos.itertuples(index=False):
                         "dice": 2 * (m & g).sum() / (m.sum() + g.sum() + 1e-6),
                         "mod16": out.shape[0] % 16 == 0 and out.shape[1] % 16 == 0})
 df = pd.DataFrame(res)
+# object columns of numpy bools (NaN for the other kind) average wrongly in pandas: count as ints
+for col in ("fa", "mod16"):
+    df[col] = df[col].map({True: 1, False: 0}).astype(float)
 neg = df[df.kind == "neg"].groupby(["model", "variant"]).agg(fpr=("fa", "mean"), n=("fa", "size"),
                                                              mod16=("mod16", "mean"))
 posr = df[df.kind == "pos"].groupby(["model", "variant"]).agg(dice=("dice", "mean"), n=("dice", "size"),

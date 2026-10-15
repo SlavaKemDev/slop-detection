@@ -1,104 +1,99 @@
 # Финальные эксперименты: slava-stage2-eda-moe
 
-Статус на 15 октября 2026, 13:01 UTC: лучший завершённый вариант по прежней
-stage2 validation — **MaxViT576 fusion positive-Dice**, AIC **0.8489271396621427**.
-Все16 эпох завершены; лучшая EMA epoch12, Dice **0.7678980238813498**,
-FPR **0.05092592592592592**, mask/class/min-area **0.95/0/0**.
-ZIP3,079,008 bytes скачан на Mac, проверены все1890 native binary PNG и CSV;
-SHA256 `275f2bcc04e94020686a672e2aa002c6872e67be60fc7218d748d8ef61c74db1`.
-Это VAL-результат; score платформы неизвестен.
+На 15 октября 2026 текущий выбор среди завершённых run по прежней stage2 VAL —
+**raw `maxvit-576-fusion-posdice`**: все 16 эпох завершены, лучшая EMA epoch12,
+AIC **0.8489271396621427**, Dice **0.7678980238813498**, FPR
+**0.05092592592592592**, mask/class/min-area **0.95/0/0**. Последняя epoch16:
+AIC **0.847298246073623**. Это train-validation, score платформы неизвестен.
+[Comet base16](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/cda2c064e37044c0881ad4111fe1fce0).
 
-Предыдущий лучший завершённый вариант — frozen warm-single@832,
-AIC **0.731650429792479**. Это те же EMA-веса warm epoch5, обученные при768;
-inference832 и mask threshold
-0.975 выбраны без test-сигнала. Исходный warm-single@768 имеет AIC
-**0.7254006577463293**, прирост на этой validation — **0.0062497720461496264**.
-Official-negative warm-control завершил 6/6 эпох: best3
-**0.7243904108832353**, last6 **0.720333535188851**; он не превзошёл этот
-контроль. Baseline завершил 10/10 эпох, warm-MoE — 6/6; cold-MoE заморожен
-после 6 полных эпох, MaxViT@512 остановлен в epoch2 после числового сбоя.
+Модель — normalized MaxViT-T@576, slim UNet `(64,32,16,8,8)`, отдельная
+forensic fusion от raw RGB0..1, positive-only Dice, stage2 lightfreq,
+NHWC/BF16. Base обучен из ImageNet, без stage1-trained ancestor:
+16×16 000 sampled rows, batch8/workers6, LR2e-4, EMA0.99.
+Strict single-forward профиль — **93.005325888 GFLOPs**, 30 887 835 параметров.
+H100 latency по просьбе пользователя не измерялась; FLOPs не подтверждают 50 ms.
 
-Отдельный B4 lightfreq завершил все10 эпох: best5 AIC
-**0.11005136795874215**, last10 **0.09899022750749163**. Числовой аудит epoch2
-не обнаружил NaN/Inf в raw/EMA/Adam или
-катастрофических BN-статистик; причина слабой траектории не установлена.
-[Подробности и ограничения сравнения](lightfreq_diagnostic.md).
-Его один финальный ZIP и метаданные скачаны и проверены; проигравшие веса
-не занимают место на Mac.
+В `artifacts/experiments/maxvit-576-fusion-posdice/` сохранены JSON, raw ZIP
+и оба полных checkpoint в подкаталоге `checkpoints/`. Source size/SHA,
+metadata best12/history1..16 и формат submission проверены:
 
-Фиксированный хвост порогов warm-single@768 не улучшил AIC: лучший порог
-остался0.95. Full-frame inference832 завершён: Dice positive
-**0.6150615480570234**, FPR clean **0.09722222222222222**, mask/class/min-area
-**0.975/0/0**. При832 и прежнем пороге0.95 AIC **0.7312234111699053**;
-основная часть прироста связана с разрешением, а не дополнительным порогом.
-[Comet832](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/7cde7a56cd63473297457da667212df0).
-Это сравнение после выбора политик на одном holdout, не независимое
-подтверждение переноса. [Парный bootstrap по156 сценам](resolution_roi_validation.md)
-даёт95% CI приростаAIC [-0.01145,+0.02176], включающий0.
-ZIP и frozen checkpoint832 скачаны и SHA-проверены.
+| Файл | Bytes | SHA256 |
+|---|---:|---|
+| `checkpoints/best.pth` | 495435214 | `eec0137d859d7ffc301a9fc9c2d079e7811b882df07c4ec59a2ecbaec72db9e3` |
+| `checkpoints/last.pth` | 495437646 | `1382151e30f742e0d3b338a5c39f40b4cc02a14b4db364a9c18c110cfa688370` |
+| `maxvit-576-fusion-posdice.zip` | 3079008 | `275f2bcc04e94020686a672e2aa002c6872e67be60fc7218d748d8ef61c74db1` |
 
-Фиксированный native-ROI448+640 завершён: AIC **0.6947031426557208**, Dice
-**0.574024664877643**, FPR **0.12037037037037036**, mask/class/min-area0.85/0/0.
-Он хуже родителя768 на0.030697515090608585; его ZIP сохранён, веса не скачаны.
-[Все три frozen-проверки](frozen_inference_experiments.md).
+После завершения 16 эпох выполнен фиксированный VAL threshold-tail. Replay delta
+и прирост AIC — **0**; остаются 0.95/0/0 и та же AIC 0.8489271396621427.
+При равенстве выбран raw с более простым provenance, независимо от test.
+[Comet tail](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/4844091f09ad4dce9b00f2c54b5a9fce).
+Tail ZIP 3079008 bytes, SHA256
+`96151dfac1721035bc9d3213c80054bd064a517df1a1e1d6da4186906e5ab149`,
+сохранён в `artifacts/experiments/maxvit-576-fusion-posdice-threshold-tail/`
+вместе с VAL NPZ на 2353 строки. Оба ZIP прошли CSV coverage/order, 1890 PNG L/0–255
+и native-size validation. Строгая проверка воспроизведения подтвердила
+**одинаковые CSV bytes и все 1890 декодированных PNG arrays**; доказательство —
+`raw_tail_reproduction_verification.json` в tail-каталоге. Из этой проверки
+не извлекались признаки/распределения test для выбора параметров.
 
-В10:59 UTC запущен и в12:56 UTC завершён MaxViT@576 со slim decoder,
-16×16000 sampled rows, batch8 на текущей RTX4090. Лучший результат epoch12
-приведён в начале отчёта; Dice GT<1% **0.5222635194** остаётся существенно
-ниже крупных правок. Последняя epoch16: AIC **0.847298246073623**,
-Dice **0.7713641733**, FPR **0.0601851852**. ZIP создан только после всех16 эпох.
-[Comet MaxViT576](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/cda2c064e37044c0881ad4111fe1fce0).
-В11:19 UTC после уточнения приоритета пользователем будущие B4 soup,
-десять expert-политик и три B4 tail-проверки сняты с исполнения: дальнейшая
-работа направлена на сильный MaxViT. Старый родитель очереди15266 остановлен
-через SIGSTOP, training PID19541 продолжил и закончил все эпохи. После полного
-завершения `bash scripts/finish_final_maxvit.sh 19541` проверяет
-16 эпох и frozen manifest, готовит один raw-best ZIP, затем VAL threshold-tail
-и его ZIP. Новый finisher20439 ждёт training PID и не использует GPU одновременно
-с ним; лог `/workspace/maxvit-priority.log`, итог `/workspace/maxvit-priority.exit`.
-После завершения19541 старый parent15266 получил TERM+CONT; процессы
-15265/15266/19539/19541 отсутствуют. Старый EXIT-trap записал0 — это значение
-последней команды перед сигналом, не заявление о выполнении отменённых
-follow-up. Сохранены `fusion-final-superseded.exit` и отдельная JSON-запись
-об отмене; его таймер больше не активен.
-Ни soup, ни expert-политики не имеют заявленных результатов: они не запускались.
+## Выполняющиеся warm follow-ups и ожидающий ROI
 
-Следующими идут [три matched warm follow-up](maxvit_loss_recipe.md) от одного
-завершённого EMA576: сначала v5-core loss, затем общий single-head контроль и
-[family MoE2](maxvit_moe_recipe.md). Новые loss/MoE пока не имеют train-результатов.
-После них запланирована обучаемая пара full-frame A448 / native-crop B384
-с общим бюджетом **89.227078464 GFLOPs**. Обе начинают с того же лучшего
-завершённого EMA576, а не заново с ImageNet. Штатный timm resize меняет
-только22 relative-position bias tables35×35→27×27/23×23; остальные tensors
-переносятся без изменения. [Точный warm ROI-рецепт](trained_roi_recipe.md).
-ROI обучает B на исходных RGB/GT-кропах, а его checkpoint выбирается по
-совместной native A+B validation; глобальный classifier берётся из A.
-Это отличается от отрицательного frozen B4 ROI, где обе геометрии
-использовали одни и те же веса без обучения на кропах.
-Перед deploy warm ROI выполнен `unittest discover`:174 теста,
-170 PASS и4 CUDA skip. Предыдущий общий прогон обнаружил и проверил исправление
-совместимости исторических checkpoint без `args`; новые ROI guards
-сохраняются. Smoke использовал только tiny synthetic fixtures.
+[Три matched warm run](maxvit_loss_recipe.md) запущены около 13:03 UTC,
+operator PID23770, source `e98ba73acb5d663c9a2c7ec06b67721c2cfc79c6`,
+лог `/workspace/maxvit-warm-followups.log`. Порядок **v5-core → общий
+single-head control → family MoE2**; каждый независимо начинает с той же
+base EMA12, seed42, 6×16 000, LR3e-5 всех параметров и EMA0.99.
+В доступном промежуточном снимке v5-core initial AIC точно повторила parent
+(delta0), epoch1 AIC 0.83616084, epoch2 AIC 0.84708606 — пока ниже завершённого
+base. Это **не завершённый эксперимент** и не новый выбранный checkpoint.
+[Comet v5-core](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/ed988a492e0a47b6a17a848a0e89d4db).
+Control/MoE ещё не имеют новых заявленных результатов; [MoE-рецепт](maxvit_moe_recipe.md).
 
-У сокомандника высокие stage2-VAL результаты получены переносом длительно
-обученных stage1 v5 light2/generalist. Точные initializer-цепочки и реальные
-TRAIN manifests этих предков пока недоступны. Полный stage1-пул пересекает92
-из156 наших stage2-VAL сцен; это не доказывает пересечение конкретного TRAIN.
-До проверки ancestry сильные веса не подключаются к оценке нашего holdout.
-Кроме того, peer objective объединяет stage2 src и official stage1 negatives,
-что отличается от нашего stage2-only AIC и само по себе не объясняет весь разрыв.
+Обучаемый warm ROI **не запущен**: A448+B384 следует только после exit0
+всех трёх warm run. Обе модели получают ту же base EMA576, затем 6×16 000
+каждая; B учится на native crops, выбирается по совместной native A+B VAL,
+глобальный classifier фиксирован у A. Один self-contained B checkpoint
+содержит обе модели. [Рецепт](trained_roi_recipe.md),
+[инференс без повторного обучения](reproduce_stage2.md).
 
-Разрешение832 выбрано заранее по вычислительному лимиту, без size-grid на VAL:
-один B4 forward имеет **98.600911424 GFLOPs**. Веса warm EMA5 не меняются;
-export явно различает parent training768 и inference832. Фиксированный
-[ROI-рецепт](roi_recipe.md) делает два прохода общей стоимостью
-**86.939138176 GFLOPs**; он выбирает crop только из RGB-предсказания.
-Новый хвост mask-grid — 0.975 / 0.99 / 0.995 / 0.999 плюс прежние пороги.
-Порог, checkpoint и вариант инференса выбираются только по прежней native
-stage2 validation. FLOPs здесь — синтетический профиль model forward, а не
-подтверждение полного времени H100; его замер пропущен по указанию пользователя.
-Метрики ниже получены на выделенной stage2 train-validation, не на leaderboard.
-Comet project: `aiijc26-slava-stage2-eda-moe`.
+Реальный CPU-preflight на parent EMA12/sourcee98 проверил обе геометрии:
+только 22 relative-position tables 35×35→27×27/23×23 изменяют размер,
+**606 остальных tensors побитно совпали**, оба forward конечны.
+A448 **52.133554752** + B384 **37.093523712** = **89.227078464 GFLOPs**.
+JSON `artifacts/final-metrics/maxvit-roi-warm-preflight.json` также сохранён
+в Comet base; GPU, данные и скачивания для preflight не использовались.
+Это проверка переноса, не train/VAL результат ROI. Общий synthetic suite
+перед deploy: 174 tests, 170 PASS/4 CUDA skip.
+
+Старая очередь отменена и её процессы/таймер удалены; EXIT-trap0 обозначает
+последний статус до отмены, **не выполнение снятых шагов**. B4 soup, десять
+expert-политик и три B4 tail-проверки не запускались. Готовый MaxViT finisher
+завершился exit0, создав raw/tail артефакты выше.
+
+## Предыдущие ориентиры и ограничения сравнения
+
+| Завершённый вариант | Best stage2 VAL AIC | Статус |
+|---|---:|---|
+| B4 baseline10 | 0.7133679440795548 | Best8, best/last и ZIP сохранены |
+| B4 single warm6 | 0.7254006577463293 | Best5, прежний контроль |
+| Frozen warm-single@832 | 0.731650429792479 | Те же EMA5; input832/порог0.975, предыдущий лидер |
+| Official-negative warm6 | 0.7243904108832353 | Ниже warm-single; losing weights не скачаны |
+| B4 lightfreq10 | 0.11005136795874215 | Last10 .09899022750749163, причина слабой траектории не установлена |
+| Frozen B4 ROI448+640 | 0.6947031426557208 | Ниже родителя768; не обучался на crops |
+
+[Три frozen B4 проверки](frozen_inference_experiments.md),
+[paired scene bootstrap832](resolution_roi_validation.md),
+[lightfreq diagnostic](lightfreq_diagnostic.md). CI прироста832 включает 0;
+многократный выбор по одному holdout сохраняет selection optimism. Peer
+stage1-trained v5 ancestry/фактические TRAIN manifests не подтверждены:
+пул stage1 пересекает 92 из 156 stage2-VAL сцен, что само по себе не доказывает
+TRAIN leakage конкретного peer run. Эти веса не подключались к нашему holdout.
+
+Все метрики ниже — разрешённая train-validation, не leaderboard. Один frozen
+manifest и objective сохраняются; test используется только для финального
+инференса/форматной проверки, без обучения или подбора. Comet project —
+`aiijc26-slava-stage2-eda-moe`.
 
 ## Проверка порога площади на сохранённой stage2 validation
 
@@ -424,18 +419,19 @@ forensic stem применяется аффинное преобразовани
 warm-single best при размере32 подтвердила побитно прежнее поведение B4.
 Эта проверка не подтверждает итоговую точность MaxViT или H100 latency.
 
-### Текущая очередь: lightfreq, soup и MaxViT@576
+### Завершённый B4 lightfreq и совместный MaxViT-рецепт
 
 `scripts/train_final_lightfreq.sh` запустил B4@768 single-head с ImageNet
 в 09:22 UTC: те же 10×12 000, sampler и manifest, только stage2 frequency
-augmentation заменена на JPEG85–100 p0.2 без blur/noise/downscale. По состоянию
-на 09:26 UTC шла epoch1 без validation; улучшение ещё не измерено.
+augmentation заменена на JPEG85–100 p0.2 без blur/noise/downscale. Все10 эпох
+завершены с best5 AIC0.11005136795874215; это отрицательный результат одного
+seed, причинный вывод об аугментациях не делается.
 
 Ранее планировалась whole-model soup с коэффициентом0.5 между EMA
 warm-single и official-negative control. Этот будущий эксперимент снят
 с исполнения при переходе к MaxViT; результатов soup нет.
 
-Следующий fresh-рецепт `scripts/train_final_maxvit_fusion.sh`:
+Завершённый fresh-рецепт `scripts/train_final_maxvit_fusion.sh`:
 MaxViT-T@576, UNet widths `(64,32,16,8,8)`, отдельная SRM/Bayar decoder-fusion,
 positive-only Dice и stage2 lightfreq, 16×16 000 draws. Это совместная проверка
 исторически мотивированного рецепта, без старых stage1-trained weights и без
@@ -443,7 +439,7 @@ positive-only Dice и stage2 lightfreq, 16×16 000 draws. Это совмест�
 получен GPU-сервером. Статический полный model forward: **93.005325888 GFLOPs**,
 **30 887 835 параметров**. В 09:19 UTC CPU-preflight на Vast загрузил ImageNet
 из существующего кэша офлайн и получил конечные outputs без GPU/скачивания.
-Полное обучение запущено в10:59 UTC15 октября; текущий статус приведён
+Полное обучение завершило16 эпох; checkpoint и артефакты приведены
 в начале отчёта. H100 timing не измерен.
 
 Присланные образцы submission содержат 1 890 строк img_path/prediction_path;

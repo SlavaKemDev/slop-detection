@@ -1,7 +1,8 @@
 # Обучаемый native ROI: warm EMA576 → фиксированные A448 + B384
 
-Подготовлен один двухмодельный рецепт; результатов обучения на момент этой
-записи нет. Цель — дать fine-модели нативные пиксели небольшой области,
+Подготовлен один двухмодельный рецепт; **обучение ROI ещё не запускалось**.
+Он следует только после успешного завершения всех трёх warm follow-ups
+v5-core → single-control → MoE. Цель — дать fine-модели нативные пиксели небольшой области,
 сохранив контекст coarse-модели и лимит вычислений. Размеры, sampling и
 обучение фиксируются до оценки VAL. Прежний posthoc B4 ROI с одним и тем же
 backbone в двух проходах не переносится в этот рецепт.
@@ -16,6 +17,9 @@ backbone в двух проходах не переносится в этот р
 `(64,32,16,8,8)`, forensic branch, encoder normalization и forensic fusion.
 Обе независимо инициализируются **одним и тем же EMA** завершённого
 16-epoch `maxvit-576-fusion-posdice/best.pth` на нашем frozen final fold.
+Parent завершил 16 эпох; выбранная EMA epoch12 имеет VAL AIC
+0.8489271396621427 и SHA256
+`eec0137d859d7ffc301a9fc9c2d079e7811b882df07c4ec59a2ecbaec72db9e3`.
 Это parent, обученный из ImageNet, без warm-init, ROI и v5 loss. Старые
 stage1-trained checkpoints не используются. B инициализируется parent576,
 а A подключается к B отдельно как замороженная coarse-модель для VAL и
@@ -54,6 +58,8 @@ parent epoch/epochs16, `source_state=ema`, source_size576, target_size,
 attention geometry и resize входа не сохраняют функцию576: **равенство AIC
 zero-step новому и исходному parent не требуется и не заявляется**. Качество
 проверяется обычной native VAL в ходе этих шести эпох.
+Metadata содержит `validation_semantics=geometry_changed_no_parent_AIC_replay`;
+начальная AIC для новой геометрии не выдумывается.
 
 ## Crop применяется только при обучении B
 
@@ -110,6 +116,10 @@ checkpoint B содержит собственные model/EMA и self-contained
 Bundle также сохраняет warm-initialization provenance A. Bundle валидируется;
 зависимости от внешних путей P/A для инференса нет.
 Best B обязан соответствовать полной истории шести эпох совместной VAL.
+`aic.predict` восстанавливает обе модели из одного best B bundle при batch1;
+глобальный class gate использует только A. Resume требует совпадающий
+`--roi-warm-start` и восстанавливает initialization/встроенную A без внешних
+P/A; первоначальные `--init-from` и `--roi-coarse-checkpoint` не передаются.
 
 Порядок фиксирован: **train A → completed-best guard → один best ZIP A →
 train B → completed-best/bundle guard → один best ZIP B**. Сбой останавливает
@@ -120,13 +130,16 @@ validation после завершения каждого run. Все экспе
 
 ## Проверка вычислений и локальные проверки
 
-Независимый strict CPU `FlopCounterMode` профиль свежих моделей без pretrained
-downloads дал A448 **52.133554752 GFLOPs**, B384 **37.093523712 GFLOPs**,
+Реальный offline CPU-preflight с выбранной parent EMA12, source
+`e98ba73acb5d663c9a2c7ec06b67721c2cfc79c6`, выполнен для обеих геометрий:
+22 bias tables изменили размер, **606 остальных state tensors совпали
+побитно**, оба forward конечны. GPU, данные и скачивания не использовались.
+JSON `artifacts/final-metrics/maxvit-roi-warm-preflight.json` сохранён также
+как asset базового Comet run. Strict CPU `FlopCounterMode` подтвердил
+A448 **52.133554752 GFLOPs**, B384 **37.093523712 GFLOPs**,
 суммарно **89.227078464 GFLOPs** при batch1. Учтены оба полных forward,
 включая classifier/forensic/fusion. Native resize, integral selection и paste
-находятся вне этих model counts. Профиль сохранён в ignored
-`artifacts/final-metrics/maxvit-trained-roi448-384-flops.json`
-(model source SHA256 `85f7bb36fdd5ebe97bef11788b7a03e9f88f64a08afe078867e9598c60bfac2f`).
+находятся вне этих model counts.
 Это проверка FLOPs; **50 мс на H100 не измерены**.
 
 Synthetic CPU tests проверяют crop/focus/uniform bounds, RGB–GT alignment,
@@ -136,5 +149,6 @@ A/B и parent16, неизменность parent/coarse SHA, совпадени�
 embedded provenance и остановку при ошибках. Отдельные adapter tests
 сравнивают перенос448/384 со штатным timm filter и проверяют atomic rejection
 неподдерживаемых metadata/tensors и сохранение legacy warm-size guard.
-Настоящее обучение, тестовые RGB и реальные checkpoint weights локально
-для этих проверок не загружались.
+Synthetic tests не использовали реальные веса/данные. Указанный отдельно
+реальный warm-preflight выполнялся на CPU сервера с уже имеющимся parent;
+это проверка переноса и конечности, не результат обучения ROI или его VAL.

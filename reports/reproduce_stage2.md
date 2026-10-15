@@ -2,13 +2,16 @@
 
 Инструкция для ветки `slava-stage2-eda-moe`, актуальна на 15 октября 2026.
 Повторный инференс использует существующий `best.pth` без обучения и без
-скачивания encoder weights. Текущий VAL-лидер — frozen single-warm при832:
-`b4-768-single-warm-resolution832`, AIC0.731650429792479. Он использует EMA
-warm epoch5, input832 и сохранённые пороги0.975/0/0. Его frozen checkpoint
-SHA256 — `35461b62d8d6ff58ae700e623eae86cf85ac6f53ebcc5da2c829fe065966c301`.
-**Окончательный выбор решения ещё не зафиксирован**. Поэтому ниже
-`RUN_DIR` задаётся явно после выбора по разрешённой train-validation.
-SHA весов не подставляется заранее: его вычисляют для реально выбранного файла.
+скачивания encoder weights. Текущий выбор по VAL — **raw
+`maxvit-576-fusion-posdice`**, завершённые 16 эпох, лучшая EMA epoch12:
+AIC **0.8489271396621427**, пороги **0.95/0/0**. SHA256 `best.pth` —
+`eec0137d859d7ffc301a9fc9c2d079e7811b882df07c4ec59a2ecbaec72db9e3`.
+Raw ZIP SHA256 — `275f2bcc04e94020686a672e2aa002c6872e67be60fc7218d748d8ef61c74db1`.
+Threshold-tail дал ту же VAL AIC; при равенстве выбран raw с более простым
+provenance. CSV и все 1890 декодированных PNG raw/tail совпали при проверке
+воспроизведения. Выбор независим от test-содержимого и внешнего score.
+Три новых warm-run ещё выполняются/ожидают; их промежуточные метрики не
+заменяют выбранный завершённый run. `RUN_DIR` ниже указан явно.
 
 Архивы, подготовка полных данных, обучение и полный test-инференс выполняются
 на согласованном GPU-сервере. На Mac эти команды не запускать: локально
@@ -48,12 +51,12 @@ V100-профиль не заменяет приведённый снимок о
 ## Инференс и проверка формата
 
 Команды ниже выполняются из корня репозитория на сервере с готовыми входами.
-Заменить `SELECTED_FROZEN_RUN` на каталог выбранного завершённого run.
+Для другого выбранного завершённого run заменить `RUN_DIR` явно.
 Выход должен быть новым: `aic.predict` сам не защищает существующую папку.
 
 ```bash
 set -euo pipefail
-RUN_DIR=/workspace/final-runs/SELECTED_FROZEN_RUN
+RUN_DIR=/workspace/final-runs/maxvit-576-fusion-posdice
 CHECKPOINT="$RUN_DIR/best.pth"
 TEST_ARCHIVE=/workspace/test_stage2.zip
 TEST_CSV=/workspace/test.csv
@@ -68,6 +71,7 @@ mkdir -p "$(dirname "$OUT")"
 python - "$CHECKPOINT" "$MANIFEST_SHA" <<'PY'
 import json, math, sys, torch
 from aic.engine import expert_mask_thresholds
+from aic.roi import validate_roi_bundle
 checkpoint = torch.load(sys.argv[1], map_location="cpu", weights_only=False)
 assert checkpoint["manifest_sha256"] == sys.argv[2]
 state = checkpoint.get("ema") or checkpoint["model"]
@@ -75,9 +79,12 @@ assert state, "Expected frozen weights"
 assert all(math.isfinite(checkpoint["best"][k]) and 0 <= checkpoint["best"][k] <= 1
            for k in ("threshold", "cls_threshold", "min_area"))
 route_thresholds = expert_mask_thresholds(checkpoint["best"], checkpoint["args"].get("num_experts", 1))
+coarse = validate_roi_bundle(checkpoint)
 print(json.dumps({"epoch": checkpoint["epoch"], "best": checkpoint["best"],
                   "weight_source": "ema" if checkpoint.get("ema") else "model",
                   "expert_mask_thresholds": route_thresholds,
+                  "roi_policy": checkpoint["args"].get("roi_policy"),
+                  "roi_coarse_source_sha256": coarse["source_checkpoint_sha256"] if coarse else None,
                   "amp_dtype": checkpoint.get("amp_dtype"),
                   "channels_last": checkpoint["args"].get("channels_last", False)}, indent=2))
 PY
@@ -109,10 +116,38 @@ train-validation. `--use-ema` берёт `checkpoint["ema"]`, если оно е
 в самом `.pth`.
 
 Архитектура, input size, число heads и `channels_last` восстанавливаются из
-`checkpoint["args"]`. В текущих B4 run используется NHWC и CUDA autocast BF16;
+`checkpoint["args"]`. Выбранный MaxViT576 — single-head UNet
+`(64,32,16,8,8)`, normalized encoder и forensic fusion от исходного RGB0..1.
+Encoder получает ожидаемую TF-нормализацию; forensic branch восстанавливает
+RGB до её применения. Используются NHWC и CUDA autocast BF16;
 код выбирает BF16, когда сохранён `amp_dtype=bfloat16`, иначе FP16. На CPU
 autocast отключён. На вход модели передаётся только нормализованное RGB.
 Для MoE маршрут выбирает RGB-router, без GT, original или source-family.
+
+### Самодостаточный warm ROI checkpoint
+
+ROI ещё не обучен; этот путь применяется только после завершения его run и
+выбора best по совместной VAL. В общем блоке выше заменить три переменные:
+
+```bash
+RUN_DIR=/workspace/final-runs/maxvit-384-roi-native-fine
+CHECKPOINT="$RUN_DIR/best.pth"
+OUT=/workspace/submissions/frozen-stage2-roi
+```
+
+Остальные predict/validate команды остаются теми же, включая **batch1**.
+Checkpoint B384 содержит собственную EMA и встроенный `roi_coarse` с
+замороженной EMA A448, её args, precision и provenance. Внешние parent576,
+A checkpoint или их исходные пути для инференса не нужны; обе модели
+создаются с `encoder_weights=None`. Metadata guard проверяет bundle до
+построения моделей; неполный bundle не переключается молча на B full-frame.
+
+Выполняются ровно два forward: A448 по полному RGB и B384 по одному native
+окну максимальной coarse probability. Внутри окна результат B заменяет A,
+снаружи сохраняется A. Глобальный classifier берётся **только из A**; затем
+применяются сохранённые общие mask/class/min-area gates. GT и исходник до
+редактирования не используются. CNN-сумма — **89.227078464 GFLOPs**;
+H100 latency не измерена. [Рецепт и границы warm transfer](trained_roi_recipe.md).
 
 Posthoc sweep экспортирует пять политик: `rgb_hard`, `head0`, `head1`,
 `soup05`, `rgb_calibrated`. Первые четыре сохраняют один mask threshold.
@@ -208,6 +243,9 @@ Comet credentials; launcher загружает их на сервере, не п
 | `bash scripts/train_final_warm_officialneg.sh` | Warm-single; единственное изменение — 50% official negatives внутри stage1 clean-страты. |
 | `bash scripts/train_final_lightfreq.sh 1` / `2` | Scratch-контроль выбранной архитектуры: только stage2 frequency aug заменяется на JPEG85–100 p0.2. |
 | `bash scripts/train_final_maxvit.sh` | MaxViT-T@512 single, ImageNet encoder, без stage1-trained ancestor; прочие controls исходного B4 pilot сохранены. |
+| `bash scripts/train_final_maxvit_fusion.sh` | Завершённый base MaxViT576 fusion/slim64/positive-Dice, 16×16 000, batch8, ImageNet encoder, LR2e-4, EMA0.99, stage2 lightfreq. Best12 — текущий VAL-выбор. |
+| `bash scripts/train_final_maxvit_followups.sh` | Три независимых warm-run от одной base EMA12: v5-core → shared single-control → MoE2; каждый6×16 000, seed42, LR3e-5 всех параметров, EMA0.99. После каждого завершённого run — один best ZIP. |
+| `bash scripts/train_final_native_roi.sh` | После успешного завершения трёх warm follow-ups: A448 → native-crop B384, каждый6×16 000 от той же EMA576, LR3e-5/encoder scale1; только22 relative-position tables меняют размер. B выбирается по совместной native A+B VAL. |
 | `bash scripts/resume_final_moe.sh` | Продолжение конкретного MoE `last.pth` с optimizer/scheduler, не новый scratch-run. Известный численный сбой resume описан в [диагностике](resume_nan_diagnostic.md); этот launcher не нужен для инференса. |
 
 Warm/MaxViT/lightfreq launchers защищают существующий output. Первичные pilot

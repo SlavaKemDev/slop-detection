@@ -1,7 +1,7 @@
 """Stage2 val evaluation of the ROI pipeline (aic.roi, the same code as aic.predict_roi).
 
 AIC_ROOT=<workspace> python scripts/eval_roi.py --a A.pth --b B1.pth [--b B2.pth ...] \
-    [--select mass|peak] [--fuse replace|max|mean] [--oracle] --out eval.json
+    [--select mass|mass2|peak] [--fuse replace|max|mean] [--oracle] --out eval.json
 Val split: <AIC_ROOT>/runs_omp/logs/s2_light2_lr1e4/val_split.csv (stage2 rows only).
 Policies (all thresholds swept on this val, like train-time tuning):
   A_only      A full frame, gated by A's cls head
@@ -33,7 +33,7 @@ BUCKETS = [("lt_1pct", 0, .01), ("1_3pct", .01, .03), ("3_8pct", .03, .08), ("ge
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument("--a", required=True)
 p.add_argument("--b", action="append", required=True, help="B checkpoint per crop, larger crops first")
-p.add_argument("--select", default="mass", choices=["mass", "peak"])
+p.add_argument("--select", default="mass", choices=["mass", "mass2", "peak"])
 p.add_argument("--fuse", default="replace", choices=["replace", "max", "mean"])
 p.add_argument("--out", required=True)
 p.add_argument("--oracle", action="store_true",

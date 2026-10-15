@@ -79,6 +79,8 @@ def _window_score(small: np.ndarray, k: int, select: str) -> np.ndarray:
     """Score of a k x k window centred at each cell of the 8x-reduced A map."""
     if select == "mass":  # total probability in the window: favours the largest predicted blob
         return cv2.boxFilter(small, -1, (k, k), normalize=False, borderType=cv2.BORDER_CONSTANT)
+    if select == "mass2":  # squared probability: confident small blobs beat diffuse large ones
+        return cv2.boxFilter(small * small, -1, (k, k), normalize=False, borderType=cv2.BORDER_CONSTANT)
     if select == "peak":  # strongest local response: small confident edits win over large weak ones
         return cv2.GaussianBlur(small, (0, 0), sigmaX=max(1.0, k / 8))
     raise ValueError(f"unknown window selection: {select}")

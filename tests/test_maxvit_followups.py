@@ -72,6 +72,11 @@ class MaxvitFollowupsTest(unittest.TestCase):
             model={'x':torch.tensor([0.])}, ema={'x':torch.tensor([1.])})
         torch.save(checkpoint, parent)
         (parent.parent / 'history.json').write_text(json.dumps([dict(epoch=i, aic=.7 if i==14 else .6) for i in range(1,17)]))
+        # The focus launcher pins the real parent bytes; substitute only this tiny fixture's SHA.
+        (scripts / 'train_final_maxvit_stage2_focus.sh').write_text(
+            (PROJECT / 'scripts/train_final_maxvit_stage2_focus.sh').read_text().replace(
+                'eec0137d859d7ffc301a9fc9c2d079e7811b882df07c4ec59a2ecbaec72db9e3',
+                hashlib.sha256(parent.read_bytes()).hexdigest()))
         environment = {**os.environ, 'FINAL_DATA_DIR':str(data), 'FINAL_RUN_DIR':str(runs),
             'CALLS_FILE':str(root/'calls.json'), 'PATH':str(binary)+os.pathsep+os.environ['PATH'],
             'EVENTS_FILE':str(root/'events.json'), 'FINAL_SUBMISSION_DIR':str(root/'submissions'),
@@ -187,6 +192,49 @@ class MaxvitFollowupsTest(unittest.TestCase):
                 self.assertEqual(json.loads((root/'events.json').read_text()),
                     [action+':'+name for name in NAMES[:failed_index+1] for action in ('train','prepare')])
                 for name in NAMES[failed_index+1:]:self.assertFalse((root/'runs'/name).exists())
+
+    def test_stage2_focus_is_one_matched_single_warm_run_then_one_prepare(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);environment,parent=self.fixture(root)
+            result=subprocess.run(['bash','scripts/train_final_maxvit_stage2_focus.sh'],cwd=root,
+                env=environment,capture_output=True,text=True,timeout=40)
+            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+            calls=json.loads((root/'calls.json').read_text());self.assertEqual(len(calls),1)
+            name='maxvit-576-fusion-posdice-warm-stage2-99'
+            expected=shlex.split('-m aic.train')+['--data',str(root/'data'),'--index',str(root/'data/index.csv')]
+            expected+=shlex.split('--prepared-index --native-val --encoder tu-maxvit_tiny_tf_512.in1k --encoder-weights none '
+                '--encoder-normalization --forensic-fusion --decoder unet --decoder-channels 64 32 16 8 8 '
+                '--size 576 --epochs 6 --batch-size 8 --epoch-samples 16000 --num-workers 6 --channels-last --seed 42 '
+                '--lr 0.00003 --encoder-lr-scale 1 --ema-decay 0.99 --neg-fraction 0.3 --stage2-fraction 0.99 '
+                '--aug-preset base --stage2-aug-preset lightfreq --num-experts 1')
+            expected+=['--init-from',str(parent),'--init-from-ema','--positive-only-dice','--out',str(root/'runs'/name),
+                '--comet-project','aiijc26-slava-stage2-eda-moe','--comet-name',name]
+            self.assertEqual(calls[0],expected)
+            self.assertEqual(json.loads((root/'events.json').read_text()),['train:'+name,'prepare:'+name])
+
+    def test_stage2_focus_protects_outputs_and_does_not_prepare_after_training_failure(self):
+        name='maxvit-576-fusion-posdice-warm-stage2-99'
+        for failure in ('run','','.zip','.validation.json','.zip.comet.json','.predict.log','.comet.log',
+                        'manifest','parent-sha','train','mutate'):
+            with self.subTest(failure=failure),tempfile.TemporaryDirectory() as directory:
+                root=Path(directory);environment,_=self.fixture(root)
+                if failure=='run':(root/'runs'/name).mkdir()
+                elif failure=='manifest':(root/'data/index.csv').write_text('wrong manifest\n')
+                elif failure=='parent-sha':
+                    launcher=root/'scripts/train_final_maxvit_stage2_focus.sh'
+                    digest=hashlib.sha256((root/'runs/maxvit-576-fusion-posdice/best.pth').read_bytes()).hexdigest()
+                    launcher.write_text(launcher.read_text().replace(digest,'0'*64))
+                elif failure not in ('train','mutate'):
+                    (root/'submissions').mkdir();path=root/'submissions'/(name+failure)
+                    path.write_text('preserve') if failure else path.mkdir()
+                else:environment.update({'FAIL_RUN_NAME':name} if failure=='train' else {'MUTATE_PARENT':'1'})
+                result=subprocess.run(['bash','scripts/train_final_maxvit_stage2_focus.sh'],cwd=root,
+                    env=environment,capture_output=True,text=True,timeout=40)
+                self.assertNotEqual(result.returncode,0)
+                if failure in ('train','mutate'):
+                    self.assertEqual(json.loads((root/'events.json').read_text()),['train:'+name])
+                else:self.assertFalse((root/'calls.json').exists())
+                if failure!='.zip':self.assertFalse((root/'submissions'/(name+'.zip')).exists())
 
 
 if __name__=='__main__':

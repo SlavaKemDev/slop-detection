@@ -20,7 +20,8 @@ raw RGB 0–1, восстановленный до encoder-specific нормал
 равен 1/24, center0 перед ограничением. Начальная сумма равна1, вместо
 случайной суммы малых чисел. Это обоснованная инициализация, **не доказанный
 фикс** предыдущих численных сбоев. Legacy stem/Bayar и инференс существующих
-checkpoints сохраняют прежний путь. Fusion разрешена только single-head UNet.
+checkpoints сохраняют прежний путь. Base использует single-head UNet;
+последующее расширение до MoE2 описано в [отдельном рецепте](maxvit_moe_recipe.md).
 
 Dice в этом рецепте усредняется только по непустым GT. BCE и image-level
 classification продолжают обучаться на clean-примерах; all-negative batch даёт
@@ -53,7 +54,7 @@ encoder LR4e-5 (`encoder_lr_scale=0.2`), EMA0.99,
 legacy AdamW сохраняет прежнюю единственную группу и порядок параметров;
 существующий LambdaLR умножает обе новые base LR на один warmup/cosine factor.
 
-Длиннее обучаем только этот ещё не запущенный fresh-рецепт: 256 000 draws
+Завершённый fresh-рецепт использует 256 000 draws:
 вместо 120 000 у пилота дают в ожидании около 6.9 прохода по stage2 positives
 и 3.8 по выбранным stage1 positives. Это ещё одно отличие совместного рецепта,
 а не измеренный самостоятельный эффект количества update. Ожидаемые примерно
@@ -70,7 +71,50 @@ RGB. Full-decoder512 дал 91.395183616 GFLOPs; slim-decoder576 —
 `artifacts/final-metrics/maxvit-fusion-resolution-profile.json` и
 `artifacts/final-metrics/maxvit-576-fusion-flops.json`.
 
-На момент подготовки записи реального обучения и validation этого варианта
-ещё нет. Выбор эпохи/порогов — только по прежней stage2 train-validation;
-после завершения создаётся один ZIP лучшей эпохи. Все реальные результаты
-добавляются в `final_experiments.md`; test не участвует в выборе рецепта.
+Base завершил все16 эпох: лучшая EMA epoch12 дала AIC0.8489271396621427
+на прежней stage2 train-validation. Один ZIP лучшей эпохи создан после
+полного обучения. [Результаты и артефакты](final_experiments.md);
+test не участвует в выборе рецепта, эпохи или порогов.
+
+## CPU feasibility: более широкий single decoder при576
+
+15 октября проверен один будущий capacity-ablation candidate: тот же
+single-head normalized forensic-fusion MaxViT-T@576 с decoder widths
+**`(128,64,32,16,8)`** вместо `(64,32,16,8,8)`. Это только план возможного
+контролируемого сравнения после результатов текущей очереди и при наличии
+бюджета; **обучение этого варианта не запускалось**, нового launcher/init
+или изменений приложения нет. Этот профиль не расширяет текущий план
+расходов и цель очистки сервера к17:00 UTC.
+
+Реальная модель с `encoder_weights=None`, batch1, CPU FP32, HF offline
+прошла один synthetic forward через существующий `strict_gflops` /
+`torch.utils.flop_counter.FlopCounterMode`:
+
+| Показатель | Decoder64 при576 | Decoder128 при576 |
+|---|---:|---:|
+| Полный model forward, GFLOPs | 93.005325888 | **98.929518144** |
+| Decoder, GFLOPs | 4.395368448 | **10.319560704** |
+| Segmentation head, GFLOPs | 0.047775744 | 0.047775744 |
+| Число параметров | 30 887 835 | **31 601 403** |
+
+Прирост — **5.924192256 GFLOPs** (+6.37%) и **713 568** параметров
+(+0.713568M). Он точно совпадает с приростом decoder FLOPs; последний feature
+по-прежнему имеет8 каналов, поэтому segmentation head не меняется.
+Decoder/head вместе стоят10.367336448 GFLOPs. Запас полного model forward
+до100 — **1.070481856 GFLOPs**. Выходы mask1×1×576×576 и cls1×1 конечны.
+Поскольку576 прошёл лимит,544 не профилировался; дополнительной сетки размеров
+нет.
+
+Измерена вычислимость архитектуры, **не качество и не50 ms на H100**.
+Native preprocessing/postprocessing и полная latency в этот model counter
+не входят. Текущий slim checkpoint нельзя загрузить целиком в более широкий
+decoder через прежний strict warm-helper; соответствующего нового init
+для этой гипотезы не реализовано. Возможный эффект capacity должен
+проверяться на прежней train-validation, без выводов из test.
+
+Ignored evidence:
+`artifacts/final-metrics/maxvit-fusion-decoder128-576-profile.json`.
+SHA256 профилированного `aic/model.py`:
+`01b7af1050fb81b53dbd8de9eb223bf4f7360ae08d097b5fe9ac877b408a2d38`.
+Реальные веса/изображения, GPU, сеть и скачивания для этого профиля
+не использовались.

@@ -83,3 +83,48 @@ forensic/encoder/mix вызов, один forensic BN update на batch, кон�
 разные градиенты routed heads, отсутствие выполнения невыбранной головы,
 строгую загрузку state и export каждой головы в single-fusion модель.
 Отдельно проверяется точное сохранение старых forward и state keys.
+
+## CPU feasibility: обе головы с одним encoder, пока без inference policy
+
+15 октября отдельно проверена вычислимость двух decoder/head на общих
+features MaxViT576. Это **исследовательский профиль**, а не реализованный
+output ensemble: production по-прежнему исполняет один выбранный маршрут.
+Новых policy, threshold calibration или запусков обучения для смеси нет;
+улучшение качества не измерено и не заявляется.
+
+Один synthetic CPU FP32 forward реальной модели `weights=None` через
+`strict_gflops(SelectedExpert(model,0),576)` дал **93.005327936 GFLOPs**.
+Hooks подтвердили ровно один вызов encoder, classifier, router, forensic,
+mix, decoder0 и head0. На сохранённых encoder features и общем forensic
+residual затем исполнены существующие второй decoder и segmentation head:
+
+| Компонент | GFLOPs |
+|---|---:|
+| Дополнительный decoder | 4.395368448 |
+| Дополнительный segmentation head | 0.047775744 |
+| Второй decoder/head суммарно | **4.443144192** |
+| Полный forced forward + дополнительная пара | **97.448472128** |
+
+Общая часть в этой декомпозиции — 88.562183744 GFLOPs. Чтобы консервативно
+учесть elementwise операции, не учитываемые штатным counter, вручную
+прибавлены оба residual additions: `2 × 1 × 8 × 576²` =0.005308416 GFLOPs,
+и арифметика смеси probabilities: два умножения и одно сложение на пиксель,
+0.000995328 GFLOPs. Получается **97.454775872 GFLOPs**, запас
+**2.545224128 GFLOPs** до100. Дополнительная маска1×1×576×576 конечна.
+
+Это оценка model operations по `FlopCounterMode` с указанными ручными
+добавками; sigmoid, native preprocessing/postprocessing и полная latency
+не измерены. **50 ms на H100 не подтверждены.** Если policy будет разрешена,
+она должна повторно использовать features; два полных model forward сюда
+не укладываются. Головы обучаются разным семействам, поэтому усреднение
+может ухудшить верный expert или FPR; его пороги потребуют отдельной проверки
+только на фиксированной VAL. Существующий подход weight soup дешевле по
+инференсу с одной головой, но усреднение весов не эквивалентно усреднению
+предсказаний.
+
+Ignored evidence:
+`artifacts/final-metrics/maxvit-fusion-moe-dual-head576-profile.json`.
+SHA256 профилированного `aic/model.py`:
+`01b7af1050fb81b53dbd8de9eb223bf4f7360ae08d097b5fe9ac877b408a2d38`.
+Профиль выполнялся только локально на synthetic input, без pretrained
+downloads, реальных checkpoint weights/изображений, GPU или изменений приложения.

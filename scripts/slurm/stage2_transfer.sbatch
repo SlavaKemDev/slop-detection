@@ -33,7 +33,7 @@ srun --ntasks=1 --cpus-per-task="${SLURM_CPUS_PER_TASK:-8}" \
   "$PY" -m aic.train \
   --data "multi:$W/data_native,$W/data_stage2" \
   --mask-data "multi:$W/data,$W/data_stage2" \
-  --index "$W/work_omp/meta/final_index.csv" \
+  --index "$W/work_omp/meta/${INDEX_NAME:-final_index.csv}" \
   --out "$OUTDIR/$RUN" \
   --log-dir "$OUTDIR/logs/$RUN" \
   --run-name "$RUN" \

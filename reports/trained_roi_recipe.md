@@ -1,16 +1,19 @@
 # Обучаемый native ROI: warm EMA576 → фиксированные A448 + B384
 
-Статус 15 октября 2026, 16:35 UTC: **A448 завершил 6/6 эпох**; best и last —
-epoch6. B384 завершил первую совместную VAL: AIC0.8783972196300925,
-Dice0.7918974755501476, FPR0.013888888888888888, gates0.9/0/0,
-tiny Dice0.5537479162501779. В epoch2 обучение остановлено guard нечислового
-градиента: history содержит только1/6, best/last epoch1 сохранены.
-Это **не завершённый six-epoch run**, ZIP B по промежуточной эпохе не создавался.
-Причина сбоя не установлена; оба downstream operator завершились exit1,
-GPU свободна, калибровки/JPEG-аудит вслед за ROI ещё не выполнялись.
-Нужны проверка checkpoint и TRAIN-only численная диагностика перед восстановлением.
-Первое A+B число не объявляется окончательным результатом ROI.
-Ниже — результат coarse A отдельно.
+Статус 15 октября 2026, 20:32:42 UTC: **A448 и B384 завершили по6/6 эпох**,
+ROI operator завершился exit0. У A best=last6, у B **best1 и last6**.
+Итоговый выбранный A448+B384 даёт AIC **0.8783972196300925**,
+Dice0.7918974755501476, FPR6/432=0.013888888888888888, gates0.9/0/0,
+tiny Dice0.5537479162501779. Native small-mask calibration23×13/min0
+выбрала **ровно те же gates и метрики**, gain0. Все1890 decoded масок и
+CSV двух финальных ZIP совпали точно. ZIP создавались после полного6-epoch
+обучения, не на каждой эпохе. Конкурсного test-score у этого решения пока нет.
+
+В первом запуске epoch2 обучение прервал guard нечислового градиента.
+Защищённые checkpoint epoch1 проверены, затем исходный BF16/NHWC run
+возобновлён. До полной history1..6 повторного прерывания по non-finite guard
+не было. **Причина исходного сбоя не установлена**; успешное завершение и
+ограниченная диагностика ниже не доказывают численного исправления.
 
 Перед восстановлением в 16:42 UTC серверная CPU-проверка подтвердила конечность
 628 tensors model, 628 EMA, 1476 Adam и 628 embedded-A tensors. Все 492 вторых
@@ -18,7 +21,7 @@ GPU свободна, калибровки/JPEG-аудит вслед за ROI �
 Минимальный модуль Bayar denominator raw/EMA —0.722145/0.722223, поэтому
 близкий к нулю знаменатель у сохранённого checkpoint не подтверждён.
 Полные best1/last1 по617148990 bytes и metadata защищены в серверной
-`recovery-epoch1/`, source SHA не изменились. На Mac перенесён только JSON
+`recovery-epoch1/`, source SHA не изменились. Тогда на Mac перенесён только JSON
 `artifacts/final-metrics/roi-failure-epoch1-preflight.json`, без B weights/RGB.
 Это проверка сохранённого состояния, не воспроизведение неудачного backward.
 
@@ -32,7 +35,7 @@ precision пока нет. JSON сохранён в
 `artifacts/final-metrics/roi384-e1-capture64-diagnostic.json`,
 [Comet диагностики](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/58ec8d7d418d44bc92c7696dee110d27).
 
-Продолжение использует неизменённые BF16, fold, model/EMA/Adam/scheduler из
+Продолжение использовало неизменённые BF16, fold, model/EMA/Adam/scheduler из
 immutable `recovery-epoch1/last.pth`. Опциональный `--capture-training-failure`
 до forward копирует только persistent buffers и RNG; при ошибке clipping до
 optimizer step сохраняет на сервере materialized TRAIN batch и параметры с
@@ -40,6 +43,83 @@ pre-forward buffers. Состояние совместимо с диагност
 checkpoint args/SHA и runtime epoch/args записываются отдельно. Capture не
 публикуется в Comet и не переносится на Mac. По умолчанию путь обучения прежний.
 Это сбор доказательств при повторении ошибки, не установленное исправление.
+
+## Полная B history и выбранная joint policy
+
+| B epoch | Joint stage2 AIC | Positive Dice | FPR /432 | GT<1% Dice |
+|---|---:|---:|---:|---:|
+| 1, best | **0.878397220** | 0.791897476 | 6/432 | 0.553748 |
+| 2 | 0.869170579 | 0.795186873 | 18/432 | 0.554347 |
+| 3 | 0.865677460 | 0.792527662 | 20/432 | 0.559312 |
+| 4 | 0.861485104 | 0.782415008 | 18/432 | 0.558686 |
+| 5 | 0.860957741 | 0.801046153 | 30/432 | 0.572348 |
+| 6, last | 0.863245700 | 0.801583571 | 28/432 | 0.573147 |
+
+После epoch1 основной AIC ниже, хотя к epoch6 Dice вырос примерно на0.009686,
+tiny Dice на0.019399. Одновременно source-clean FPR вырос с6 до28 false alarms.
+Это ухудшение выбранного joint legacy-objective, а не равномерное ухудшение
+локализации. Каждая строка использует собственные выбранные VAL gates;
+поздние checkpoints не выбирались по keep-small policy. Проведённая calibration
+относится только к фактическому raw best1; она не доказывает, что best1 также
+лучший среди всех эпох при ином deployment gate.
+
+Поэтому после текущего focus-run запланирована одна отдельная оценка
+**завершённого last6 EMA**, без нового обучения и без перебора промежуточных
+эпох. `evaluate_final_thresholds.py --completed-last --keep-small-masks`
+принимает только полный six-epoch native ROI endpoint: adjacent и сохранённая
+в checkpoint history1..6 должны совпадать по конечным AIC; checkpoint epoch6
+и его policy обязаны соответствовать последней строке. Обычный guard
+фактического best не ослаблен. Полный fold2353, embedded A, fixed23×13/min0
+и replay исходных gates остаются обязательными. Provenance явно сохраняет
+`completed_last_epoch`, прежние best1/AIC и SHA источника. Новый output —
+`maxvit-384-roi-native-fine-last6-small-mask-gate`; результата пока нет.
+
+Для проверки этого различия подготовлен отдельный frozen endpoint experiment:
+`evaluate_final_thresholds.py --keep-small-masks --completed-last` принимает
+только завершённый six-epoch ROI `last.pth` с совпадающими full histories1..6
+и финальными metrics. Default best-parent guard не ослаблен. Он сохраняет
+`anchor_semantics=completed_last_epoch`, прежний best epoch/AIC, SHA и source EMA;
+нового обучения или sweep по эпохам нет. Run
+`maxvit-384-roi-native-fine-last6-small-mask-gate` пока не запускался и ждёт
+завершения текущего focus; результат не следует из таблицы выше.
+
+[Comet B training](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/4ceb2c31300c428aa6d52f417de914c1),
+[Comet frozen best1 calibration](https://www.comet.com/chertan/aiijc26-slava-stage2-eda-moe/f410bc0296f34fb89feac89492aa2915).
+
+Оба завершённых output сохранены в `artifacts/experiments/`:
+
+| Run | ZIP bytes | ZIP SHA256 |
+|---|---:|---|
+| `maxvit-384-roi-native-fine` | 4057646 | `952d6cf10bd0157e98a4808654b3e437232593681a693bc2cf294e0310394dfa` |
+| `maxvit-384-roi-native-fine-small-mask-gate` | 4057646 | `058d8e86f8b92a0b9ede670b0a77862bd1928bec8ca7e46de046342cd3a43b06` |
+
+Source/local SHA и bytes всех скачанных JSON/NPZ/ZIP проверены. Полная history1..6,
+best1, native-size server proof, все1890 PNG L/0–255 и CSV coverage/order
+подтверждены collector; размеры локально совпали с verified baseline.
+`raw_cal_reproduction_verification.json` в calibrated run подтверждает1890/1890
+decoded masks и byte-exact CSV. Разные ZIP SHA не означают разные предикты.
+Веса этим сборщиком не скачивались; за их отдельное сохранение отвечает root.
+
+Cached calibrated NPZ2353×23 finite, порядок rows/groups/labels точно совпал с
+manifest2cda35ff…; AIC/Dice/FPR воспроизведены с нулевой ошибкой. На тех же
+1921 edits /432 clean /156 сцен:
+
+| Stage2 VAL cohort | Positive rows | Scenes | Dice | Dice0 rows |
+|---|---:|---:|---:|---:|
+| GT<1% | 538 | 54 | 0.553748 | 149 |
+| GT1–5% | 924 | 83 | 0.868398 | 45 |
+| GT≥5% | 459 | 48 | 0.917034 | 2 |
+| PS | 646 | 156 | 0.782954 | 78 |
+| FLUX dev | 648 | 156 | 0.767158 | 72 |
+| FLUX fill | 627 | 156 | 0.826681 | 46 |
+
+Tiny PS Dice0.519976, tiny FLUX dev0.503480, tiny FLUX fill0.638732.
+GT-area/family взяты из frozen TRAIN-validation index, не predicted routes.
+Rows одной сцены зависимы; это описательные subgroup metrics без отдельных CI.
+Точный private proof — `artifacts/final-metrics/roi-completed-validation-audit.json`,
+SHA256 `923250a9d8bc0431af83a9ec454440709cf11159cfec5cc76e37f406182a0212`.
+RGB/GT pixels и веса для этого CPU-аудита не читались; test predictions открывались
+только для проверки точного воспроизведения/формата, не выбора параметров.
 
 | A448, native stage2 VAL | Значение |
 |---|---:|
@@ -67,7 +147,7 @@ source576→target448, 22 resized bias tables и прежний manifest2cda35ff
 parent при смене геометрии не заявлялось. A448 после шести эпох ниже выбранного
 576-parent (AIC0.8489271396621427) и текущей frozen MoE policy (AIC0.8779924549775528).
 Различаются геометрия и дообученные веса; это не изолированная оценка эффекта
-разрешения. A отдельно не заменяет текущий выбор; полное B-обучение ещё не завершено.
+разрешения. A отдельно не заменяет joint B policy; полное B-обучение завершено выше.
 
 Фиксированный двухмодельный рецепт запущен после завершения трёх warm follow-ups
 v5-core → single-control → MoE и четырёх frozen-калибровок. Цель — дать

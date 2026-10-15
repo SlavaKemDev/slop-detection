@@ -32,13 +32,17 @@ REFERENCE_REPLAY_TOLERANCE = .002
 
 
 def validate_parent(parent: dict, history: list | None = None, summary: dict | None = None,
-                    allow_advanced: bool = False) -> None:
+                    allow_advanced: bool = False, completed_last: bool = False) -> None:
     saved, best = parent["args"], parent["best"]
     if type(saved.get("keep_small_masks", False)) is not bool or saved.get("keep_small_masks", False):
         raise ValueError("Calibration requires an original class-gate parent policy")
     dual_roi = saved.get("roi_policy") is not None or "roi_coarse" in parent
     if dual_roi and (not allow_advanced or validate_roi_bundle(parent) is None):
         raise ValueError("ROI checkpoints require their saved joint policy; scalar threshold-tail is unsupported")
+    if completed_last and (not allow_advanced or not dual_roi or saved.get("epochs") != 6
+            or type(parent.get("epoch")) is not int or parent["epoch"] != 6 or parent.get("posthoc")
+            or not isinstance(parent.get("ema"), dict) or not parent["ema"]):
+        raise ValueError("Completed-last calibration requires the full six-epoch trained ROI EMA endpoint")
     experts = saved.get("num_experts", 1)
     if ((experts != 1 and not (allow_advanced and experts == 2)) or not saved.get("prepared_index") or not saved.get("native_val")
             or saved.get("limit_train") or saved.get("limit_val") or not parent.get("manifest_sha256")
@@ -64,6 +68,21 @@ def validate_parent(parent: dict, history: list | None = None, summary: dict | N
             raise ValueError("Only a completed fixed soup with its matching summary is supported as posthoc parent")
         return  # This frozen recipe has no trained epoch/history of its own.
     epochs = saved.get("epochs")
+    if completed_last:
+        stored = parent.get("history")
+        if (not isinstance(history, list) or len(history) != 6 or not isinstance(stored, list) or len(stored) != 6
+                or any(not isinstance(row, dict) or type(row.get("epoch")) is not int or row["epoch"] != i
+                    or isinstance(row.get("aic"), bool) or not isinstance(row.get("aic"), (int, float))
+                    or not np.isfinite(row["aic"]) or not 0 <= row["aic"] <= 1
+                    for rows in (history, stored) for i, row in enumerate(rows, 1))
+                or [row["aic"] for row in stored] != [row["aic"] for row in history]):
+            raise ValueError("Completed-last requires matching full finite adjacent and stored histories1..6")
+        for key in ("aic", "dice_pos", "fpr_neg", "threshold", "cls_threshold", "min_area"):
+            value = best.get(key)
+            if (isinstance(value, bool) or not isinstance(value, (int, float)) or not np.isfinite(value)
+                    or not 0 <= value <= 1 or value != history[-1].get(key) or value != stored[-1].get(key)):
+                raise ValueError(f"Completed-last policy must match the actual final history row: {key}")
+        return
     if (not isinstance(epochs, int) or isinstance(epochs, bool) or epochs < 1 or not history
             or [row["epoch"] for row in history] != list(range(1, epochs + 1))):
         raise ValueError("Parent run is incomplete: adjacent history.json must reach its full epoch budget")
@@ -137,17 +156,23 @@ def main():
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument("--keep-small-masks", action="store_true",
                         help="Apply the class gate only to candidate masks covering at least 1%% of the image")
+    parser.add_argument("--completed-last", action="store_true",
+                        help="Explicitly calibrate only the completed six-epoch ROI last EMA, not its legacy best epoch")
     args = parser.parse_args()
     if args.out.exists():
         raise FileExistsError("Use a fresh threshold output directory; results cannot be overwritten")
+    if args.completed_last and not args.keep_small_masks:
+        raise ValueError("--completed-last requires --keep-small-masks")
     if not os.environ.get("COMET_API_KEY") or not os.environ.get("COMET_WORKSPACE"):
         raise RuntimeError("Inherit Comet credentials from the approved server launcher")
     parent = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     sidecar = "summary.json" if parent.get("posthoc") else "history.json"
     provenance = json.loads(args.checkpoint.with_name(sidecar).read_text())
-    validate_parent(parent, allow_advanced=args.keep_small_masks,
+    validate_parent(parent, allow_advanced=args.keep_small_masks, completed_last=args.completed_last,
                     **{"summary" if parent.get("posthoc") else "history": provenance})
     val, saved = final_validation(args.index, parent), parent["args"]
+    if args.completed_last and len(val) != 2353:
+        raise ValueError("Completed-last requires all 2353 fixed native stage2 validation rows")
     roi_coarse = validate_roi_bundle(parent) if args.keep_small_masks else None
     source_state = "ema" if parent.get("ema") else "model"
     state, digest = parent[source_state], sha256(args.checkpoint)
@@ -169,6 +194,10 @@ def main():
         if roi_coarse is not None:
             metadata.update(roi_policy=dict(saved["roi_policy"]),
                 roi_coarse_source_sha256=roi_coarse["source_checkpoint_sha256"])
+    if args.completed_last:
+        previous_best = max(provenance, key=lambda row: row["aic"])
+        metadata.update(anchor_semantics="completed_last_epoch", previous_best_epoch=previous_best["epoch"],
+                        previous_best_aic=previous_best["aic"])
     set_seed(saved["seed"])
     torch.multiprocessing.set_sharing_strategy("file_system")
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -183,7 +212,8 @@ def main():
         auto_metric_logging=False, auto_param_logging=False, auto_output_logging=False, log_code=False,
         log_env_details=False, log_env_host=False, log_env_gpu=False, log_env_cpu=False,
         log_git_metadata=False, log_git_patch=False)
-    experiment.set_name(args.checkpoint.parent.name + ("-small-mask-gate" if args.keep_small_masks else "-threshold-tail"))
+    experiment.set_name(args.checkpoint.parent.name + ("-last6" if args.completed_last else "")
+                        + ("-small-mask-gate" if args.keep_small_masks else "-threshold-tail"))
     try:
         experiment.log_parameters({**metadata, "encoder": saved["encoder"], "size": saved["size"],
             "decoder_channels": saved.get("decoder_channels", [256, 128, 64, 32, 16]),

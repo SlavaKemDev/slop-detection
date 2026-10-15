@@ -12,9 +12,20 @@ import torch
 from aic.engine import ValStats
 from scripts.evaluate_final_thresholds import (CLASS_THRESHOLDS, TAIL, evaluate_policies,
     export_checkpoint, frozen_model, main, validate_parent)
+from tests.test_trained_roi import bundle_fixture
 
 
 class FinalThresholdTest(unittest.TestCase):
+    def last_roi(self):
+        parent=bundle_fixture()
+        metrics=dict(aic=.75,dice_pos=.6,fpr_neg=0.,threshold=.9,cls_threshold=0.,min_area=0.)
+        history=[dict(epoch=i,aic=.9 if i==1 else .75) for i in range(1,7)]
+        history[-1].update(metrics)
+        parent.update(epoch=6,best=metrics,history=copy.deepcopy(history),
+                      model={'weight':torch.tensor([1.])},ema={'weight':torch.tensor([2.])})
+        parent['args']['seed']=42
+        return parent,history
+
     def parent(self):
         return dict(args=dict(encoder="timm-efficientnet-b4", decoder="unet", size=768,
             no_forensic_stem=False, prepared_index=True, native_val=True, epochs=2, seed=42),
@@ -229,6 +240,81 @@ class FinalThresholdTest(unittest.TestCase):
                 self.assertTrue(all((root / "tail" / name).is_file() for name in
                                      ("best.json", "summary.json", "comet.json", "split.json")))
                 sdk.Experiment.return_value.end.assert_called_once()
+
+    def test_completed_last_endpoint_requires_explicit_scope_and_preserves_best_guard(self):
+        parent,history=self.last_roi()
+        with self.assertRaisesRegex(ValueError,'actual best'):
+            validate_parent(parent,history=history,allow_advanced=True)
+        validate_parent(parent,history=history,allow_advanced=True,completed_last=True)
+        for advanced in (False,):
+            with self.assertRaises(ValueError):
+                validate_parent(parent,history=history,allow_advanced=advanced,completed_last=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            command=['calibrate','--checkpoint','unused','--index','unused','--data','unused',
+                     '--out',str(Path(tmp)/'fresh'),'--completed-last']
+            with mock.patch('sys.argv',command),mock.patch('scripts.evaluate_final_thresholds.torch.load') as load, \
+                    self.assertRaisesRegex(ValueError,'requires --keep-small-masks'):main()
+            load.assert_not_called()
+
+    def test_completed_last_rejects_incomplete_or_mismatched_endpoint_provenance(self):
+        parent,history=self.last_roi()
+        cases=[]
+        for key,value in [('epoch',5),('ema',None),('posthoc',{'recipe':'unknown'}),('manifest_sha256','wrong')]:
+            bad=copy.deepcopy(parent);bad[key]=value;cases.append((key,bad,history))
+        for key,value in [('epochs',5),('keep_small_masks',True)]:
+            bad=copy.deepcopy(parent);bad['args'][key]=value;cases.append((key,bad,history))
+        for kind in ('stored-short','adjacent-short','stored-aic','adjacent-nan','missing-epoch','last-dice','best-dice'):
+            bad=copy.deepcopy(parent);rows=copy.deepcopy(history)
+            if kind=='stored-short':bad['history']=bad['history'][:-1]
+            if kind=='adjacent-short':rows=rows[:-1]
+            if kind=='stored-aic':bad['history'][2]['aic']=.4
+            if kind=='adjacent-nan':rows[1]['aic']=float('nan')
+            if kind=='missing-epoch':bad['history'][1].pop('epoch')
+            if kind=='last-dice':rows[-1]['dice_pos']=.5
+            if kind=='best-dice':bad['best']['dice_pos']=.5
+            cases.append((kind,bad,rows))
+        plain=self.parent();plain['args']['epochs']=6;plain.update(epoch=6,ema={'w':torch.tensor(1.)})
+        cases.append(('non-roi',plain,history))
+        for kind,bad,rows in cases:
+            with self.subTest(kind=kind),self.assertRaises(ValueError):
+                validate_parent(bad,history=rows,allow_advanced=True,completed_last=True)
+
+    def test_completed_last_mocked_run_exports_ema_anchor_and_previous_best_metadata(self):
+        parent,history=self.last_roi()
+        n=2353;labels=np.r_[np.ones(1921),np.zeros(432)]
+        val=pd.DataFrame(dict(group=[f'scene{i%156}' for i in range(n)],img_path=[f'val{i}.png' for i in range(n)],
+                             kind=['stage2_pos']*1921+['src_neg']*432))
+        thresholds=np.unique(np.r_[np.round(np.arange(.05,.96,.05),3),TAIL])
+        stats=ValStats(thresholds,np.outer(labels,np.full(len(thresholds),.6)),
+                       np.outer(labels,np.full(len(thresholds),.005)),labels,np.ones(n))
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);path=root/'last.pth';path.write_bytes(b'synthetic header; load mocked')
+            (root/'history.json').write_text(json.dumps(history))
+            command=['calibrate','--checkpoint',str(path),'--index','unused','--data','unused',
+                     '--out',str(root/'out'),'--keep-small-masks','--completed-last']
+            sdk=mock.MagicMock();sdk.Experiment.return_value.url='offline';sdk.Experiment.return_value.get_key.return_value='fixture'
+            with mock.patch('sys.argv',command),mock.patch.dict('sys.modules',comet_ml=sdk), \
+                    mock.patch.dict('os.environ',COMET_API_KEY='synthetic',COMET_WORKSPACE='synthetic'), \
+                    mock.patch('scripts.evaluate_final_thresholds.torch.load',return_value=parent), \
+                    mock.patch('scripts.evaluate_final_thresholds.final_validation',return_value=val), \
+                    mock.patch('scripts.evaluate_final_thresholds.make_source'), \
+                    mock.patch('scripts.evaluate_final_thresholds.ManipulationDataset'), \
+                    mock.patch('scripts.evaluate_final_thresholds.DataLoader'), \
+                    mock.patch('scripts.evaluate_final_thresholds.frozen_model') as build, \
+                    mock.patch('scripts.evaluate_final_thresholds.load_roi_coarse'), \
+                    mock.patch('scripts.evaluate_final_thresholds.collect_val_stats',return_value=stats) as collect, \
+                    mock.patch('builtins.print'):main()
+            self.assertIs(build.call_args.args[1],parent['ema'])
+            self.assertIn('native_predict',collect.call_args.kwargs)
+            exported=torch.load(root/'out/best.pth',weights_only=False)
+            self.assertEqual(exported['epoch'],6)
+            self.assertEqual(exported['posthoc']['anchor_semantics'],'completed_last_epoch')
+            self.assertEqual(exported['posthoc']['previous_best_epoch'],1)
+            self.assertEqual(exported['posthoc']['previous_best_aic'],.9)
+            self.assertEqual(exported['posthoc']['source_state'],'ema')
+            torch.testing.assert_close(exported['model']['weight'],parent['ema']['weight'],rtol=0,atol=0)
+            self.assertEqual(json.loads((root/'out/summary.json').read_text())['anchor_semantics'],'completed_last_epoch')
+            sdk.Experiment.return_value.set_name.assert_called_once_with(root.name+'-last6-small-mask-gate')
 
 
 if __name__ == "__main__":

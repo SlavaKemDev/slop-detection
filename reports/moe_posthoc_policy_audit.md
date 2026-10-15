@@ -128,3 +128,30 @@ route confusion и paired CI:
 RGB/GT pixels, test features, `.env`, веса, внешние наблюдения и GPU для этого
 аудита не читались; small metadata transfers использовали согласованный SSH.
 Source, global registry и существующие submission/weights не изменялись.
+
+## GT-oracle двух замороженных голов: предел исправления routing
+
+Дополнительный CPU-аудит использует те же2353 native VAL rows и уже выбранные
+пороги: head0=0.65, head1=0.35, общий class threshold0.99, min-area0,
+`keep_small_masks=True`. Нового поиска порогов нет. Для каждого positive GT-oracle
+выбирает большую из двух **gated Dice**; обе головы имеют0/432 alarms, поэтому
+oracle FPR также0. Проверены source SHA256/bytes трёх NPZ и точный replay
+head0/head1/RGB hard/calibrated; pixel data, веса и test не читались.
+
+Получено **oracle Dice0.790023084, AIC0.882695973**. Даже недоступный на инференсе
+идеальный выбор этих двух frozen head/gate policies остаётся ниже0.91; при FPR0
+для0.91 нужен Dice0.834862385, на0.044839302 выше oracle. Против actual calibrated
+AIC0.878208652 максимальный выигрыш такого oracle составляет лишь0.004487321.
+Head0 лучше на833/1921 positives, head1 — на936, равенство — на152. Среди538
+GT<1% oracle Dice0.554478 против0.541772 у head1; для180 PS tiny —0.449931.
+
+Это **ограниченная диагностическая верхняя граница только для указанных frozen
+голов и gates**, не предел для других порогов или дообучения. GT-oracle нельзя
+использовать на инференсе или отправлять в систему. Тот же многократно
+использованный VAL не является независимым holdout. Результат показывает, что
+исправлением выбора между этими двумя готовыми policies цель0.91 не достигается;
+нужно улучшать предсказания масок. Policies и готовый submission не менялись.
+
+Private proof: `artifacts/final-metrics/moe-frozen-head-oracle-diagnostic.json`,
+SHA256 `9cc03eda4836d6f9e72f27a0cea4a23873cb1abc76005710eececc7fedc4b486`.
+Одноразовый CPU script: `/private/tmp/slava_moe_frozen_head_oracle.py`.

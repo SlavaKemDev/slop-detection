@@ -21,6 +21,9 @@ train-данные. Полные датасеты на Mac не скачивал
   original/JPEG90/JPEG75; реального результата пока нет.
 - [Калибровка и неопределённость MaxViT](reports/validation_calibration_diagnostics.md):
   scene-paired CI и threshold crossfit, без изменения исходного train/VAL split.
+- [Ошибки четырёх текущих политик](reports/current_validation_errors.md):
+  основной провал — tiny PS; эффект gate отделён от сравнения весов,
+  семейства и площади сверены с frozen manifest, без новых forward.
 - [EDA отбора](EDA_FINDINGS.md) и [прошлые эксперименты](FINDINGS.md) сохраняются
   как история stage1; их результаты не являются метриками финала.
 

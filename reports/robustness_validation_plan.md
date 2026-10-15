@@ -60,6 +60,17 @@ Original возвращает исходные bytes. JPEG использует 
 summary, процесс завершается, JPEG90/75 не исполняются. Эта проверка
 отделяет codec stress от несовпадения inference policy/backend.
 
+Source audit порядка преобразований: в `aic/data.py` native crop B выполняется
+до resize, затем RGB уменьшается INTER_LINEAR, mask — nearest, и лишь после
+этого идут geometry/color/JPEG. Stage2 lightfreq содержит JPEG85–100 с p0.2,
+без blur/noise/downscale; forensic branch восстанавливает уже преобразованный
+RGB из model input, не исходное native RGB. Train label пересчитывается после
+преобразований, native VAL сохраняет исходные label/GT. Подтверждённого mismatch
+не найдено. В данном stress JPEG идёт **до resize**, а q75 также ниже train
+диапазона: это другая codec/resampling цепочка, а не точный повтор train aug.
+Её влияние на маленькие правки — проверяемая гипотеза, не установленная
+причина конкурсного test-score.
+
 ## Артефакты и проверка
 
 Для каждого режима сохраняется pickle-free NPZ: raw Dice/area по единственному

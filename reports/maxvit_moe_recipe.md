@@ -1,8 +1,12 @@
 # MaxViT576: shared forensic fusion и два routed decoder
 
-Это новая warm-гипотеза от того же завершённого 16-epoch
+Завершённый 6/6 warm-run от того же завершённого 16-epoch
 `maxvit-576-fusion-posdice/best.pth` EMA, что и single-head warm-control.
-Результатов обучения этого MoE пока нет. Переносятся текущие веса из
+Raw best/last EMA6: native AIC0.8519618779624286. Frozen small-mask policy:
+**AIC0.8779924549775528**, Dice0.782519207533482, FPR0/432,
+gates0.5/0.99/0. Веса/ZIP скачаны и проверены;
+[точный реестр](final_experiments.md), [воспроизведение](reproduce_stage2.md).
+Это VAL, переноса на конкурсный test пока не подтверждает. Переносятся веса из
 разрешённых train stage1/stage2; веса исторических stage1-экспериментов
 для инициализации не используются.
 
@@ -17,6 +21,8 @@ segmentation head. Decoder/head независимы; на одном изобр
 
 Новых flags и dense-forward API нет. Existing `expert_index` задаёт маршруты
 только для train; обычный inference выбирает `argmax(router(RGB))`.
+Train metadata задаёт expert0 для PS/stage1, expert1 для FLUX; clean получают
+маршрут в процессе обучения. Это два семейства преобразований, не два этапа.
 `return_router=True` сохраняет прежний интерфейс. Старые пути
 `forensic_fusion=False` и single-head fusion сохраняют прежние операции и
 state keys. Fusion по-прежнему требует UNet и включённую forensic-ветку;

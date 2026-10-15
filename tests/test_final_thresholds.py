@@ -1,0 +1,194 @@
+import copy
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+import pandas as pd
+import torch
+
+from aic.engine import ValStats
+from scripts.evaluate_final_thresholds import (CLASS_THRESHOLDS, TAIL, evaluate_policies,
+    export_checkpoint, frozen_model, main, validate_parent)
+
+
+class FinalThresholdTest(unittest.TestCase):
+    def parent(self):
+        return dict(args=dict(encoder="timm-efficientnet-b4", decoder="unet", size=768,
+            no_forensic_stem=False, prepared_index=True, native_val=True, epochs=2, seed=42),
+            epoch=1, best=dict(aic=.7, threshold=.95, cls_threshold=.2, min_area=0.),
+            manifest_sha256="fixed-manifest", amp_dtype="bfloat16")
+
+    def test_fixed_grid_and_policies_match_independent_row_objective(self):
+        self.assertEqual(TAIL.tolist(), [.95, .975, .99, .995, .999])
+        self.assertEqual(len(CLASS_THRESHOLDS), 13)
+        rng = np.random.default_rng(42)
+        thresholds = np.unique(np.append(TAIL, .9))
+        labels = np.array([1, 1, 1, 0, 0, 0, 0])
+        dice = rng.uniform(.1, .9, (7, 6))
+        area = rng.uniform(0, .025, (7, 6))
+        cls = np.array([.4, .8, 1., .01, .1, .6, .99])
+        stats = ValStats(thresholds, dice, area, labels, cls, np.array(["src_neg"] * 7))
+        saved = dict(threshold=.9, cls_threshold=.35, min_area=.004)
+
+        def independent(ti, ct, ma):
+            kept = (cls >= ct) & (area[:, ti] >= ma)
+            d = np.mean((dice[:, ti] * kept)[labels == 1])
+            f = np.mean(((area[:, ti] * kept) >= .01)[labels == 0])
+            return float(2 * d * (1-f) / (d + 1-f)), float(d), float(f)
+
+        result = evaluate_policies(stats, saved)
+        reference = independent(0, saved["cls_threshold"], saved["min_area"])
+        self.assertEqual(result["reference"]["aic"], reference[0])
+        for ti, record in enumerate(result["per_threshold"]):
+            expected = max([(independent(ti, ct, 0.), float(ct)) for ct in CLASS_THRESHOLDS], key=lambda x: x[0][0])
+            self.assertEqual(record["threshold"], thresholds[ti])
+            self.assertEqual(record["cls_threshold"], expected[1])
+            for key, value in zip(("aic", "dice_pos", "fpr_neg"), expected[0]):
+                self.assertEqual(record[key], value)
+        self.assertEqual(result["best"]["aic"], max(reference[0], result["tuned_best"]["aic"]))
+        self.assertEqual(result["delta_aic_same_pass"], result["best"]["aic"] - reference[0])
+        with self.assertRaisesRegex(ValueError, "exact saved"):
+            evaluate_policies(stats, {**saved, "threshold": .8})
+
+    def test_saved_min_area_control_is_preserved_and_ties_keep_first(self):
+        stats = ValStats(TAIL, np.tile([[.8], [.9], [0.]], (1, 5)),
+                         np.tile([[.1], [.1], [.015]], (1, 5)), np.array([1, 1, 0]), np.ones(3))
+        saved = dict(threshold=.95, cls_threshold=0., min_area=.02)
+        result = evaluate_policies(stats, saved)
+        self.assertEqual(result["best"], result["reference"])
+        self.assertGreater(result["reference"]["aic"], result["tuned_best"]["aic"])
+        self.assertEqual(result["tuned_best"]["threshold"], .95)
+        self.assertEqual(result["tuned_best"]["cls_threshold"], 0.)
+
+    def test_completed_best_native_manifest_and_policy_guards(self):
+        parent = self.parent()
+        history = [dict(epoch=1, aic=.7), dict(epoch=2, aic=.6)]
+        validate_parent(parent, history=history)
+        for key, value in [("prepared_index", False), ("native_val", False), ("num_experts", 2),
+                           ("limit_train", 4), ("limit_val", 4), ("epochs", True)]:
+            bad = copy.deepcopy(parent)
+            bad["args"][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                validate_parent(bad, history=history)
+        for key, value in [("threshold", float("nan")), ("cls_threshold", "0"),
+                           ("min_area", True), ("aic", float("inf")), ("threshold_expert0", .9)]:
+            bad = {**parent, "best": {**parent["best"], key: value}}
+            with self.subTest(policy=key), self.assertRaises(ValueError):
+                validate_parent(bad, history=history)
+        for bad, records in [({**parent, "manifest_sha256": ""}, history),
+                             (parent, history[:1]), ({**parent, "epoch": 2}, history),
+                             (parent, [history[0], dict(epoch=2, aic=float("nan"))])]:
+            with self.subTest(parent=bad), self.assertRaises(ValueError):
+                validate_parent(bad, history=records)
+
+    def test_known_completed_soup_provenance_and_stripped_anchor_export(self):
+        parent = self.parent()
+        metadata = dict(recipe="single_weight_soup05", alpha=.5, manifest_sha256=parent["manifest_sha256"],
+                        parent_a_epoch=parent["epoch"], parent_a_sha256="a" * 64, parent_b_sha256="b" * 64)
+        parent.update(posthoc=metadata, ema=None, optimizer={"state": "not deployment"}, history=["unused"])
+        summary = {**metadata, "best": parent["best"], "comet_url": "offline"}
+        validate_parent(parent, summary=summary)
+        for bad_parent, bad_summary in [({**parent, "posthoc": {**metadata, "recipe": "unknown"}}, summary),
+                                        (parent, None), (parent, {**summary, "alpha": .75}),
+                                        (parent, {**summary, "best": {**parent["best"], "aic": .8}})]:
+            with self.assertRaisesRegex(ValueError, "completed fixed soup"):
+                validate_parent(bad_parent, summary=bad_summary)
+        state = {"weight": torch.tensor([2.])}
+        calibration = dict(recipe="single_threshold_tail", source_state="model", parent_posthoc=metadata,
+                           epoch_semantics="parent_anchor_only; no trained epoch")
+        result = export_checkpoint(parent, state, parent["best"], calibration)
+        self.assertIs(result["model"], state)
+        self.assertIsNone(result["ema"])
+        self.assertEqual(result["epoch"], parent["epoch"])
+        self.assertEqual(result["posthoc"], calibration)
+        self.assertEqual(result["args"], parent["args"])
+        self.assertIsNot(result["args"], parent["args"])
+        self.assertFalse(set(result) & {"optimizer", "scheduler", "scaler", "history"})
+
+    def test_builder_replays_legacy_and_maxvit_geometry_without_downloads(self):
+        for geometry in ({}, dict(encoder="tu-maxvit_tiny_tf_512.in1k", size=576, channels_last=True,
+                                  encoder_normalization=True, forensic_fusion=True, decoder_channels=[64, 32, 16, 8, 8])):
+            parent = self.parent()
+            parent["args"].update(geometry)
+            state = {"weight": torch.tensor([1.])}
+            with mock.patch("scripts.evaluate_final_thresholds.build_model") as build:
+                model = build.return_value
+                model.to.return_value = model
+                model.eval.return_value = model
+                self.assertIs(frozen_model(parent, state, "cpu"), model)
+                saved, kwargs = parent["args"], build.call_args.kwargs
+                self.assertIsNone(kwargs["encoder_weights"])
+                self.assertEqual(kwargs["encoder"], saved["encoder"])
+                self.assertEqual(kwargs["num_experts"], 1)
+                self.assertEqual(kwargs["use_forensic_stem"], True)
+                self.assertEqual(kwargs["img_size"], saved["size"] if geometry else None)
+                self.assertEqual(kwargs["encoder_normalization"], bool(geometry))
+                self.assertEqual(kwargs["forensic_fusion"], bool(geometry))
+                self.assertEqual(kwargs["decoder_channels"], tuple(saved.get("decoder_channels", [256, 128, 64, 32, 16])))
+                model.load_state_dict.assert_called_once_with(state, strict=True)
+                if geometry:
+                    self.assertEqual(model.to.call_args.kwargs, {"memory_format": torch.channels_last})
+
+    def test_existing_output_rejected_before_weights_or_auth(self):
+        with tempfile.TemporaryDirectory() as directory:
+            argv = ["evaluate_final_thresholds", "--checkpoint", "unused", "--index", "unused",
+                    "--data", "unused", "--out", directory]
+            with mock.patch("sys.argv", argv), mock.patch("scripts.evaluate_final_thresholds.torch.load") as load, \
+                    self.assertRaisesRegex(FileExistsError, "fresh"):
+                main()
+            load.assert_not_called()
+
+    def test_mocked_run_exports_exact_source_and_pickle_free_bootstrap_stats(self):
+        parent = self.parent()
+        parent.update(model={"weight": torch.tensor([1.])}, ema={"weight": torch.tensor([2.])})
+        val = pd.DataFrame(dict(group=["scene-a", "scene-a"], img_path=["edited.jpg", "clean.jpg"],
+                                kind=["positive", "src_neg"]))
+        stats = ValStats(TAIL, np.tile([[.7], [0.]], (1, 5)),
+                         np.tile([[.1], [0.]], (1, 5)), np.array([1, 0]), np.ones(2))
+        for source in ("ema", "model"):
+            checkpoint = copy.deepcopy(parent)
+            if source == "model":
+                checkpoint["ema"] = None
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                path = root / "best.pth"
+                path.write_bytes(b"synthetic header only, torch.load mocked")
+                (root / "history.json").write_text(json.dumps([dict(epoch=1, aic=.7), dict(epoch=2, aic=.6)]))
+                argv = ["evaluate_final_thresholds", "--checkpoint", str(path), "--index", "unused",
+                        "--data", "unused", "--out", str(root / "tail")]
+                sdk = mock.MagicMock()
+                sdk.Experiment.return_value.url = "offline-mocked-run"
+                sdk.Experiment.return_value.get_key.return_value = "offline-key"
+                with mock.patch("sys.argv", argv), mock.patch.dict("sys.modules", comet_ml=sdk), \
+                        mock.patch.dict("os.environ", COMET_API_KEY="synthetic", COMET_WORKSPACE="synthetic"), \
+                        mock.patch("scripts.evaluate_final_thresholds.torch.load", return_value=checkpoint), \
+                        mock.patch("scripts.evaluate_final_thresholds.final_validation", return_value=val), \
+                        mock.patch("scripts.evaluate_final_thresholds.make_source"), \
+                        mock.patch("scripts.evaluate_final_thresholds.ManipulationDataset"), \
+                        mock.patch("scripts.evaluate_final_thresholds.DataLoader"), \
+                        mock.patch("scripts.evaluate_final_thresholds.frozen_model") as builder, \
+                        mock.patch("scripts.evaluate_final_thresholds.collect_val_stats", return_value=stats) as collect, \
+                        mock.patch("builtins.print"):
+                    main()
+                self.assertIs(builder.call_args.args[1], checkpoint[source])
+                self.assertTrue(collect.call_args.kwargs["native_masks"])
+                exported = torch.load(root / "tail/best.pth", weights_only=False)
+                self.assertTrue(torch.equal(exported["model"]["weight"], checkpoint[source]["weight"]))
+                self.assertIsNone(exported["ema"])
+                self.assertEqual(exported["posthoc"]["source_state"], source)
+                self.assertEqual(len(exported["posthoc"]["parent_checkpoint_sha256"]), 64)
+                with np.load(root / "tail/validation_stats.npz", allow_pickle=False) as arrays:
+                    for key in ("thresholds", "dice", "area", "label", "cls_prob"):
+                        np.testing.assert_array_equal(arrays[key], getattr(stats, key))
+                    np.testing.assert_array_equal(arrays["group"], val["group"])
+                    np.testing.assert_array_equal(arrays["img_path"], val["img_path"])
+                self.assertTrue(all((root / "tail" / name).is_file() for name in
+                                     ("best.json", "summary.json", "comet.json", "split.json")))
+                sdk.Experiment.return_value.end.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

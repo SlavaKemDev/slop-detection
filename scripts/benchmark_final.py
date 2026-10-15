@@ -28,7 +28,8 @@ from aic.data import TestDataset
 from aic.engine import expert_mask_thresholds
 from aic.flops_check import LIMIT_GFLOPS, LIMIT_MS, strict_gflops
 from aic.model import build_model
-from aic.roi import ROI_POLICY, infer_native_roi, roi_enabled
+from aic.roi import (ROI_POLICY, infer_native_roi, infer_native_roi_pair, load_roi_coarse,
+                     roi_enabled, validate_roi_bundle)
 from aic.sources import make_source
 
 
@@ -46,6 +47,7 @@ class SelectedExpert(torch.nn.Module):
 @torch.no_grad()
 def benchmark(args, checkpoint):
     saved = checkpoint["args"]
+    roi_coarse = validate_roi_bundle(checkpoint)
     use_roi = roi_enabled(saved)
     best = checkpoint.get("best", {})
     expert_thresholds = expert_mask_thresholds(best, saved.get("num_experts", 1))
@@ -82,8 +84,11 @@ def benchmark(args, checkpoint):
     if channels_last:
         model = model.to(memory_format=torch.channels_last)
     amp_dtype = torch.bfloat16 if checkpoint.get("amp_dtype") == "bfloat16" else torch.float16
+    coarse_model = load_roi_coarse(roi_coarse, device) if roi_coarse is not None else None
     if use_roi:
-        roi_gflops = [strict_gflops(model, ROI_POLICY[key], device) for key in ("coarse_size", "fine_size")]
+        roi_gflops = ([strict_gflops(coarse_model, 448, device), strict_gflops(model, 384, device)]
+            if coarse_model is not None else
+            [strict_gflops(model, ROI_POLICY[key], device) for key in ("coarse_size", "fine_size")])
         gflops = [sum(roi_gflops)]
     else:
         gflops = [strict_gflops(SelectedExpert(model, expert) if model.num_experts > 1 else model,
@@ -106,7 +111,8 @@ def benchmark(args, checkpoint):
             original = np.asarray(Image.open(io.BytesIO(source.read(selected.iloc[index]["img_path"]))).convert("RGB"))
             h, w = original.shape[:2]
             marks.append(time.perf_counter())
-            probability, cls_probability = infer_native_roi(model, original, device, amp_dtype, channels_last)
+            probability, cls_probability = (infer_native_roi_pair(coarse_model, model, original, device, amp_dtype, channels_last)
+                if coarse_model is not None else infer_native_roi(model, original, device, amp_dtype, channels_last))
             synchronize()
             marks.append(time.perf_counter())
             mask_threshold = threshold
@@ -206,7 +212,11 @@ def benchmark(args, checkpoint):
     if use_roi:
         report["model"]["roi_policy"] = dict(saved["roi_policy"])
         report["strict_gflops_roi_passes"] = roi_gflops
-        report["measurement"] += " ROI inference includes both448/640 forwards, selection, preprocessing and transfers."
+        if coarse_model is not None:
+            report["model"]["roi_coarse_source_sha256"] = roi_coarse["source_checkpoint_sha256"]
+            report["measurement"] += " Joint ROI includes A448+B384, selection, preprocessing and transfers; global class is A."
+        else:
+            report["measurement"] += " ROI inference includes both448/640 forwards, selection, preprocessing and transfers."
     output = Path(args.out)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")

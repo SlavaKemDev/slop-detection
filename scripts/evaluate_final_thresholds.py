@@ -30,6 +30,8 @@ CLASS_THRESHOLDS = np.array([0, .1, .2, .3, .4, .5, .6, .7, .8, .9, .95, .98, .9
 
 def validate_parent(parent: dict, history: list | None = None, summary: dict | None = None) -> None:
     saved, best = parent["args"], parent["best"]
+    if saved.get("roi_policy") is not None or "roi_coarse" in parent:
+        raise ValueError("ROI checkpoints require their saved joint policy; scalar threshold-tail is unsupported")
     if (saved.get("num_experts", 1) != 1 or not saved.get("prepared_index") or not saved.get("native_val")
             or saved.get("limit_train") or saved.get("limit_val") or not parent.get("manifest_sha256")
             or any(key in best for key in ("threshold_expert0", "threshold_expert1"))):

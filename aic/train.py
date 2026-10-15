@@ -32,6 +32,8 @@ from .engine import (
 from .index import build_index, describe_split, split_index
 from .losses import SegmentationLoss
 from .model import ModelEma, build_model, init_experts_from_single
+from .roi import (DUAL_ROI_POLICY, create_roi_coarse_payload, infer_native_roi_pair,
+                  load_roi_coarse, roi_enabled, validate_roi_bundle)
 from .sources import make_source
 
 
@@ -55,6 +57,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--forensic-fusion", action="store_true",
                    help="single UNet: raw-RGB SRM/Bayar features fused into decoder instead of RGB stem")
     p.add_argument("--size", type=int, default=512)
+    p.add_argument("--native-crop", action="store_true", help="train B384 on native crops; VAL uses frozen A448+B384")
+    p.add_argument("--roi-coarse-checkpoint", default=None, help="completed A448 best EMA for cold B384 training")
 
     p.add_argument("--epochs", type=int, default=12)
     p.add_argument("--batch-size", type=int, default=16)
@@ -155,9 +159,37 @@ def build_optimizer(model, lr: float, weight_decay: float, encoder_lr_scale: flo
                              lr=lr, weight_decay=weight_decay)
 
 
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _check_roi_coarse(model, payload, source_path):
+    if model.training or any(parameter.requires_grad for parameter in model.parameters()):
+        raise RuntimeError("ROI coarse model must remain eval and frozen")
+    if any(not torch.equal(value.detach().cpu(), payload["model"][name])
+           for name, value in model.state_dict().items()):
+        raise RuntimeError("Frozen ROI coarse state changed during B training/validation")
+    if source_path and _file_sha256(source_path) != payload["source_checkpoint_sha256"]:
+        raise RuntimeError("Frozen ROI coarse source checkpoint changed during B training")
+
+
 def main() -> None:
     args = parse_args()
     validate_encoder_lr_scale(args.encoder_lr_scale)
+    if args.roi_coarse_checkpoint and (not args.native_crop or args.resume):
+        raise ValueError("--roi-coarse-checkpoint requires cold --native-crop; resume uses embedded A")
+    if args.native_crop:
+        if (not args.roi_coarse_checkpoint and not args.resume) or args.init_from:
+            raise ValueError("Native ROI requires a coarse checkpoint or embedded-A resume, without --init-from")
+        args.roi_policy = dict(DUAL_ROI_POLICY)
+        roi_enabled(vars(args))
+        if (not args.prepared_index or not args.native_val or args.limit_train or args.limit_val
+                or args.epochs != 6 or args.ema_decay <= 0):
+            raise ValueError("Trained ROI requires full prepared/native validation, six epochs and EMA")
     if args.init_from_ema and (not args.init_from or args.resume):
         raise ValueError("--init-from-ema requires --init-from without --resume")
     if args.stage1_official_neg_fraction is not None and not args.prepared_index:
@@ -264,11 +296,11 @@ def main() -> None:
     train_ds = ManipulationDataset(
         train_idx, img_source, mask_source,
         DatasetConfig(size=args.size, train=True, aug_preset=args.aug_preset,
-                      seed=args.seed, stage2_aug_preset=args.stage2_aug_preset),
+                      seed=args.seed, stage2_aug_preset=args.stage2_aug_preset, native_crop=args.native_crop),
     )
     val_ds = ManipulationDataset(
         val_idx, img_source, mask_source,
-        DatasetConfig(size=args.size, train=False, seed=args.seed),
+        DatasetConfig(size=args.size, train=False, seed=args.seed, native_crop=False),
     )
 
     sampler = make_balanced_sampler(train_idx, args.neg_fraction, args.seed,
@@ -291,7 +323,7 @@ def main() -> None:
 
     model = build_model(
         encoder=args.encoder, decoder=args.decoder,
-        encoder_weights=(None if args.encoder_weights.lower() == "none"
+        encoder_weights=(None if (args.native_crop and args.resume) or args.encoder_weights.lower() == "none"
                          else args.encoder_weights),
         use_forensic_stem=not args.no_forensic_stem,
         num_experts=args.num_experts,
@@ -326,6 +358,7 @@ def main() -> None:
     best_aic = -1.0
     start_epoch = 1
     initialization = None
+    roi_coarse = coarse_model = None
 
     # Продолжение прогона: веса, EMA и, если они есть в чекпоинте, состояние
     # оптимизатора и расписания. Старые чекпоинты их не содержат — тогда
@@ -333,6 +366,14 @@ def main() -> None:
     ckpt_path = args.resume or args.init_from
     if ckpt_path:
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        roi_coarse = validate_roi_bundle(ckpt)
+        if args.resume and ckpt["args"].get("roi_policy") is not None and roi_coarse is None:
+            raise ValueError("Resume requires the self-contained trained ROI bundle")
+        if args.init_from and (ckpt["args"].get("roi_policy") is not None or roi_coarse is not None):
+            raise ValueError("ROI --init-from is unsupported; use the self-contained resume bundle")
+        if args.resume and (ckpt.get("args", {}).get("native_crop", False) != args.native_crop
+                            or (roi_coarse is not None) != args.native_crop):
+            raise ValueError("Resume checkpoint uses different native_crop/joint ROI mode")
         if ckpt.get("args", {}).get("encoder_normalization", False) != args.encoder_normalization:
             raise ValueError("Checkpoint uses different encoder_normalization; pass the matching training flag")
         if ckpt.get("args", {}).get("forensic_fusion", False) != args.forensic_fusion:
@@ -393,6 +434,21 @@ def main() -> None:
             print(f"продолжаем с эпохи {start_epoch}, лучший AIC пока {best_aic:.4f}",
                   flush=True)
 
+    if args.native_crop:
+        if not args.resume:
+            coarse_path = Path(args.roi_coarse_checkpoint)
+            coarse_parent = torch.load(coarse_path, map_location="cpu", weights_only=False)
+            roi_coarse = create_roi_coarse_payload(coarse_parent,
+                json.loads(coarse_path.with_name("history.json").read_text()), _file_sha256(coarse_path))
+            del coarse_parent
+        validate_roi_bundle(dict(args=vars(args), manifest_sha256=split_hash, roi_coarse=roi_coarse,
+                                 amp_dtype=str(amp_dtype).split(".")[-1]))
+        coarse_model = load_roi_coarse(roi_coarse, device)
+        _check_roi_coarse(coarse_model, roi_coarse, args.roi_coarse_checkpoint)
+        if experiment is not None:
+            experiment.log_parameters(dict(validation_policy="joint A448+B384 native ROI",
+                roi_coarse_source_sha256=roi_coarse["source_checkpoint_sha256"]))
+
     if start_epoch > args.epochs:
         print(f"нечего доучивать: start_epoch={start_epoch} > epochs={args.epochs}",
               flush=True)
@@ -408,11 +464,16 @@ def main() -> None:
         )
 
         eval_model = ema.module if ema is not None else model
+        native_options = {}
+        if coarse_model is not None:
+            native_options["native_predict"] = lambda fine, rgb, dev, amp, nhwc: infer_native_roi_pair(
+                coarse_model, fine, rgb, dev, amp, nhwc)
         stats = collect_val_stats(
             eval_model, val_loader, device, thresholds, amp_dtype,
             kind=val_idx["kind"].to_numpy(),
             channels_last=args.channels_last,
             native_masks=args.native_val,
+            **native_options,
         )
         if args.prepared_index:
             # Choose thresholds/checkpoint only on final-stage held-out training data.
@@ -443,6 +504,9 @@ def main() -> None:
             best = tune_thresholds(stats)
 
         record = {"epoch": epoch, **losses, **best, **stats.extra, "seconds": round(time.time() - t0, 1)}
+        if coarse_model is not None:
+            _check_roi_coarse(coarse_model, roi_coarse, args.roi_coarse_checkpoint)
+            record.update(joint_roi_aic=best["aic"], joint_roi_dice_pos=best["dice_pos"], joint_roi_fpr_neg=best["fpr_neg"])
         history.append(record)
         if experiment is not None:
             experiment.log_metrics(record, step=epoch, epoch=epoch)
@@ -476,6 +540,9 @@ def main() -> None:
             "amp_dtype": str(amp_dtype).split(".")[-1],
             "initialization": initialization,
         }
+        if roi_coarse is not None:
+            state["roi_coarse"] = roi_coarse
+            validate_roi_bundle(state)
         torch.save(state, out_dir / "last.pth")
         if best["aic"] > best_aic:
             best_aic = best["aic"]

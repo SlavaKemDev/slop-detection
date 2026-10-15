@@ -107,7 +107,7 @@ def main():
         raise FileExistsError("Use an empty output directory; audit results will not be overwritten")
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     saved, best = checkpoint["args"], checkpoint["best"]
-    if saved.get("roi_policy") is not None:
+    if saved.get("roi_policy") is not None or "roi_coarse" in checkpoint:
         raise ValueError("Unsupported ROI policy in scalar baseline audit")
     if {"threshold_expert0", "threshold_expert1"}.intersection(best):
         raise ValueError("Unsupported expert thresholds in scalar baseline audit")

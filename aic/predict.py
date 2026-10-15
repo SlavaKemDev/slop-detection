@@ -23,7 +23,7 @@ from tqdm.auto import tqdm as _tqdm
 from .data import TestDataset
 from .engine import expert_mask_thresholds
 from .model import build_model
-from .roi import infer_native_roi, roi_enabled
+from .roi import infer_native_roi, infer_native_roi_pair, load_roi_coarse, roi_enabled, validate_roi_bundle
 from .sources import make_source
 
 
@@ -62,6 +62,7 @@ def main() -> None:
     ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     saved = ckpt["args"]
     best = ckpt.get("best", {})
+    roi_coarse = validate_roi_bundle(ckpt)
     use_roi = roi_enabled(saved)
     if use_roi and args.batch_size != 1:
         raise ValueError("Frozen native ROI inference requires --batch-size 1")
@@ -90,6 +91,7 @@ def main() -> None:
     if channels_last:
         model = model.to(memory_format=torch.channels_last)
     amp_dtype = torch.bfloat16 if ckpt.get("amp_dtype") == "bfloat16" else torch.float16
+    coarse_model = load_roi_coarse(roi_coarse, device) if roi_coarse is not None else None
 
     with open(args.test_csv, newline="", encoding="utf-8") as f:
         rows = [r["img_path"].strip() for r in csv.DictReader(f)]
@@ -115,7 +117,8 @@ def main() -> None:
     for batch in tqdm(loader, desc="predict"):
         if use_roi:
             original = np.asarray(Image.open(io.BytesIO(source.read(args.path_prefix + batch))).convert("RGB"))
-            probability, cls_probability = infer_native_roi(model, original, device, amp_dtype, channels_last)
+            probability, cls_probability = (infer_native_roi_pair(coarse_model, model, original, device, amp_dtype, channels_last)
+                if coarse_model is not None else infer_native_roi(model, original, device, amp_dtype, channels_last))
             probs, cls_probs = probability[None], [cls_probability]
         else:
             images = batch["image"].to(device, non_blocking=True)

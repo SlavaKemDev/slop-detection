@@ -13,7 +13,8 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aic.engine import expert_mask_thresholds
-from aic.roi import roi_enabled
+from aic import roi
+from aic.roi import roi_enabled, validate_roi_bundle
 
 
 def sha256(path):
@@ -43,6 +44,7 @@ def log_submission(run_dir, submission, validation):
     checkpoint_path = run_dir / "best.pth"
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     best, saved = checkpoint["best"], checkpoint["args"]
+    roi_coarse = validate_roi_bundle(checkpoint)
     git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[1],
                          capture_output=True, text=True, check=False)
     metadata = {"checkpoint_sha256": sha256(checkpoint_path), "submission_sha256": submission_hash,
@@ -62,6 +64,11 @@ def log_submission(run_dir, submission, validation):
         metadata.update(threshold_expert0=thresholds[0], threshold_expert1=thresholds[1])
     if roi_enabled(saved):
         metadata["roi_policy"] = dict(saved["roi_policy"])
+    if roi_coarse is not None:
+        metadata.update(roi_coarse_source_sha256=roi_coarse["source_checkpoint_sha256"],
+            roi_coarse_epoch_anchor=roi_coarse["epoch_anchor"], roi_global_class_source="A448",
+            roi_model_gflops_passes=list(roi.DUAL_ROI_GFLOPS_PASSES),
+            roi_model_gflops_sum=sum(roi.DUAL_ROI_GFLOPS_PASSES))
     from comet_ml import ExistingExperiment
     experiment = ExistingExperiment(previous_experiment=comet["key"], log_code=False,
                                     log_env_details=False, log_env_host=False, log_env_gpu=False, log_env_cpu=False,

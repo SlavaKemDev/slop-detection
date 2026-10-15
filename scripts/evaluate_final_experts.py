@@ -153,13 +153,15 @@ def main() -> None:
     with args.checkpoint.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
+    thresholds = np.r_[np.round(np.arange(0.05, 0.96, 0.05), 3), .975, .99, .995, .999]
     metadata = {"parent_checkpoint": str(args.checkpoint.resolve()),
                 "parent_checkpoint_sha256": digest.hexdigest(), "parent_epoch": checkpoint["epoch"],
                 "source_state": "ema" if checkpoint.get("ema") else "model",
                 "encoder_normalization": saved.get("encoder_normalization", False),
                 "forensic_fusion": saved.get("forensic_fusion", False),
                 "decoder_channels": list(saved.get("decoder_channels", (256, 128, 64, 32, 16))),
-                "manifest_sha256": checkpoint["manifest_sha256"], "stage2_val_rows": len(val),
+                "manifest_sha256": checkpoint["manifest_sha256"], "mask_threshold_grid": thresholds.tolist(),
+                "stage2_val_rows": len(val),
                 "stage2_val_positives": int(val["label"].sum()),
                 "stage2_val_clean": int((val["label"] == 0).sum())}
     set_seed(saved["seed"])
@@ -210,7 +212,7 @@ def main() -> None:
                     hook = model.router.register_forward_hook(
                         lambda module, inputs, output: captured.append(output.detach().argmax(1).cpu().numpy()))
                 try:
-                    stats = collect_val_stats(model, loader, device, np.round(np.arange(0.05, 0.96, 0.05), 3),
+                    stats = collect_val_stats(model, loader, device, thresholds,
                                               amp_dtype, desc=policy, kind=val["kind"].to_numpy(),
                                               channels_last=saved.get("channels_last", False), native_masks=True)
                 finally:

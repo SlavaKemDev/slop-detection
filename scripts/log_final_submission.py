@@ -6,9 +6,13 @@ import argparse
 import hashlib
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from aic.engine import expert_mask_thresholds
 
 
 def sha256(path):
@@ -50,6 +54,9 @@ def log_submission(run_dir, submission, validation):
                 "encoder_normalization": saved.get("encoder_normalization", False),
                 "code_commit": git.stdout.strip() if git.returncode == 0 else None,
                 **{flag: verified[flag] for flag in flags}}
+    thresholds = expert_mask_thresholds(best, saved.get("num_experts", 1))
+    if thresholds is not None:
+        metadata.update(threshold_expert0=thresholds[0], threshold_expert1=thresholds[1])
     from comet_ml import ExistingExperiment
     experiment = ExistingExperiment(previous_experiment=comet["key"], log_code=False,
                                     log_env_details=False, log_env_host=False, log_env_gpu=False, log_env_cpu=False,

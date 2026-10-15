@@ -12,7 +12,7 @@ from pathlib import Path
 PROJECT = Path(__file__).resolve().parents[1]
 MODELS = ("b4-768-moe", "b4-768-single-warm", "b4-768-moe-warm",
           "b4-768-single-warm-officialneg", "b4-768-single-lightfreq")
-POLICIES = ("rgb_hard", "head0", "head1", "soup05")
+POLICIES = ("rgb_hard", "head0", "head1", "soup05", "rgb_calibrated")
 FIXTURE = '''import json, os, sys, zipfile
 from pathlib import Path
 run = Path(os.environ["FINAL_RUN_DIR"])
@@ -31,7 +31,7 @@ if mode == "comet":
         (out / "audit.json").write_text(json.dumps({"test_accessed": False}))
     else:
         assert Path(script).name == "evaluate_final_experts.py"
-        for policy in ("rgb_hard", "head0", "head1", "soup05"):
+        for policy in ("rgb_hard", "head0", "head1", "soup05", "rgb_calibrated"):
             checkpoint(out / policy)
         (out / "comparison.json").write_text("synthetic completed comparison")
 elif mode == "submission":

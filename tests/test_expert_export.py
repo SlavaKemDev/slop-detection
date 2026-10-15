@@ -51,6 +51,17 @@ class ExpertExportTest(unittest.TestCase):
         hard = export_checkpoint(parent, "rgb_hard", best, {})
         self.assertEqual(hard["args"]["num_experts"], 2)
         self.assertEqual(set(hard["model"]), set(parent["ema"]))
+        calibrated_best = {**best, "threshold_expert0": best["threshold"], "threshold_expert1": .8}
+        calibrated = export_checkpoint(parent, "rgb_calibrated", calibrated_best, {})
+        self.assertEqual(calibrated["args"]["num_experts"], 2)
+        self.assertEqual(calibrated["best"], calibrated_best)
+        self.assertEqual(set(calibrated["model"]), set(parent["ema"]))
+        for key in parent["ema"]:
+            self.assertTrue(torch.equal(calibrated["model"][key], parent["ema"][key]))
+        with self.assertRaisesRegex(ValueError, "requires both"):
+            export_checkpoint(parent, "rgb_calibrated", best, {})
+        with self.assertRaisesRegex(ValueError, "single-head policy"):
+            convert_expert_state(parent["ema"], "rgb_calibrated")
 
     def test_soup_averages_decoder_head_bn_floats_keeps_common_weights_and_integer_counter(self):
         state = {"net.encoder.weight": torch.tensor([9.0]),
@@ -118,18 +129,20 @@ class ExpertExportTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for policy in POLICIES:
-                run = export_policy_run(parent, policy, best, metadata, root, comet)
+                policy_best = ({**best, "threshold_expert0": .9, "threshold_expert1": .7}
+                               if policy == "rgb_calibrated" else best)
+                run = export_policy_run(parent, policy, policy_best, metadata, root, comet)
                 exported = torch.load(run / "best.pth", map_location="cpu", weights_only=False)
                 self.assertEqual(exported["posthoc"]["policy"], policy)
                 self.assertEqual(exported["posthoc"]["source_state"], "ema")
-                self.assertEqual(exported["best"], best)
+                self.assertEqual(exported["best"], policy_best)
                 self.assertEqual(exported["amp_dtype"], "bfloat16")
                 self.assertEqual(exported["model"]["net.encoder.weight"].item(), 9)
-                expected = {"rgb_hard": 2, "head0": 2, "head1": 6, "soup05": 4}[policy]
+                expected = {"rgb_hard": 2, "head0": 2, "head1": 6, "soup05": 4, "rgb_calibrated": 2}[policy]
                 self.assertEqual(exported["model"]["net.decoder.weight"].item(), expected)
-                self.assertEqual(exported["args"]["num_experts"], 2 if policy == "rgb_hard" else 1)
+                self.assertEqual(exported["args"]["num_experts"], 2 if policy in ("rgb_hard", "rgb_calibrated") else 1)
                 self.assertTrue(exported["args"]["encoder_normalization"])
-                self.assertEqual(json.loads((run / "best.json").read_text()), best)
+                self.assertEqual(json.loads((run / "best.json").read_text()), policy_best)
                 self.assertEqual(json.loads((run / "split.json").read_text()),
                                  {"manifest_sha256": "same-manifest", "val_rows": 2353})
                 self.assertEqual(json.loads((run / "comet.json").read_text()), comet)

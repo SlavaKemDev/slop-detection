@@ -24,6 +24,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aic.data import TestDataset
+from aic.engine import expert_mask_thresholds
 from aic.flops_check import LIMIT_GFLOPS, LIMIT_MS, strict_gflops
 from aic.model import build_model
 from aic.sources import make_source
@@ -43,6 +44,8 @@ class SelectedExpert(torch.nn.Module):
 @torch.no_grad()
 def benchmark(args, checkpoint):
     saved = checkpoint["args"]
+    best = checkpoint.get("best", {})
+    expert_thresholds = expert_mask_thresholds(best, saved.get("num_experts", 1))
     manifest_path = Path(args.index)
     manifest_hash = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
     if checkpoint.get("manifest_sha256") != manifest_hash:
@@ -77,7 +80,6 @@ def benchmark(args, checkpoint):
                            saved["size"], device) for expert in range(model.num_experts)]
     assert max(gflops) <= LIMIT_GFLOPS, f"selected branch exceeds 100 GFLOPs: {gflops}"
 
-    best = checkpoint.get("best", {})
     threshold, cls_threshold, min_area = (best.get("threshold", .5),
                                          best.get("cls_threshold", 0.), best.get("min_area", 0.))
     dataset = TestDataset(selected["img_path"].tolist(), make_source(args.data), size=saved["size"])
@@ -100,7 +102,10 @@ def benchmark(args, checkpoint):
         synchronize()
         marks.append(time.perf_counter())
         with torch.autocast(device_type=device, dtype=amp_dtype, enabled=device == "cuda"):
-            mask_logits, cls_logits = model(images)
+            if expert_thresholds is None:
+                mask_logits, cls_logits = model(images)
+            else:
+                mask_logits, cls_logits, router_logits = model(images, return_router=True)
         synchronize()
         marks.append(time.perf_counter())
         probabilities = torch.sigmoid(mask_logits.float()).cpu().numpy()[0, 0]
@@ -109,7 +114,8 @@ def benchmark(args, checkpoint):
         marks.append(time.perf_counter())
         h, w = sample["orig_h"], sample["orig_w"]
         probability = cv2.resize(probabilities, (w, h), interpolation=cv2.INTER_LINEAR)
-        mask = probability >= threshold
+        mask_threshold = threshold if expert_thresholds is None else expert_thresholds[int(router_logits.argmax(1).item())]
+        mask = probability >= mask_threshold
         if cls_probability < cls_threshold or mask.mean() < min_area:
             mask = np.zeros_like(mask)
         mask = mask.astype(np.uint8) * 255
@@ -172,6 +178,8 @@ def benchmark(args, checkpoint):
         "measurement": "Stage2 held-out RGB only; warm local file cache; CUDA synchronization at phase boundaries included. PNG verification excluded. Sampled calibration does not guarantee every input's deadline.",
         "samples": samples,
     }
+    if expert_thresholds is not None:
+        report["model"].update(threshold_expert0=expert_thresholds[0], threshold_expert1=expert_thresholds[1])
     output = Path(args.out)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")

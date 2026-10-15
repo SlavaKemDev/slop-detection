@@ -23,12 +23,12 @@ class TinyRouted(torch.nn.Module):
         self.heads = torch.nn.Parameter(torch.zeros(2))
         self.cls = torch.nn.Linear(3, 1)
 
-    def forward(self, images, expert_index=None):
+    def forward(self, images, expert_index=None, return_router=False):
         pooled = images.mean((2, 3))
         route_logits = self.router(pooled)
         routes = route_logits.argmax(1) if expert_index is None else expert_index
-        return (self.conv(images) + self.heads[routes][:, None, None, None],
-                self.cls(pooled))
+        outputs = (self.conv(images) + self.heads[routes][:, None, None, None], self.cls(pooled))
+        return (*outputs, route_logits) if return_router else outputs
 
 
 class BenchmarkSmokeTest(unittest.TestCase):
@@ -75,6 +75,35 @@ class BenchmarkSmokeTest(unittest.TestCase):
             manifest.write_text(manifest.read_text() + "\n")
             with self.assertRaisesRegex(ValueError, "exact fixed training manifest"):
                 benchmark(args, checkpoint)
+
+    def test_cpu_rgb_routes_apply_distinct_saved_thresholds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, value in (("dark.png", 0), ("bright.png", 255)):
+                Image.fromarray(np.full((7, 5, 3), value, np.uint8)).save(root / name)
+            manifest = root / "index.csv"
+            pd.DataFrame([dict(img_path=name, label=label, stage="stage2", split="val", group="heldout")
+                          for name, label in (("dark.png", 1), ("bright.png", 0))]).to_csv(manifest, index=False)
+            model = TinyRouted()
+            state = {key: torch.zeros_like(value) for key, value in model.state_dict().items()}
+            state["router.weight"][:, 0] = torch.tensor([-1., 1.])
+            checkpoint = dict(args=dict(encoder="fixture", decoder="unet", size=8, no_forensic_stem=True,
+                                       num_experts=2), model=state, ema=None,
+                              best=dict(threshold=.25, threshold_expert0=.25, threshold_expert1=.75,
+                                        cls_threshold=.2, min_area=0),
+                              manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest())
+            args = argparse.Namespace(checkpoint=root / "unused.pth", data=str(root), index=manifest,
+                                      out=root / "report.json", device="cpu")
+            with mock.patch("scripts.benchmark_final.build_model", return_value=TinyRouted()):
+                report = benchmark(args, checkpoint)
+            self.assertEqual([sample["predicted_area"] for sample in report["samples"]], [1., 0.])
+            self.assertEqual(report["model"]["threshold_expert0"], .25)
+            self.assertEqual(report["model"]["threshold_expert1"], .75)
+            self.assertIsNone(report["calibration"]["h100_80gb_full_p95_le50ms"])
+            with mock.patch("scripts.benchmark_final.build_model") as builder:
+                with self.assertRaisesRegex(ValueError, "Both"):
+                    benchmark(args, {**checkpoint, "best": {"threshold_expert0": .25}})
+                builder.assert_not_called()
 
 
 if __name__ == "__main__":

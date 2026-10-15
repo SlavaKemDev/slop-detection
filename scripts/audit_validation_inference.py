@@ -34,6 +34,8 @@ AIC_REPLAY_TOLERANCE = 0.002
 def audit_cases(model, dataset, val, device, best, out, *, num_workers=0,
                 amp_dtype=torch.float16, channels_last=False):
     """Stop after inference defaults agree with the saved validation score."""
+    if {"threshold_expert0", "threshold_expert1"}.intersection(best):
+        raise ValueError("Unsupported expert thresholds in scalar baseline audit")
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     old_deterministic = torch.backends.cudnn.deterministic
@@ -105,6 +107,8 @@ def main():
         raise FileExistsError("Use an empty output directory; audit results will not be overwritten")
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     saved, best = checkpoint["args"], checkpoint["best"]
+    if {"threshold_expert0", "threshold_expert1"}.intersection(best):
+        raise ValueError("Unsupported expert thresholds in scalar baseline audit")
     if (saved.get("num_experts", 1) != 1 or not checkpoint.get("ema")
             or not saved.get("prepared_index") or not saved.get("native_val") or saved.get("limit_val")):
         raise ValueError("Expected the untruncated single-head baseline EMA with native fixed validation")

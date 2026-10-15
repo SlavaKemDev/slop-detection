@@ -20,6 +20,7 @@ from torch.utils.data import DataLoader
 from tqdm.auto import tqdm as _tqdm
 
 from .data import TestDataset
+from .engine import expert_mask_thresholds
 from .model import build_model
 from .sources import make_source
 
@@ -59,13 +60,14 @@ def main() -> None:
     ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     saved = ckpt["args"]
     best = ckpt.get("best", {})
+    expert_thresholds = expert_mask_thresholds(best, saved.get("num_experts", 1), args.threshold)
 
     # Пороги по умолчанию — подобранные на валидации
     threshold = args.threshold if args.threshold is not None else best.get("threshold", 0.5)
     cls_threshold = (args.cls_threshold if args.cls_threshold is not None
                      else best.get("cls_threshold", 0.0))
     min_area = args.min_area if args.min_area is not None else best.get("min_area", 0.0)
-    print(f"пороги: маска={threshold} cls={cls_threshold} min_area={min_area}", flush=True)
+    print(f"пороги: маска={expert_thresholds or threshold} cls={cls_threshold} min_area={min_area}", flush=True)
 
     model = build_model(
         encoder=saved["encoder"], decoder=saved["decoder"],
@@ -105,9 +107,14 @@ def main() -> None:
             images = images.to(memory_format=torch.channels_last)
         with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype,
                             enabled=device == "cuda"):
-            mask_logits, cls_logits = model(images)
+            if expert_thresholds is None:
+                mask_logits, cls_logits = model(images)
+            else:
+                mask_logits, cls_logits, router_logits = model(images, return_router=True)
         probs = torch.sigmoid(mask_logits.float()).cpu().numpy()[:, 0]
         cls_probs = torch.sigmoid(cls_logits.float().flatten()).cpu().numpy()
+        if expert_thresholds is not None:
+            routes = router_logits.argmax(1).cpu().numpy()
 
         for i in range(probs.shape[0]):
             h, w = int(batch["orig_h"][i]), int(batch["orig_w"][i])
@@ -115,7 +122,8 @@ def main() -> None:
             # рабочем разрешении и увеличивать готовую маску — значит получить
             # ступенчатую границу и потерять доли Dice
             prob_full = cv2.resize(probs[i], (w, h), interpolation=cv2.INTER_LINEAR)
-            m = prob_full >= threshold
+            mask_threshold = threshold if expert_thresholds is None else expert_thresholds[int(routes[i])]
+            m = prob_full >= mask_threshold
             # Кадр признан чистым либо пятно слишком мало — отдаём пустую маску
             if cls_probs[i] < cls_threshold or m.mean() < min_area:
                 m = np.zeros_like(m)

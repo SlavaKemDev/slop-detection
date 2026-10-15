@@ -32,7 +32,7 @@ for model in b4-768-moe b4-768-moe-warm; do
   run "$model-posthoc" bash scripts/run_comet.sh scripts/evaluate_final_experts.py \
     --checkpoint "$run_dir/$model/best.pth" --index /workspace/final-data/index.csv \
     --data /workspace/final-data --out "$comparison" --baseline-result "$run_dir/b4-768-single/best.json" --export-all
-  for policy in rgb_hard head0 head1 soup05; do
+  for policy in rgb_hard head0 head1 soup05 rgb_calibrated; do
     run "$model-$policy-submission" bash scripts/prepare_final_submission.sh "$comparison/$policy" "$model-$policy"
   done
 done

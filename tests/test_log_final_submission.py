@@ -42,6 +42,13 @@ class SubmissionLoggingTest(unittest.TestCase):
                 experiment.set_name.assert_not_called()
                 self.assertEqual(experiment.log_asset.call_count, 2)
                 self.assertEqual(json.loads(Path(str(submission) + ".comet.json").read_text()), result)
+                calibrated = torch.load(root / "best.pth", map_location="cpu", weights_only=False)
+                calibrated["args"]["num_experts"] = 2
+                calibrated["best"].update(threshold_expert0=.7, threshold_expert1=.9)
+                torch.save(calibrated, root / "best.pth")
+                metadata = log_submission(root, submission, validation)
+                self.assertEqual((metadata["threshold_expert0"], metadata["threshold_expert1"]), (.7, .9))
+                self.assertTrue(all(type(metadata[key]) is float for key in ("threshold_expert0", "threshold_expert1")))
                 for flag in ("coverage_and_order_verified", "png_mode_and_binary_verified", "native_sizes_verified"):
                     with self.subTest(flag=flag):
                         constructor.reset_mock()

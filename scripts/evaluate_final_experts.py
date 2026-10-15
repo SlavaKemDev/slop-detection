@@ -1,4 +1,4 @@
-"""Compare hard RGB routing, each head and a 0.5 decoder soup on fixed stage2 validation.
+"""Compare scalar/calibrated RGB routing, each head and a soup on fixed stage2 validation.
 
 Run after committing/pushing, on the agreed server with Comet variables already
 loaded by the launching process. No training, test access or .env reading.
@@ -20,16 +20,17 @@ from torch.utils.data import DataLoader
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aic.data import DatasetConfig, ManipulationDataset
-from aic.engine import collect_val_stats, seed_worker, set_seed, tune_thresholds
+from aic.engine import (collect_val_stats, expert_mask_thresholds, seed_worker, set_seed,
+                        tune_expert_thresholds, tune_thresholds)
 from aic.model import build_model
 from aic.sources import make_source
 
-POLICIES = ("rgb_hard", "head0", "head1", "soup05")
+POLICIES = ("rgb_hard", "head0", "head1", "soup05", "rgb_calibrated")
 
 
 def convert_expert_state(state: dict, policy: str) -> dict:
     """Remove routing; retain the shared encoder/classifier and one decoder/head."""
-    if policy not in POLICIES[1:]:
+    if policy not in ("head0", "head1", "soup05"):
         raise ValueError(f"Unknown single-head policy: {policy}")
     converted = {}
     for key, value in state.items():
@@ -57,11 +58,14 @@ def export_checkpoint(parent: dict, policy: str, best: dict, metadata: dict) -> 
     """Predict-compatible deployment weights; optimizer state belongs to the parent."""
     source = "ema" if parent.get("ema") else "model"
     state = parent[source]
-    if policy != "rgb_hard":
+    routed = policy in ("rgb_hard", "rgb_calibrated")
+    if policy == "rgb_calibrated" and expert_mask_thresholds(best, 2) is None:
+        raise ValueError("Calibrated policy requires both expert mask thresholds")
+    if not routed:
         state = convert_expert_state(state, policy)
     return {
         "epoch": parent["epoch"], "model": state, "ema": None,
-        "args": {**parent["args"], "num_experts": 2 if policy == "rgb_hard" else 1},
+        "args": {**parent["args"], "num_experts": 2 if routed else 1},
         "best": best, "manifest_sha256": parent["manifest_sha256"],
         "amp_dtype": parent.get("amp_dtype", "float16"),
         "posthoc": {**metadata, "policy": policy, "source_state": source,
@@ -123,7 +127,7 @@ def main() -> None:
     parser.add_argument("--baseline-result", type=Path,
                         help="single-model best.json with adjacent split.json from the same manifest")
     parser.add_argument("--export-all", action="store_true",
-                        help="export all four evaluated policies into separate predict-compatible run directories")
+                        help="export all five evaluated policies into separate predict-compatible run directories")
     args = parser.parse_args()
     if not os.environ.get("COMET_API_KEY") or not os.environ.get("COMET_WORKSPACE"):
         raise RuntimeError("COMET_API_KEY and COMET_WORKSPACE must be loaded by the server launcher")
@@ -177,25 +181,40 @@ def main() -> None:
                                "amp_dtype": checkpoint.get("amp_dtype", "float16"), "export_all": args.export_all})
     if baseline is not None:
         experiment.log_metric("baseline/aic", baseline["aic"])
-    results = []
+    results, hard_stats, hard_routes = [], None, None
+    shared_gates = dict(cls_thresholds=np.array([0, .1, .2, .3, .4, .5, .6, .7, .8, .9, .95, .98, .99]),
+                        min_areas=np.array([0.0, 0.0001, 0.0005]))
     try:
         for step, policy in enumerate(POLICIES):
             started = time.monotonic()
-            candidate = export_checkpoint(checkpoint, policy, {}, metadata)
-            model = build_model(encoder=saved["encoder"], decoder=saved["decoder"],
-                                encoder_weights=None, use_forensic_stem=not saved["no_forensic_stem"],
-                                num_experts=candidate["args"]["num_experts"],
-                                encoder_normalization=saved.get("encoder_normalization", False))
-            model.load_state_dict(candidate["model"])
-            model = model.to(device)
-            if saved.get("channels_last"):
-                model = model.to(memory_format=torch.channels_last)
-            stats = collect_val_stats(model, loader, device, np.round(np.arange(0.05, 0.96, 0.05), 3),
-                                      amp_dtype, desc=policy, kind=val["kind"].to_numpy(),
-                                      channels_last=saved.get("channels_last", False), native_masks=True)
-            best = tune_thresholds(stats, neg_kinds=None,
-                                   cls_thresholds=np.array([0, .1, .2, .3, .4, .5, .6, .7, .8, .9, .95, .98, .99]),
-                                   min_areas=np.array([0.0, 0.0001, 0.0005]))
+            if policy == "rgb_calibrated":
+                stats = hard_stats
+                best = tune_expert_thresholds(stats, hard_routes, **shared_gates)
+            else:
+                candidate = export_checkpoint(checkpoint, policy, {}, metadata)
+                model = build_model(encoder=saved["encoder"], decoder=saved["decoder"],
+                                    encoder_weights=None, use_forensic_stem=not saved["no_forensic_stem"],
+                                    num_experts=candidate["args"]["num_experts"],
+                                    encoder_normalization=saved.get("encoder_normalization", False))
+                model.load_state_dict(candidate["model"])
+                model = model.to(device)
+                if saved.get("channels_last"):
+                    model = model.to(memory_format=torch.channels_last)
+                captured, hook = [], None
+                if policy == "rgb_hard":
+                    hook = model.router.register_forward_hook(
+                        lambda module, inputs, output: captured.append(output.detach().argmax(1).cpu().numpy()))
+                try:
+                    stats = collect_val_stats(model, loader, device, np.round(np.arange(0.05, 0.96, 0.05), 3),
+                                              amp_dtype, desc=policy, kind=val["kind"].to_numpy(),
+                                              channels_last=saved.get("channels_last", False), native_masks=True)
+                finally:
+                    if hook is not None:
+                        hook.remove()
+                if policy == "rgb_hard":
+                    hard_stats, hard_routes = stats, np.concatenate(captured)
+                best = tune_thresholds(stats, neg_kinds=None, **shared_gates)
+                del model, candidate
             record = {"policy": policy, **best, **stats.extra, "seconds": round(time.monotonic() - started, 1)}
             results.append(record)
             experiment.log_metrics({f"{policy}/{k}": v for k, v in record.items() if k != "policy"}, step=step)
@@ -203,7 +222,7 @@ def main() -> None:
                 export_policy_run(checkpoint, policy, {**best, **stats.extra}, metadata, args.out,
                                   {"url": experiment.url, "key": experiment.get_key()})
             print(json.dumps(record), flush=True)
-            del model, candidate, stats
+            del stats
             if device == "cuda":
                 torch.cuda.empty_cache()
         winner = select_winner(results, baseline)

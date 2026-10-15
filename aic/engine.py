@@ -12,7 +12,7 @@ import math
 import os
 import random
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import torch
@@ -280,6 +280,49 @@ def tune_thresholds(
                         "cls_threshold": float(ct),
                         "min_area": float(ma),
                     }
+    return best
+
+
+def expert_mask_thresholds(best: dict, num_experts: int,
+                           override: float | None = None) -> tuple[float, float] | None:
+    """Read a frozen two-expert policy; a scalar override cannot replace it."""
+    keys = ("threshold_expert0", "threshold_expert1")
+    present = [key in best for key in keys]
+    if not any(present):
+        return None
+    if not all(present):
+        raise ValueError("Both threshold_expert0 and threshold_expert1 are required")
+    if num_experts != 2:
+        raise ValueError("Expert mask thresholds require num_experts=2")
+    if override is not None:
+        raise ValueError("A scalar threshold override cannot replace expert mask thresholds")
+    values = [best[key] for key in keys]
+    if any(isinstance(value, (bool, np.bool_))
+           or not isinstance(value, (int, float, np.integer, np.floating))
+           or not 0 <= value <= 1 or not math.isfinite(value) for value in values):
+        raise ValueError("Expert mask thresholds must be finite numbers in [0, 1]")
+    return float(values[0]), float(values[1])
+
+
+def tune_expert_thresholds(stats: ValStats, routes: np.ndarray,
+                           cls_thresholds: np.ndarray | None = None,
+                           min_areas: np.ndarray | None = None) -> dict:
+    """Tune two mask thresholds using predicted RGB routes and shared gates."""
+    routes = np.asarray(routes)
+    if (routes.shape != (len(stats.label),)
+            or not np.issubdtype(routes.dtype, np.integer)
+            or not np.isin(routes, (0, 1)).all()):
+        raise ValueError("routes must have shape (n_images,) with integer RGB predictions 0 or 1")
+    best = {"aic": -1.0}
+    for i, threshold0 in enumerate(stats.thresholds):
+        for j, threshold1 in enumerate(stats.thresholds):
+            selected = replace(stats, thresholds=np.array([threshold0]),
+                dice=np.where(routes == 0, stats.dice[:, i], stats.dice[:, j])[:, None],
+                area=np.where(routes == 0, stats.area[:, i], stats.area[:, j])[:, None])
+            candidate = tune_thresholds(selected, cls_thresholds, min_areas, neg_kinds=None)
+            if candidate["aic"] > best["aic"]:
+                best = {**candidate, "threshold_expert0": float(threshold0),
+                        "threshold_expert1": float(threshold1)}
     return best
 
 

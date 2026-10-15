@@ -13,15 +13,16 @@ import torch
 
 PROJECT = Path(__file__).resolve().parents[1]
 FIXED = '2cda35ff539da10f9ef57c195f7ed0e5d2679105117c504d65904634d82ff329'
-NAMES = ('maxvit-576-fusion-posdice-warm-control', 'maxvit-576-fusion-posdice-warm-v5-core')
+NAMES = ('maxvit-576-fusion-posdice-warm-control', 'maxvit-576-fusion-posdice-warm-v5-core',
+         'maxvit-576-fusion-posdice-warm-moe')
 
 
-class MaxvitLossPairTest(unittest.TestCase):
+class MaxvitFollowupsTest(unittest.TestCase):
     def fixture(self, root):
         scripts, binary = root / 'scripts', root / 'bin'
         scripts.mkdir()
         binary.mkdir()
-        shutil.copyfile(PROJECT / 'scripts/train_final_maxvit_loss_pair.sh', scripts / 'train_final_maxvit_loss_pair.sh')
+        shutil.copyfile(PROJECT / 'scripts/train_final_maxvit_followups.sh', scripts / 'train_final_maxvit_followups.sh')
         # Real inline guards execute, with only a tiny synthetic manifest's SHA mocked.
         (scripts / 'guard.py').write_text(
             'import hashlib,sys,types\noriginal=hashlib.sha256\n'
@@ -40,7 +41,7 @@ class MaxvitLossPairTest(unittest.TestCase):
             'calls.append(args)\nlog.write_text(json.dumps(calls))\n'
             'events=Path(os.environ["EVENTS_FILE"])\nsequence=json.loads(events.read_text()) if events.exists() else []\n'
             'sequence.append("train:"+args[args.index("--comet-name")+1])\nevents.write_text(json.dumps(sequence))\n'
-            'if os.environ.get("FAIL_CONTROL")=="1":sys.exit(37)\n'
+            'if os.environ.get("FAIL_RUN_NAME")==args[args.index("--comet-name")+1]:sys.exit(37)\n'
             'parent=Path(args[args.index("--init-from")+1])\n'
             'out=Path(args[args.index("--out")+1])\nout.mkdir(parents=True)\n'
             '(out/"initial.json").write_text(json.dumps(dict(parent_checkpoint_sha256=hashlib.sha256(parent.read_bytes()).hexdigest(),source_state="ema",parent_epoch=14)))\n'
@@ -54,7 +55,7 @@ class MaxvitLossPairTest(unittest.TestCase):
             'assert [r["epoch"] for r in json.loads((run/"history.json").read_text())]==list(range(1,7))\n'
             'events=Path(os.environ["EVENTS_FILE"])\nsequence=json.loads(events.read_text())\n'
             'sequence.append("prepare:"+name)\nevents.write_text(json.dumps(sequence))\n'
-            'if os.environ.get("FAIL_PREPARE_CONTROL")=="1":sys.exit(41)\n'
+            'if os.environ.get("FAIL_PREPARE_NAME")==name:sys.exit(41)\n'
             'output=Path(os.environ["FINAL_SUBMISSION_DIR"])/name\noutput.parent.mkdir(exist_ok=True)\noutput.mkdir()\n'
             'for suffix in (".zip",".validation.json",".zip.comet.json",".predict.log",".comet.log"):\n'
             ' Path(str(output)+suffix).write_text("synthetic submission fixture; no RGB/inference")\n')
@@ -78,32 +79,36 @@ class MaxvitLossPairTest(unittest.TestCase):
         return environment, parent
 
     def launch(self, root, environment):
-        return subprocess.run(['bash','scripts/train_final_maxvit_loss_pair.sh'], cwd=root,
+        return subprocess.run(['bash','scripts/train_final_maxvit_followups.sh'], cwd=root,
             env=environment, capture_output=True, text=True, timeout=40)
 
-    def test_pair_has_same_parent_and_arguments_except_loss_flag_and_output_names(self):
+    def test_three_runs_have_same_parent_and_control_is_shared_by_loss_and_moe_comparisons(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
             environment,parent=self.fixture(root)
             digest=hashlib.sha256(parent.read_bytes()).hexdigest()
             result=self.launch(root,environment)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-            control,variant=json.loads((root/'calls.json').read_text())
+            control,variant,moe=json.loads((root/'calls.json').read_text())
             self.assertNotIn('--v5-core-loss',control)
             self.assertIn('--v5-core-loss',variant)
-            def shared(args):
+            self.assertNotIn('--v5-core-loss',moe)
+            self.assertNotIn('--router-weight',moe)  # Existing RGB-family training default.
+            def shared(args, without_experts=False):
                 args=args.copy()
-                for key in ('--out','--comet-name'):
+                for key in ('--out','--comet-name') + (('--num-experts',) if without_experts else ()):
                     i=args.index(key);del args[i:i+2]
                 if '--v5-core-loss' in args:args.remove('--v5-core-loss')
                 return args
             self.assertEqual(shared(control),shared(variant))
+            self.assertEqual(shared(control,True),shared(moe,True))
             expected={'--epochs':'6','--epoch-samples':'16000','--lr':'0.00003','--encoder-lr-scale':'1',
                 '--ema-decay':'0.99','--batch-size':'8','--num-workers':'6','--size':'576',
                 '--stage2-fraction':'0.75','--neg-fraction':'0.3','--stage2-aug-preset':'lightfreq',
-                '--aug-preset':'base','--encoder-weights':'none','--num-experts':'1'}
-            for args,name in zip((control,variant),NAMES):
+                '--aug-preset':'base','--encoder-weights':'none'}
+            for args,name in zip((control,variant,moe),NAMES):
                 for key,value in expected.items():self.assertEqual(args[args.index(key)+1],value)
+                self.assertEqual(args[args.index('--num-experts')+1], '2' if name==NAMES[2] else '1')
                 for key in ('--init-from-ema','--positive-only-dice','--forensic-fusion','--encoder-normalization','--native-val','--prepared-index'):
                     self.assertIn(key,args)
                 self.assertEqual(args[args.index('--init-from')+1],str(parent))
@@ -111,21 +116,21 @@ class MaxvitLossPairTest(unittest.TestCase):
                 self.assertEqual(json.loads((root/'runs'/name/'initial.json').read_text())['parent_checkpoint_sha256'],digest)
             self.assertEqual(hashlib.sha256(parent.read_bytes()).hexdigest(),digest)
             self.assertEqual(json.loads((root/'events.json').read_text()),
-                ['train:'+NAMES[0], 'prepare:'+NAMES[0], 'train:'+NAMES[1], 'prepare:'+NAMES[1]])
+                [action+':'+name for name in NAMES for action in ('train','prepare')])
             for name in NAMES:
                 for suffix in ('','.zip','.validation.json','.zip.comet.json','.predict.log','.comet.log'):
                     self.assertTrue((root/'submissions'/(name+suffix)).exists())
             self.assertNotEqual(self.launch(root,environment).returncode,0)
-            self.assertEqual(len(json.loads((root/'calls.json').read_text())),2)
+            self.assertEqual(len(json.loads((root/'calls.json').read_text())),3)
 
-    def test_either_existing_output_prevents_both_runs(self):
+    def test_any_existing_output_prevents_all_three_runs(self):
         for name in NAMES:
             with tempfile.TemporaryDirectory() as directory:
                 root=Path(directory);environment,_=self.fixture(root)
                 (root/'runs'/name).mkdir()
                 result=self.launch(root,environment)
                 self.assertNotEqual(result.returncode,0)
-                self.assertIn('Preserve both',result.stderr)
+                self.assertIn('Preserve all',result.stderr)
                 self.assertFalse((root/'calls.json').exists())
 
     def test_incomplete_parent_wrong_manifest_or_nonema_prevents_training(self):
@@ -142,7 +147,7 @@ class MaxvitLossPairTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode,0)
                 self.assertFalse((root/'calls.json').exists())
 
-    def test_all_submission_paths_for_both_children_are_preserved_before_any_training(self):
+    def test_all_submission_paths_for_three_children_are_preserved_before_any_training(self):
         for name in NAMES:
             for suffix in ('','.zip','.validation.json','.zip.comet.json','.predict.log','.comet.log'):
                 with self.subTest(name=name,suffix=suffix), tempfile.TemporaryDirectory() as directory:
@@ -154,29 +159,34 @@ class MaxvitLossPairTest(unittest.TestCase):
                     before={str(p.relative_to(root)):p.read_bytes() for p in root.rglob('*') if p.is_file()}
                     result=self.launch(root,environment)
                     self.assertNotEqual(result.returncode,0)
-                    self.assertIn('Preserve existing loss-pair submission',result.stderr)
+                    self.assertIn('Preserve existing follow-up submission',result.stderr)
                     self.assertFalse((root/'calls.json').exists())
                     self.assertEqual(before,{str(p.relative_to(root)):p.read_bytes() for p in root.rglob('*') if p.is_file()})
 
-    def test_control_failure_or_parent_mutation_stops_variant(self):
-        for failure in ('FAIL_CONTROL','MUTATE_PARENT'):
+    def test_training_failure_or_parent_mutation_stops_all_later_runs(self):
+        for failure,value,failed_index in (('FAIL_RUN_NAME',NAMES[0],0),('FAIL_RUN_NAME',NAMES[1],1),
+                                           ('MUTATE_PARENT','1',0)):
             with tempfile.TemporaryDirectory() as directory:
                 root=Path(directory);environment,_=self.fixture(root)
-                result=self.launch(root,{**environment,failure:'1'})
+                result=self.launch(root,{**environment,failure:value})
                 self.assertNotEqual(result.returncode,0)
-                if failure=='FAIL_CONTROL':self.assertEqual(result.returncode,37)
-                self.assertEqual(len(json.loads((root/'calls.json').read_text())),1)
-                self.assertFalse((root/'runs'/NAMES[1]).exists())
-                self.assertEqual(json.loads((root/'events.json').read_text()),['train:'+NAMES[0]])
+                if failure=='FAIL_RUN_NAME':self.assertEqual(result.returncode,37)
+                self.assertEqual(len(json.loads((root/'calls.json').read_text())),failed_index+1)
+                for name in NAMES[failed_index+1:]:self.assertFalse((root/'runs'/name).exists())
+                self.assertEqual(json.loads((root/'events.json').read_text()),
+                    [action+':'+name for name in NAMES[:failed_index] for action in ('train','prepare')]
+                    + ['train:'+NAMES[failed_index]])
 
-    def test_prepare_failure_stops_before_variant_training(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root=Path(directory);environment,_=self.fixture(root)
-            result=self.launch(root,{**environment,'FAIL_PREPARE_CONTROL':'1'})
-            self.assertEqual(result.returncode,41,result.stdout+result.stderr)
-            self.assertEqual(len(json.loads((root/'calls.json').read_text())),1)
-            self.assertEqual(json.loads((root/'events.json').read_text()),['train:'+NAMES[0],'prepare:'+NAMES[0]])
-            self.assertFalse((root/'runs'/NAMES[1]).exists())
+    def test_prepare_failure_stops_before_the_next_training(self):
+        for failed_index in (0,1):
+            with tempfile.TemporaryDirectory() as directory:
+                root=Path(directory);environment,_=self.fixture(root)
+                result=self.launch(root,{**environment,'FAIL_PREPARE_NAME':NAMES[failed_index]})
+                self.assertEqual(result.returncode,41,result.stdout+result.stderr)
+                self.assertEqual(len(json.loads((root/'calls.json').read_text())),failed_index+1)
+                self.assertEqual(json.loads((root/'events.json').read_text()),
+                    [action+':'+name for name in NAMES[:failed_index+1] for action in ('train','prepare')])
+                for name in NAMES[failed_index+1:]:self.assertFalse((root/'runs'/name).exists())
 
 
 if __name__=='__main__':

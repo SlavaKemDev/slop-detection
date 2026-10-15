@@ -1,30 +1,36 @@
-# Контролируемая warm-пара: текущий loss и v5 core loss
+# Matched warm follow-ups: контроль, v5 core loss и family MoE2
 
-Подготовлен один loss-only эксперимент от **одного и того же завершённого
-16-epoch `maxvit-576-fusion-posdice/best.pth` EMA**. Реальных результатов пары
-на момент подготовки нет. Старые stage1-trained веса не используются;
+Подготовлены три запуска от **одного и того же завершённого
+16-epoch `maxvit-576-fusion-posdice/best.pth` EMA**. Реальных результатов этих
+follow-ups на момент подготовки нет. Один single-head контроль используется
+для двух сравнений: loss и family MoE2, без повторного обучения второго
+одинакового контроля. Старые stage1-trained веса не используются;
 переносится фиксированная идея loss из исторического рецепта.
 
-Оба запуска: MaxViT-T, native-validation, input576, slim UNet
+Все три запуска: MaxViT-T, native-validation, input576, slim UNet
 `(64,32,16,8,8)`, encoder normalization и отдельная forensic fusion,
-`positive_only_dice=True`, один segmentation head. Свежий AdamW и scheduler
+`positive_only_dice=True`. Свежий AdamW и scheduler
 на **6 × 16 000** sampled rows в каждом запуске, batch8/workers6, seed42,
 LR **3e-5** всех параметров (`encoder_lr_scale=1`), EMA0.99,
 stage2 fraction0.75 / negative fraction0.3, base-аугментации stage1 и
-lightfreq stage2. По сравнению с parent это одинаковый для обоих новых run
-warm-режим; причинное сравнение делается между двумя children.
+lightfreq stage2. По сравнению с parent это одинаковый для трёх новых run
+warm-режим; сравниваются соответствующие children с одним общим контролем.
 
-`bash scripts/train_final_maxvit_loss_pair.sh` последовательно запускает:
+`bash scripts/train_final_maxvit_followups.sh` последовательно запускает:
 
 - `maxvit-576-fusion-posdice-warm-control` — текущий positive-only Dice loss;
-- `maxvit-576-fusion-posdice-warm-v5-core` — тот же CLI плюс `--v5-core-loss`.
+- `maxvit-576-fusion-posdice-warm-v5-core` — тот же single-head CLI плюс `--v5-core-loss`;
+- `maxvit-576-fusion-posdice-warm-moe` — исходный BCE + positive-only Dice без v5 bundle,
+  `num_experts=2` вместо 1, RGB family router и его существующий CE weight0.2.
 
-Comet project — `aiijc26-slava-stage2-eda-moe`. Различаются только loss flag,
-имена run и output. Веса encoder не скачиваются: модель создаётся с
+Comet project — `aiijc26-slava-stage2-eda-moe`. В loss-паре различаются только
+loss flag, имена run и output. MoE отличается от контроля архитектурой двух
+экспертов и router CE; его `v5_core_loss=False`, поэтому изменения loss и MoE
+не смешиваются. Остальные training flags общие. Веса encoder не скачиваются: модель создаётся с
 `encoder_weights=none`, затем штатный `--init-from-ema` переносит parent EMA
 и проверяет zero-step native stage2 validation на сохранённых parent gates.
 
-## Что именно сравнивается
+## Loss-пара: что именно сравнивается
 
 Для каждого изображения `p = sigmoid(mask_logits)`, `y` — GT после train
 аугментаций. `P = {sum(y)>0}`, `N = {label<0.5}`. `BCE_P` — среднее
@@ -55,8 +61,8 @@ Focal выключен, BCE/Dice/classification coefficients — 1/1/0.5.
 
 ## Guard и неизменность validation
 
-До старта любого child launcher проверяет отсутствие **обоих** output и всех
-submission paths обоих run: directory, ZIP, validation JSON, ZIP Comet sidecar,
+До старта любого child launcher проверяет отсутствие **всех трёх** output и всех
+submission paths трёх run: directory, ZIP, validation JSON, ZIP Comet sidecar,
 predict/Comet logs в `FINAL_SUBMISSION_DIR` (default `/workspace/submissions`),
 завершённую историю parent1..16 и соответствие его best checkpoint лучшей
 эпохе, EMA, архитектуру/нормализацию/fusion/ширины и отсутствие ROI/posthoc/
@@ -66,21 +72,25 @@ v5-core parent. Parent и фактический index должны иметь f
 
 SHA256 parent фиксируется один раз и проверяется перед и после каждого
 child; trainer `initial.json` обязан подтвердить этот SHA и `source_state=ema`,
-а child history — все эпохи1..6. Сбой control или изменение parent прерывает
-пару до variant. Существующие результаты сохраняются, автоматического
-resume/перезапуска этой парой нет.
+а child history — все эпохи1..6. Сбой любого шага или изменение parent
+прерывает оставшиеся follow-ups. Существующие результаты сохраняются,
+автоматического resume/перезапуска этим launcher нет.
 
 После completed-child guard вызывается существующий
 `prepare_final_submission.sh` на сохранённом best checkpoint до старта
 следующего child: **train control → prepare control → train variant → prepare
-variant**. Он делает frozen test inference, format/native-size validation и
-логирование ZIP в тот же Comet run. Tail-калибровка в эту пару не добавлена.
+variant → train MoE → prepare MoE**. Он делает frozen test inference,
+format/native-size validation и логирование ZIP в тот же Comet run.
+Tail-калибровка в эти follow-ups не добавлена.
 Ошибка обучения, provenance guard или подготовки submission останавливает
 дальнейшие шаги и сохраняет уже созданные артефакты.
 
-Split, sampler, архитектура и inference policy общие. Выбор checkpoint и
+Split и sampler общие; архитектура и inference policy одинаковы внутри
+single-head loss-пары. MoE на validation/inference выбирает эксперта только
+из RGB через router; GT/source не требуются как inference input.
+Выбор checkpoint и
 глобальных порогов остаётся на прежней stage2 validation; повторный выбор на
 том же holdout сохраняет риск selection optimism. Test не используется для
 обоснования loss или параметров. Для каждого завершённого run создаётся один
-ZIP по его best VAL checkpoint. Проверка аппаратного времени в эту пару
+ZIP по его best VAL checkpoint. Проверка аппаратного времени в этот launcher
 не добавлена.

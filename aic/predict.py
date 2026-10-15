@@ -147,7 +147,7 @@ def main() -> None:
 
             rel = rows[idx]
             name = Path(rel).stem + "_pred.png"
-            Image.fromarray(mask).save(pred_dir / name, optimize=True)
+            Image.fromarray(mask).save(pred_dir / name, compress_level=1)
             sub_rows.append({"img_path": rel, "prediction_path": f"predictions/{name}"})
             idx += 1
 

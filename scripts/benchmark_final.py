@@ -142,7 +142,7 @@ def benchmark(args, checkpoint):
             mask = np.zeros_like(mask)
         mask = mask.astype(np.uint8) * 255
         marks.append(time.perf_counter())
-        Image.fromarray(mask).save(png_path, optimize=True)
+        Image.fromarray(mask).save(png_path, compress_level=1)
         marks.append(time.perf_counter())
         # Verification is outside measured inference, as in submission checks.
         with Image.open(png_path) as png:

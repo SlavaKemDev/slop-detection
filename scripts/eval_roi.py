@@ -8,6 +8,7 @@ Policies (all thresholds swept on this val, like train-time tuning):
   roi_gateX   pixels inside B crops thresholded at mask_t, the rest of A's map at mask_t_out
               (1.01 = A ignored outside the crops); frame kept if gate X >= cls_t, X in A / B / AB
   *_safe      the frame gate may drop at most 2% of val positives (robustness option)
+  *_nogate    no frame gate (cls_t = 0)
 The JSON keeps the pipeline config; aic.predict_roi reads it. Per-image counts go to <out>.npz.
 """
 import argparse
@@ -101,10 +102,11 @@ summary = {"config": {"a": args.a, "b": args.b, "sizes": [SA] + [c[1] for c in c
            "gflops": {"A": round(FA, 4), "total": round(total, 4)}}
 gates = (("A_only", dice_a, fa_a, R["ca"]), ("roi_gateA", dice_roi, fa_roi, R["ca"]),
          ("roi_gateB", dice_roi, fa_roi, R["cb"]), ("roi_gateAB", dice_roi, fa_roi, np.maximum(R["ca"], R["cb"])))
-for suffix, min_pass in (("", 0.0), ("_safe", 0.98)):
+# "_nogate": no frame-level cls gate at all (cls_t = 0); on the server the gate was neutral (+0.003 without)
+for suffix, min_pass, cls_grid in (("", 0.0, CLS_T), ("_safe", 0.98, CLS_T), ("_nogate", 0.0, [0.0])):
     for name, dice, fa, gate in gates:
         best = None
-        for ct in CLS_T:
+        for ct in cls_grid:
             keep = gate >= ct
             if keep[pos].mean() < min_pass:
                 continue

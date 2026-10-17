@@ -39,6 +39,9 @@ p.add_argument("--fuse", default="replace", choices=["replace", "max", "mean"])
 p.add_argument("--out", required=True)
 p.add_argument("--oracle", action="store_true",
                help="diagnostic upper bound: first crop centred on the GT bbox of positives")
+p.add_argument("--val-csv", default=None,
+               help="other eval rows (img_path, mask_path, label, stage, area_frac, source), e.g. generated "
+                    "genval edits; default: the team stage2 val split")
 args = p.parse_args()
 
 A, SA, FA, sa = load_segmenter(args.a)
@@ -54,7 +57,7 @@ INTERP = encoder_preprocessing(sa["encoder"])["interpolation"]
 print(f"A {SA}px + B {[c[1] for c in crops]} = {total:.3f} strict GFLOPs, select={args.select} fuse={args.fuse}"
       f" oracle={args.oracle}", flush=True)
 
-val = pd.read_csv(W / "runs_omp/logs/s2_light2_lr1e4/val_split.csv")
+val = pd.read_csv(args.val_csv or W / "runs_omp/logs/s2_light2_lr1e4/val_split.csv")
 val = val[val["stage"] == "stage2"].reset_index(drop=True)
 root = W / "data_stage2"
 keys = ("tp_a", "p_a", "tp_in", "p_in", "tp_out", "p_out", "g", "hw", "ca", "cb", "pos", "area", "source")

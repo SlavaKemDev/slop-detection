@@ -23,13 +23,23 @@ import pandas as pd
 
 W = Path(os.environ.get("AIC_ROOT", "/scratch/ws/aaturevich-aic"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from aic.data import encoder_preprocessing  # noqa: E402
+from aic.data import encoder_preprocessing, recompress  # noqa: E402
 from aic.roi import GraphedSegmenter, load_segmenter, roi_predict  # noqa: E402
 
 T_IN = np.round(np.arange(0.30, 0.86, 0.05), 2)
 T_OUT = np.append(T_IN, 1.01)
 CLS_T = np.round(np.concatenate([[0.0], np.arange(0.05, 0.96, 0.05)]), 2)
 BUCKETS = [("lt_1pct", 0, .01), ("1_3pct", .01, .03), ("3_8pct", .03, .08), ("ge_8pct", .08, 1.1)]
+
+
+def fit_1024(img, seed):
+    """Test-like frame (every stage2 test frame has its longer side at 1024): resample to longer side 1024
+    with a deterministic +-12 px jitter of the shorter side and re-save q100, as `--fit-1024` in training."""
+    h, w = img.shape[:2]
+    s, j = 1024 / max(h, w), int(np.random.default_rng(seed).integers(-12, 13))
+    nw, nh = (1024, min(1024, round(h * s) + j)) if w >= h else (min(1024, round(w * s) + j), 1024)
+    return recompress(cv2.resize(img, (nw, nh), interpolation=cv2.INTER_CUBIC), 100)
+
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument("--a", required=True)
@@ -42,6 +52,8 @@ p.add_argument("--oracle", action="store_true",
 p.add_argument("--val-csv", default=None,
                help="other eval rows (img_path, mask_path, label, stage, area_frac, source), e.g. generated "
                     "genval edits; default: the team stage2 val split")
+p.add_argument("--fit-1024", action="store_true",
+               help="test-like proxy: every frame resampled to longer side 1024 (+-12 px) and re-saved q100")
 args = p.parse_args()
 
 A, SA, FA, sa = load_segmenter(args.a)
@@ -64,6 +76,8 @@ keys = ("tp_a", "p_a", "tp_in", "p_in", "tp_out", "p_out", "g", "hw", "ca", "cb"
 rec = {k: [] for k in keys}
 for i, r in enumerate(val.itertuples(index=False)):
     img = cv2.cvtColor(cv2.imread(str(root / r.img_path)), cv2.COLOR_BGR2RGB)
+    if args.fit_1024:
+        img = fit_1024(img, i)  # the GT below is resized to the new frame size
     gt, center = np.zeros(img.shape[:2], bool), None
     if r.label == 1:
         gt = cv2.imread(str(root / r.mask_path), cv2.IMREAD_GRAYSCALE)

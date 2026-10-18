@@ -79,6 +79,10 @@ def build_train_augs(size: int, preset: str = "base", seed: int = 42) -> A.Compo
         A.RandomBrightnessContrast(0.2, 0.2, p=0.4),
         A.HueSaturationValue(10, 15, 10, p=0.2),
     ]
+    if preset == "shift":
+        return A.Compose(geometric[:3] + photometric + [
+            A.ImageCompression(quality_range=(90, 100), p=0.25),
+        ], seed=seed)
     strong_frequency = [
         A.ImageCompression(quality_range=(55, 100), p=0.5),
         A.OneOf(
@@ -183,6 +187,8 @@ class DatasetConfig:
     input_scale: int = 1
     # train only: native-resolution input_size crops instead of a resized full frame (ROI refiner)
     native_crop: bool = False
+    # Paired native crops: shared augmentation, then an integer offset in [-shift_max, shift_max].
+    shift_max: int = 0
     # train only: extra RGB view for a distillation teacher at its own input size
     teacher_size: int | None = None
     # train only: probability of resampling any frame to a nearby non-aligned size + JPEG re-save
@@ -194,6 +200,8 @@ class DatasetConfig:
     synth_prob: float = 0.0
 
     def __post_init__(self) -> None:
+        if type(self.shift_max) is not int or not 0 <= self.shift_max <= 4:
+            raise ValueError("shift_max must be an integer from 0 to 4")
         for name in ("size", "augmentation_size", "forensic_size", "input_scale", "teacher_size"):
             value = getattr(self, name)
             if value is not None and (not isinstance(value, int) or value <= 0):
@@ -201,6 +209,14 @@ class DatasetConfig:
         if self.augmentation_size is not None and self.augmentation_size < max(
                 self.input_size, self.forensic_size or self.size, self.teacher_size or self.size):
             raise ValueError("augmentation_size cannot be smaller than any input view")
+        if self.train and self.shift_max:
+            if (not self.native_crop or self.input_scale != 1 or self.forensic_size is not None
+                    or self.teacher_size is not None or self.resample_aug or self.fit1024):
+                raise ValueError("shift pairs require native_crop, input_scale=1 and no teacher/forensic/resampling view")
+            if self.aug_preset != "shift":
+                raise ValueError("shift pairs require the lattice-preserving 'shift' augmentation preset")
+            if self.augmentation_size is not None and self.augmentation_size < self.size + 2 * self.shift_max:
+                raise ValueError("augmentation_size must fit both shifted native crops")
 
     @property
     def input_size(self) -> int:
@@ -352,6 +368,9 @@ class ManipulationDataset(Dataset):
             img = self._load_image(idx)
             mask = self._load_mask(idx, img.shape[:2])
         except Exception as exc:  # noqa: BLE001
+            if self.cfg.train and self.cfg.shift_max:
+                raise RuntimeError(f"cannot read shift-pair image={self.img_paths[idx]} "
+                                   f"mask={self.mask_paths[idx]}") from exc
             # Одиночные битые или недостающие файлы не должны ронять многочасовой
             # прогон: подставляем другой пример той же метки и сообщаем об этом.
             # Полное падение оправдано только если испорчены не единицы файлов.
@@ -380,6 +399,8 @@ class ManipulationDataset(Dataset):
         if self.cfg.train and label < 0.5 and np.random.random() < self.cfg.synth_prob:
             img, mask = synthesize_edit(img, soft=mask.dtype == np.float32)
             label = 1.0
+        if self.cfg.train and self.cfg.shift_max:
+            return self._shift_pair(img, mask, label > 0.5, idx, orig_h, orig_w)
         if self.cfg.train and self.cfg.native_crop:
             img, mask = self._native_crop(img, mask, self.cfg.input_size, label > 0.5, mask_interpolation)
             out = self.augs(image=img, mask=mask)
@@ -407,6 +428,38 @@ class ManipulationDataset(Dataset):
         if self.cfg.train and self.cfg.teacher_size:
             item["teacher_image"] = rgb_views(img, self.cfg.teacher_size, None, self.cfg.interpolation)["image"]
         return item
+
+    def _shift_pair(self, img, mask, positive, idx, orig_h, orig_w):
+        size, margin = self.cfg.size, self.cfg.shift_max
+        # Native training ignores the full-frame augmentation canvas; keep edit-centered crops local.
+        canvas = size + 2 * margin
+        h, w = img.shape[:2]
+        bottom, right = max(0, canvas - h), max(0, canvas - w)
+        if bottom or right:
+            img = cv2.copyMakeBorder(img, 0, bottom, 0, right, cv2.BORDER_REFLECT_101)
+            mask = cv2.copyMakeBorder(mask, 0, bottom, 0, right, cv2.BORDER_REFLECT_101)
+        img, mask = self._native_crop(img, mask, canvas, positive, cv2.INTER_NEAREST)
+        augmented = self.augs(image=img, mask=mask)
+        img, mask = augmented["image"], augmented["mask"]
+        span = 2 * margin + 1
+        offset = np.random.randint(span * span - 1)
+        # Skip the center cell so every pair actually differs in at least one axis.
+        offset += offset >= span * span // 2
+        dy, dx = offset // span - margin, offset % span - margin
+        y, x = (canvas - size) // 2, (canvas - size) // 2
+
+        def view(y0, x0):
+            rgb = img[y0:y0 + size, x0:x0 + size].astype(np.float32) / 255.0
+            target = mask[y0:y0 + size, x0:x0 + size].astype(np.float32)
+            return (torch.from_numpy(rgb.transpose(2, 0, 1).copy()),
+                    torch.from_numpy(target.copy()).unsqueeze(0), torch.tensor(float(target.max() > 0.5)))
+
+        image, target, label = view(y, x)
+        shifted_image, shifted_target, shifted_label = view(y + dy, x + dx)
+        return dict(image=image, mask=target, label=label,
+                    image_shift=shifted_image, mask_shift=shifted_target, label_shift=shifted_label,
+                    shift=torch.tensor([dy, dx], dtype=torch.int64),
+                    index=idx, orig_h=orig_h, orig_w=orig_w)
 
     def _native_crop(self, img: np.ndarray, mask: np.ndarray, crop: int, positive: bool,
                      mask_interpolation: int) -> tuple[np.ndarray, np.ndarray]:

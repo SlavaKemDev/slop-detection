@@ -295,10 +295,19 @@ def train_one_epoch(
     global_step_start: int = 0,
     teacher=None,
     kd_weight: float = 0.0,
+    shift_consistency_weight: float = 0.0,
+    shift_consistency_halo: int = 16,
 ) -> dict[str, float]:
     """Одна эпоха обучения."""
+    if not math.isfinite(shift_consistency_weight) or shift_consistency_weight < 0:
+        raise ValueError("shift_consistency_weight must be finite and nonnegative")
+    if type(shift_consistency_halo) is not int or shift_consistency_halo < 0:
+        raise ValueError("shift_consistency_halo must be a nonnegative integer")
+    if shift_consistency_weight and (teacher is not None or kd_weight):
+        raise ValueError("shift consistency cannot be combined with teacher distillation")
     ema_source = ema_source if ema_source is not None else model
     model.train()
+    paired_modes_frozen = False
     running: dict[str, float] = {}
     n = 0
     # Периодический вывод скорости печатается всегда: проверка isatty под SLURM
@@ -318,20 +327,48 @@ def train_one_epoch(
     pbar = tqdm(loader, desc="train", leave=False)
     for step, batch in enumerate(pbar):
         phase["data"] += time.time() - t_mark
-        masks = batch["mask"].to(device, non_blocking=True)
-        labels = batch["label"].to(device, non_blocking=True)
+        paired = "image_shift" in batch
+        inputs = batch
+        if shift_consistency_weight and not paired:
+            raise ValueError("shift consistency requires paired crop batches")
+        if paired:
+            if teacher is not None or kd_weight or "forensic_image" in batch:
+                raise ValueError("shift pairs cannot use a teacher or independent forensic input")
+            if not {"mask_shift", "label_shift", "shift"}.issubset(batch):
+                raise ValueError("incomplete paired crop batch")
+            if not paired_modes_frozen:
+                from timm.layers import DropPath
+
+                for module in model.modules():
+                    if isinstance(module, (torch.nn.modules.batchnorm._BatchNorm,
+                                           torch.nn.modules.dropout._DropoutNd, DropPath)):
+                        module.eval()
+                paired_modes_frozen = True
+            inputs = {**batch, "image": torch.cat((batch["image"], batch["image_shift"])),
+                      "mask": torch.cat((batch["mask"], batch["mask_shift"])),
+                      "label": torch.cat((batch["label"], batch["label_shift"]))}
+        masks = inputs["mask"].to(device, non_blocking=True)
+        labels = inputs["label"].to(device, non_blocking=True)
 
         optimizer.zero_grad(set_to_none=True)
         t0 = time.time()
         with torch.autocast(device_type=device.split(":")[0], dtype=amp_dtype,
                             enabled=device.startswith("cuda")):
-            output = forward_batch(model, batch, device, channels_last)
+            output = forward_batch(model, inputs, device, channels_last)
             mask_logits, cls_logits = output[:2]
             aux_logits = output[2] if len(output) > 2 else None
             edge_logits = output[3] if len(output) > 3 else None
             loss, parts = criterion(
                 mask_logits, cls_logits, masks, labels, aux_logits, edge_logits
             )
+            if paired and shift_consistency_weight:
+                from .shift import shift_consistency_loss
+
+                count = batch["image"].shape[0]
+                consistency = shift_consistency_loss(mask_logits[:count], mask_logits[count:],
+                                                     batch["shift"], shift_consistency_halo)
+                loss = loss + shift_consistency_weight * consistency
+                parts = {**parts, "shift_consistency": float(consistency.detach())}
             if teacher is not None and kd_weight > 0:
                 # Distillation from a higher-resolution frozen teacher on the same augmented frame
                 with torch.no_grad():
@@ -344,6 +381,9 @@ def train_one_epoch(
                                                            torch.sigmoid(t_cls.float().flatten())))
                 loss = loss + kd_weight * kd
                 parts = {**parts, "kd": float(kd.detach())}
+            parts = {**parts, "total": float(loss.detach())}
+            if paired and not torch.isfinite(loss):
+                raise FloatingPointError(f"nonfinite paired training loss at epoch={epoch}, step={step}")
         _sync()
         phase["fwd"] += time.time() - t0
 

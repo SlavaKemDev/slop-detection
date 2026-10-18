@@ -78,6 +78,14 @@ def parse_args() -> argparse.Namespace:
                         help="feed an r*size RGB as pixel_unshuffle(r) channels; mask stays at size")
     parser.add_argument("--native-crop", action="store_true",
                         help="train on native-resolution size crops (ROI refiner); val stays full frame")
+    parser.add_argument("--shift-max", type=int, default=0,
+                        help="paired native crops with integer offsets up to this many pixels")
+    parser.add_argument("--shift-consistency-weight", type=float, default=0.0)
+    parser.add_argument("--shift-consistency-halo", type=int, default=16)
+    parser.add_argument("--deterministic", action="store_true",
+                        help="strict deterministic kernels and independently seeded epochs; resume at epoch boundaries")
+    parser.add_argument("--roi-validation-a", default=None,
+                        help="frozen A448: select B checkpoints by the deployed no-gate ROI pipeline")
     parser.add_argument("--teacher", default=None,
                         help="frozen checkpoint to distil from (its own input size, same augmented frame)")
     parser.add_argument("--kd-weight", type=float, default=0.0)
@@ -158,7 +166,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ema-decay", type=float, default=0.999)
 
     parser.add_argument("--aug-preset", default="mild_freq",
-                        choices=["base", "mild_freq", "no_freq", "strong_freq",
+                        choices=["base", "mild_freq", "no_freq", "strong_freq", "shift",
                                  "cutout", "strong_geom"])
     parser.add_argument("--channels-last", action=argparse.BooleanOptionalAction,
                         default=True)
@@ -186,6 +194,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--comet-samples-per-class", type=int, default=1,
                         help="фиксированных positive/negative из train и val на эпоху")
     args = parser.parse_args()
+    if args.shift_consistency_weight < 0 or args.shift_consistency_halo < 0:
+        parser.error("shift consistency weight and halo must be nonnegative")
+    if args.shift_consistency_weight and not args.shift_max:
+        parser.error("--shift-consistency-weight requires --shift-max")
+    if args.shift_max and 2 * (args.shift_consistency_halo + args.shift_max) >= args.size:
+        parser.error("shift and halo leave no common crop interior")
+    if args.resume and args.init_relaxed:
+        parser.error("resume must load the full model/optimizer state strictly; omit --init-relaxed")
+    if args.roi_validation_a and not (args.native_crop and args.size == 384):
+        parser.error("--roi-validation-a requires the native B384 recipe")
     if args.forensic_size is not None and args.no_forensic_stem:
         parser.error("--forensic-size requires combined architecture with forensic branch")
     if args.expert_role != "general" and args.image_classifier:
@@ -198,7 +216,10 @@ def parse_args() -> argparse.Namespace:
         parser.error("expert route boundary must lie inside the train overlap")
     try:
         DatasetConfig(size=args.size, forensic_size=args.forensic_size,
-                      augmentation_size=args.augmentation_size, input_scale=args.input_unshuffle)
+                      augmentation_size=args.augmentation_size, input_scale=args.input_unshuffle,
+                      native_crop=args.native_crop, shift_max=args.shift_max,
+                      aug_preset=args.aug_preset, teacher_size=1 if args.teacher else None,
+                      resample_aug=args.resample_aug, fit1024=args.fit_1024)
     except ValueError as exc:
         parser.error(str(exc))
     return args
@@ -547,7 +568,11 @@ def _log_fixed_samples(
 
 def main() -> None:
     args = parse_args()
-    set_seed(args.seed)
+    if args.deterministic:
+        from .reproducibility import configure_determinism
+        configure_determinism(args.seed)
+    else:
+        set_seed(args.seed)
     torch.multiprocessing.set_sharing_strategy("file_system")
     data_root, index_path, paths = _resolve_inputs(args)
     args.data, args.index = str(data_root), str(index_path)
@@ -557,6 +582,19 @@ def main() -> None:
                paths.logs / args.run_name)
     out_dir.mkdir(parents=True, exist_ok=True)
     log_dir.mkdir(parents=True, exist_ok=True)
+    if args.resume and args.deterministic:
+        import hashlib
+        resume_state = torch.load(args.resume, map_location="cpu", weights_only=False)
+        saved = resume_state["args"]
+        ignored = {"resume", "init_from", "init_relaxed", "out", "log_dir", "run_name",
+                   "eval_before_train", "project_root", "data_root", "comet_name"}
+        changed = [key for key in vars(args) if key not in ignored and saved.get(key) != getattr(args, key)]
+        if changed:
+            raise ValueError(f"deterministic resume changes configuration: {changed}")
+        manifest = out_dir / "reproducibility.json"
+        if not manifest.is_file() or resume_state.get("input_manifest_sha256") != hashlib.sha256(manifest.read_bytes()).hexdigest():
+            raise ValueError("resume requires the identical reproducibility.json input manifest")
+        del resume_state
     config_text = json.dumps(vars(args), indent=2, ensure_ascii=False)
     (out_dir / "config.json").write_text(config_text, encoding="utf-8")
     (log_dir / "config.json").write_text(config_text, encoding="utf-8")
@@ -596,6 +634,12 @@ def main() -> None:
             stage1_neg_holdout_ratio=args.stage1_neg_holdout_ratio,
             holdout_generators=generators,
         )
+    if args.deterministic:
+        if set(train_index["group"]) & set(val_index["group"]):
+            raise ValueError("train and validation groups overlap")
+        if any(any(part.startswith("test_stage") or part in ("test", "test.csv")
+                   for part in Path(str(p)).parts) for p in index["img_path"]):
+            raise ValueError("test paths are forbidden in the fine-tuning index")
     neg_kinds = tuple(k.strip() for k in args.fpr_neg_kinds.split(",") if k.strip())
     validation_routes = (_load_validation_routes(args.val_route_manifest, val_index)
                          if args.expert_role != "general" else None)
@@ -645,7 +689,8 @@ def main() -> None:
                       soft_mask=args.soft_mask, forensic_size=args.forensic_size,
                       augmentation_size=args.augmentation_size, input_scale=args.input_unshuffle,
                       native_crop=args.native_crop, teacher_size=teacher_size,
-                      resample_aug=args.resample_aug, fit1024=args.fit_1024, synth_prob=args.synth_prob),
+                      resample_aug=args.resample_aug, fit1024=args.fit_1024, synth_prob=args.synth_prob,
+                      shift_max=args.shift_max),
     )
     val_dataset = ManipulationDataset(
         val_index, val_image_source, mask_source,
@@ -680,13 +725,15 @@ def main() -> None:
     train_loader = DataLoader(
         train_dataset, batch_size=args.batch_size, sampler=sampler,
         shuffle=sampler is None, num_workers=args.num_workers, pin_memory=True,
-        drop_last=True, persistent_workers=args.num_workers > 0,
+        drop_last=True, persistent_workers=args.num_workers > 0 and not args.deterministic,
         worker_init_fn=seed_worker,
+        generator=torch.Generator().manual_seed(args.seed) if args.deterministic else None,
     )
     val_loader = DataLoader(
         val_dataset, batch_size=args.batch_size, shuffle=False,
         num_workers=args.num_workers, pin_memory=True,
-        persistent_workers=args.num_workers > 0, worker_init_fn=seed_worker,
+        persistent_workers=args.num_workers > 0 and not args.deterministic, worker_init_fn=seed_worker,
+        generator=torch.Generator().manual_seed(args.seed + 1) if args.deterministic else None,
     )
 
     encoder_weights = (None if (args.resume or args.init_from or
@@ -741,7 +788,12 @@ def main() -> None:
             raise TypeError(f"checkpoint должен быть словарём, получено {type(checkpoint).__name__}")
         state = (checkpoint.get("ema") or checkpoint.get("model") or
                  checkpoint.get("state_dict") or checkpoint)
-        if args.init_relaxed:
+        if args.shift_max and not args.resume:
+            # The released soup stores the actual weights in EMA, with an empty model dict.
+            model.load_state_dict(state, strict=True)
+            if ema is not None:
+                ema.module.load_state_dict(state, strict=True)
+        elif args.init_relaxed:
             _load_relaxed(model, state)
             if ema is not None:
                 _load_relaxed(ema.module, state)
@@ -789,6 +841,13 @@ def main() -> None:
             best_aic = max((row.get(score_key, -1.0) for row in history), default=-1.0)
         print(f"загружен checkpoint {checkpoint_path}; старт с эпохи {start_epoch}", flush=True)
 
+    roi_validator = None
+    if args.roi_validation_a:
+        from .shift_validation import RoiShiftValidation
+        roi_validator = RoiShiftValidation(args.roi_validation_a, val_index, val_image_source,
+                                            mask_source, device)
+        if args.resume:
+            best_aic = max((row["roi_aic"] for row in history), default=-1.0)
     thresholds = np.round(np.arange(0.05, 0.951, 0.01), 3)
     initial_aic = None
     if args.eval_before_train:
@@ -808,6 +867,8 @@ def main() -> None:
         initial = {"tuned": initial_best, "common_050_080": common,
                    "checkpoint": checkpoint_path, "use_ema": ema is not None,
                    "n_validation": len(val_index), "optimizer_steps": 0}
+        if roi_validator is not None:
+            initial["roi"] = roi_validator(ema.module if ema is not None else model)
         (out_dir / "initial_validation.json").write_text(
             json.dumps(initial, indent=2, ensure_ascii=False), encoding="utf-8")
         np.savez_compressed(out_dir / "initial_validation_stats.npz",
@@ -817,6 +878,9 @@ def main() -> None:
         print("INITIAL_NATIVE " + json.dumps(initial, ensure_ascii=False), flush=True)
         del initial_stats
     for epoch in range(start_epoch, args.epochs + 1):
+        if args.deterministic:
+            from .reproducibility import seed_epoch
+            seed_epoch(train_loader, args.seed, epoch)
         started = time.time()
         losses = train_one_epoch(
             model, train_loader, criterion, optimizer, scheduler,
@@ -824,6 +888,8 @@ def main() -> None:
             ema_source=model, tracker=tracker, epoch=epoch,
             global_step_start=(epoch - 1) * len(train_loader),
             teacher=teacher, kd_weight=args.kd_weight,
+            shift_consistency_weight=args.shift_consistency_weight,
+            shift_consistency_halo=args.shift_consistency_halo,
         )
         eval_model = ema.module if ema is not None else model
         stats = collect_val_stats(
@@ -832,6 +898,8 @@ def main() -> None:
         )
         best = tune_thresholds(stats, neg_kinds=neg_kinds)
         best.update(_validation_slices(stats, best, val_index))
+        if roi_validator is not None:
+            best.update(roi_validator(eval_model))
         if args.expert_role != "general":
             assert validation_routes is not None
             best.update(_tune_expert_route(
@@ -879,8 +947,14 @@ def main() -> None:
             "args": vars(args),
             "best": best,
         }
+        if args.deterministic:
+            import hashlib
+            manifest = out_dir / "reproducibility.json"
+            state["input_manifest_sha256"] = hashlib.sha256(manifest.read_bytes()).hexdigest() if manifest.is_file() else None
         torch.save(state, out_dir / "last.pth")
-        selection_score = best.get("expert_route_aic", best["aic"])
+        if args.shift_max:
+            torch.save(state, out_dir / f"epoch_{epoch:02d}.pth")
+        selection_score = best.get("roi_aic", best.get("expert_route_aic", best["aic"]))
         if selection_score > best_aic:
             best_aic = selection_score
             torch.save(state, out_dir / "best.pth")

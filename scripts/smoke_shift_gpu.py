@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import io
 import json
 import math
 import os
@@ -165,9 +166,29 @@ def main():
             (obj.module if key == "ema" else obj).load_state_dict(restored[key])
         train_step(state, epoch=restored["epoch"] + 1)
         assert_equal(expected_second, snapshot(state), "resumed_second_step")
+    # Exercise the same FP16 graph validation as the full job before its long data scan.
+    import numpy as np
+    import pandas as pd
+    from PIL import Image
+    from aic.shift_validation import RoiShiftValidation
+    pixels = np.random.default_rng(42).integers(0, 256, (400, 400, 3), dtype=np.uint8)
+    payloads = {}
+    for name, array in (("rgb", pixels), ("mask", np.full((400, 400), 255, np.uint8))):
+        stream = io.BytesIO()
+        Image.fromarray(array).save(stream, "PNG")
+        payloads[name] = stream.getvalue()
+    source = SimpleNamespace(read=payloads.__getitem__)
+    rows = pd.DataFrame(dict(img_path=["rgb", "rgb"], mask_path=[None, "mask"],
+                              label=[0, 1], stage=["stage2", "stage2"]))
+    validator = RoiShiftValidation(str(args.checkpoint.with_name("A.pth")), rows, source, source, "cuda")
+    before_validation = cpu_state(state["ema"].module.state_dict())
+    metrics = validator(state["ema"].module)
+    assert_equal(before_validation, cpu_state(state["ema"].module.state_dict()), "validation_preserves_ema")
+    if not math.isfinite(metrics["roi_aic"]):
+        raise AssertionError(f"Invalid graph validation: {metrics}")
     print(json.dumps(dict(status="ok", device=torch.cuda.get_device_name(), size=384,
                           optimizer_steps=4, first_step_equal=True, epoch_resume_equal=True,
-                          batchnorm_buffers_unchanged=True, amp="float16",
+                          batchnorm_buffers_unchanged=True, validation_graphs=True, amp="float16",
                           first_losses=first_stats, second_losses=second_stats)), flush=True)
 
 

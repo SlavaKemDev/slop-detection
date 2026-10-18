@@ -2,6 +2,7 @@
 # CUDA 12.1 PyTorch wheels are available from the official PyTorch index.
 --extra-index-url https://download.pytorch.org/whl/cu121
 albumentations==2.0.8
+comet-ml==3.55.0
 filelock==3.14.0
 huggingface-hub==0.36.2
 numpy==2.2.6

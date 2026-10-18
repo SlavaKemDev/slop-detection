@@ -43,8 +43,14 @@ class FocalLoss(nn.Module):
 
 def _lovasz_grad(gt_sorted: torch.Tensor) -> torch.Tensor:
     positives = gt_sorted.sum()
-    intersection = positives - gt_sorted.cumsum(0)
-    union = positives + (1 - gt_sorted).cumsum(0)
+    if gt_sorted.is_cuda and torch.are_deterministic_algorithms_enabled():
+        # Labels are binary; integer prefix sums are exact and deterministic on CUDA.
+        positive_prefix = gt_sorted.to(torch.int64).cumsum(0).to(gt_sorted.dtype)
+        negative_prefix = (1 - gt_sorted.to(torch.int64)).cumsum(0).to(gt_sorted.dtype)
+    else:
+        positive_prefix, negative_prefix = gt_sorted.cumsum(0), (1 - gt_sorted).cumsum(0)
+    intersection = positives - positive_prefix
+    union = positives + negative_prefix
     jaccard = 1.0 - intersection / union.clamp_min(1e-8)
     if len(jaccard) > 1:
         jaccard = torch.cat((jaccard[:1], jaccard[1:] - jaccard[:-1]))

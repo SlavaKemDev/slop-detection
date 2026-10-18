@@ -951,7 +951,9 @@ def main() -> None:
             import hashlib
             manifest = out_dir / "reproducibility.json"
             state["input_manifest_sha256"] = hashlib.sha256(manifest.read_bytes()).hexdigest() if manifest.is_file() else None
-        torch.save(state, out_dir / "last.pth")
+        checkpoint_tmp = out_dir / "last.pth.tmp"
+        torch.save(state, checkpoint_tmp)
+        checkpoint_tmp.replace(out_dir / "last.pth")
         if args.shift_max:
             torch.save(state, out_dir / f"epoch_{epoch:02d}.pth")
         selection_score = best.get("roi_aic", best.get("expert_route_aic", best["aic"]))

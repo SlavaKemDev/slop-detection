@@ -1,6 +1,7 @@
 """Frozen competition policy and integer-shift diagnostics on allowed validation data."""
 from __future__ import annotations
 
+import copy
 import io
 
 import numpy as np
@@ -8,7 +9,16 @@ import torch
 from PIL import Image
 
 from .data import encoder_preprocessing
-from .roi import _run, load_segmenter, mask_from, roi_predict
+from .roi import GraphedSegmenter, _run, load_segmenter, mask_from, roi_predict
+
+
+def _inference_graph(model, size):
+    model.eval().to(memory_format=torch.channels_last)
+    # Training disables SDP attention globally; the frozen submission used timm's default path.
+    for module in model.modules():
+        if hasattr(module, "fused_attn"):
+            module.fused_attn = True
+    return GraphedSegmenter(model, size)
 
 
 def score_masks(dice, false_alarms):
@@ -21,6 +31,7 @@ def score_masks(dice, false_alarms):
 class RoiShiftValidation:
     def __init__(self, checkpoint_a, index, images, masks, device):
         self.a, self.size_a, flops, args = load_segmenter(checkpoint_a, device)
+        self.a = _inference_graph(self.a, self.size_a)
         self.interpolation = encoder_preprocessing(args["encoder"])["interpolation"]
         self.index = index[index["stage"] == "stage2"].reset_index(drop=True)
         if self.index.empty or self.index["label"].nunique() != 2:
@@ -35,7 +46,7 @@ class RoiShiftValidation:
 
     @torch.no_grad()
     def __call__(self, b):
-        b.eval()
+        b = _inference_graph(copy.deepcopy(b), 384)
         dice, false_alarms, shift_mae, shift_dice = [], [], [], []
         positive_area, shift_empty = [], []
         for i, row in enumerate(self.index.itertuples(index=False)):

@@ -269,8 +269,13 @@ class ManipulationSegmenter(nn.Module):
 
         if self.forensic is not None:
             noise = self.forensic(raw)
-            noise = F.interpolate(noise, size=decoded.shape[-2:], mode="bilinear",
-                                  align_corners=False)
+            if (noise.is_cuda and noise.requires_grad and torch.is_grad_enabled()
+                    and torch.are_deterministic_algorithms_enabled()):
+                from .deterministic_ops import interpolate_bilinear
+                noise = interpolate_bilinear(noise, decoded.shape[-2:])
+            else:
+                noise = F.interpolate(noise, size=decoded.shape[-2:], mode="bilinear",
+                                      align_corners=False)
             decoded = decoded + self.forensic_fusion(noise)
 
         mask_logits = self.net.segmentation_head(decoded)

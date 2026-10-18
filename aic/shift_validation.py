@@ -2,11 +2,10 @@
 from __future__ import annotations
 
 import copy
-import io
 
+import cv2
 import numpy as np
 import torch
-from PIL import Image
 
 from .data import encoder_preprocessing
 from .roi import GraphedSegmenter, _run, load_segmenter, mask_from, roi_predict
@@ -50,12 +49,17 @@ class RoiShiftValidation:
         dice, false_alarms, shift_mae, shift_dice = [], [], [], []
         positive_area, shift_empty = [], []
         for i, row in enumerate(self.index.itertuples(index=False)):
-            image = np.asarray(Image.open(io.BytesIO(self.images.read(row.img_path))).convert("RGB"))
+            image = cv2.imdecode(np.frombuffer(self.images.read(row.img_path), np.uint8), cv2.IMREAD_COLOR)
+            if image is None:
+                raise ValueError(f"cannot decode validation image: {row.img_path}")
+            image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
             h, w = image.shape[:2]
             truth = np.zeros((h, w), dtype=bool)
             if row.label:
-                mask = Image.open(io.BytesIO(self.masks.read(row.mask_path))).convert("L")
-                truth = np.asarray(mask.resize((w, h), Image.Resampling.NEAREST)) > 128
+                mask = cv2.imdecode(np.frombuffer(self.masks.read(row.mask_path), np.uint8), cv2.IMREAD_GRAYSCALE)
+                if mask is None:
+                    raise ValueError(f"cannot decode validation mask: {row.mask_path}")
+                truth = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST) > 128
             _, probability, _, _, covered = roi_predict(
                 image, self.a, self.size_a, [(b, 384)], self.interpolation)
             if not np.isfinite(probability).all():

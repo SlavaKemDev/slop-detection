@@ -82,6 +82,14 @@ def main():
     versions = {name: importlib.metadata.version(name) for name in runtime["packages"]}
     if versions != runtime["packages"] or platform.python_version() != runtime["python"]:
         raise ValueError(f"runtime differs from frozen environment: Python {platform.python_version()}, {versions}")
+    import torch
+    gpu = torch.cuda.get_device_properties(0)
+    hardware = {"gpu": gpu.name, "memory_bytes": gpu.total_memory,
+                "capability": [gpu.major, gpu.minor], "cuda": torch.version.cuda,
+                "cudnn": torch.backends.cudnn.version(),
+                "driver": sorted(set(subprocess.check_output(
+                    ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+                    text=True).splitlines()))}
     a = workspace / "runs_omp/soup_sel/A.pth"
     b = workspace / "runs_omp/soup_sel/B.pth"
     checked_sha(a, "59a95cf2e297cba62fd9ecede304c1c6fafee578e7a1bc27ac3a20efa2895300")
@@ -131,13 +139,14 @@ def main():
     data_sha = sha256(temporary)
     if args.resume:
         old = json.loads((output / "reproducibility.json").read_text())
-        if old["data_files_sha256"] != data_sha or old["code_commit"] != commit:
-            raise ValueError("resume requires identical dataset contents and code commit")
+        if (old["data_files_sha256"] != data_sha or old["code_commit"] != commit
+                or old["hardware"] != hardware):
+            raise ValueError("resume requires identical dataset contents, code commit and GPU runtime")
     temporary.replace(data_hashes)
     manifest = {"code_commit": commit, "index_sha256": frozen["sha256"],
                 "data_files_sha256": data_sha, "data_files": len(ordered),
                 "parent_b_sha256": sha256(b), "frozen_a_sha256": sha256(a),
-                "runtime": runtime, "recipe": config,
+                "runtime": runtime, "hardware": hardware, "recipe": config,
                 "parent_nano_overlap_groups": metadata["parent_nano_overlap_groups"],
                 "resume_contract": "epoch boundaries, identical runtime and V100 hardware"}
     manifest_path = output / "reproducibility.json"

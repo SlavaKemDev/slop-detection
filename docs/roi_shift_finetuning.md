@@ -85,7 +85,7 @@ git rev-parse HEAD
 RUN=roiB384_shift_v1 sbatch scripts/slurm/finetune_roi_shift.sbatch
 ```
 
-Для нового запуска нужен свободный `RUN`: launcher отказывается перезаписывать существующую папку. Скрипт запрашивает одну V100 в partition `rocky`, 8 CPU, 48 GB RAM и до 8 часов. SLURM-лог записывается в `/scratch/ws/aaturevich-aic/logs/roi-shift-ft-<JOBID>.out`.
+Для нового запуска нужен свободный `RUN`: launcher отказывается перезаписывать существующую папку. Скрипт запрашивает одну V100 в partition `rocky`, 8 CPU и до 8 часов. Учёт RAM на HSE выключен, используется значение partition по умолчанию. SLURM-лог записывается в `/scratch/ws/aaturevich-aic/logs/roi-shift-ft-<JOBID>.out`.
 
 Перед первым optimizer step launcher проверяет чистоту Git, runtime, веса A/B, исходный индекс, развёрнутые train/val и содержимое файлов датасета. Проверка содержимого проходит по всему разрешённому train/validation и может занять заметное время. Во время неё в логе выводится `Data content SHA256: …`.
 

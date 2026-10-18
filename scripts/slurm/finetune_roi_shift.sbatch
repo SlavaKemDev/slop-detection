@@ -4,10 +4,10 @@
 #SBATCH --gres=gpu:v100:1
 #SBATCH --nodes=1
 #SBATCH --cpus-per-task=8
-#SBATCH --mem=48G
 #SBATCH --time=08:00:00
 #SBATCH --output=/scratch/ws/aaturevich-aic/logs/%x-%j.out
 set -euo pipefail
+# HSE disables memory accounting (nodes advertise 1 MB); use the partition default.
 : "${RUN:?set a fresh RUN name}"
 W=/scratch/ws/aaturevich-aic
 PY="$W/venv_s2/bin/python"

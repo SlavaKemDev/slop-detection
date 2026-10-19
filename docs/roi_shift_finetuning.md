@@ -113,6 +113,21 @@ RESUME=1 RUN=roiB384_shift_v1 sbatch scripts/slurm/finetune_roi_shift.sbatch
 
 Сравнивать нужно исходную и дообученную B с одной и той же A и политикой. `best.pth` означает лучшую завершённую эпоху этого запуска; само наличие файла не подтверждает улучшение относительно исходного SOUP.
 
+## Сабмит дообученной модели
+
+Запуск `roi_shift_soup_sel_v1` завершил 4 эпохи; лучшая — четвёртая, ROI AIC **0.9236688** против исходных **0.9151222** на прежней validation. Веса A448 остаются исходными; новый B384 загружается из `best.pth`, используется его EMA. Для теста сохраняется исходный конкурсный инференс с CUDA graphs, без Advanced и без смены порогов.
+
+`configs/roi_shift/submission_policy.json` фиксирует оба checkpoint, их SHA256, тестовый CSV, runtime и параметры. После коммита локальных изменений и `git pull --ff-only` на hse-hpc:
+
+```bash
+cd /scratch/ws/aaturevich-aic/slop-detection-roi-shift-consistency
+POLICY_JSON=configs/roi_shift/submission_policy.json \
+POLICY=roi_gateA_nogate NAME=roi_shift_soup_sel_v1_nogate \
+  sbatch --partition=rocky --gpus=v100:1 scripts/slurm/predict_roi.sbatch
+```
+
+Результат — `/scratch/ws/aaturevich-aic/submissions_omp/roi_shift_soup_sel_v1_nogate.zip`. Скрипт проверяет все 1 890 масок: соответствие шаблону, размеры исходных кадров, одноканальный PNG, значения 0/255 и точный состав ZIP. Соседний `.manifest.json` содержит commit инференса, версии зависимостей, SHA256 весов и архива. При повторном запуске нужен новый `NAME`: существующие результаты не перезаписываются. В конкурс загружается только ZIP.
+
 ## Ограничение исходной валидации
 
 Аудит выявил 23 nano source ID, совпадающих с активными validation-группами, включая 10 stage2-групп. В развёрнутой validation это 144 строки, из них 131 stage2. Связь установлена по сохранённым исходным именам и принятому командному правилу canonical ID; точное совпадение RGB проверить не удалось, поскольку исходный nano ZIP и source-изображения в проверенных каталогах не сохранились.

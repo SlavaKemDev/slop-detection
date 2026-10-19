@@ -55,3 +55,18 @@ def test_corrupt_inputs_fail_and_roi_metric_uses_false_alarm_rate(tmp_path):
     metric = score_masks([.8, 1.0], [False, True])
     assert metric["roi_dice"] == .9 and metric["roi_fpr"] == .5
     assert metric["roi_aic"] == pytest.approx(2 * .9 * .5 / 1.4)
+
+
+def test_submission_keeps_parent_inference_and_changes_only_b():
+    folder = ROOT / "configs/roi_shift"
+    parent = json.loads((folder / "base_policy.json").read_text())
+    submission = json.loads((folder / "submission_policy.json").read_text())
+    config = submission["config"].copy()
+    new_b = config.pop("b")
+    parent_config = parent["config"].copy()
+    parent_config.pop("b")
+    assert config == parent_config
+    assert new_b == ["/scratch/ws/aaturevich-aic/runs_shift/roi_shift_soup_sel_v1/best.pth"]
+    for key, value in submission["roi_gateA_nogate"].items():
+        assert value == parent["roi_gateA_nogate"][key]
+    assert set(submission["checkpoint_sha256"]) == {config["a"], *new_b}

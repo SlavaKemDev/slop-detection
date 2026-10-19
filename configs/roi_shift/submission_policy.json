@@ -1,0 +1,28 @@
+{
+  "config": {
+    "a": "/scratch/ws/aaturevich-aic/runs_omp/soup_sel/A.pth",
+    "b": ["/scratch/ws/aaturevich-aic/runs_shift/roi_shift_soup_sel_v1/best.pth"],
+    "sizes": [448, 384],
+    "select": "mass",
+    "fuse": "replace",
+    "oracle": false
+  },
+  "roi_gateA_nogate": {
+    "mask_t": 0.65,
+    "mask_t_out": 0.55,
+    "cls_t": 0.0
+  },
+  "checkpoint_sha256": {
+    "/scratch/ws/aaturevich-aic/runs_omp/soup_sel/A.pth": "59a95cf2e297cba62fd9ecede304c1c6fafee578e7a1bc27ac3a20efa2895300",
+    "/scratch/ws/aaturevich-aic/runs_shift/roi_shift_soup_sel_v1/best.pth": "cce95643f002fa462b167db28aca012d947e870e29274a9ae9c2a7f5de39e4a1"
+  },
+  "test_csv_sha256": "1f0881f0141a978b49edcf03c7c9621637982bda5e4ef3f28952f3bad546d1a1",
+  "runtime_versions": "configs/roi_shift/runtime_versions.json",
+  "training_commit": "69e036e14eff546e3e13838f4303cf357fbdf08f",
+  "best_epoch": 4,
+  "validation": {
+    "roi_aic": 0.9236687988768241,
+    "roi_dice": 0.8616031575458228,
+    "roi_fpr": 0.004629629629629629
+  }
+}

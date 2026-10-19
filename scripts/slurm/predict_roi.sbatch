@@ -23,6 +23,8 @@ if [[ -e "$OUT" || -e "$OUT.zip" || -e "$OUT.manifest.json" ]]; then
   exit 1
 fi
 cd "${SLURM_SUBMIT_DIR:?submit from the committed repository root}"
+export TMPDIR="/tmp/roi-submit-${SLURM_JOB_ID:?}"
+mkdir -p "$TMPDIR"
 if ! command -v git >/dev/null; then
   export PATH="/opt/software_easybuild/software/git/2.36.0-GCCcore-11.3.0-nodocs/bin:$PATH"
 fi

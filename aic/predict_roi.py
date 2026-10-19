@@ -11,6 +11,7 @@ import argparse
 import csv
 import io
 import json
+import time
 import zipfile
 from pathlib import Path
 
@@ -64,7 +65,9 @@ def main() -> None:
     out = Path(args.out)
     (out / "predictions").mkdir(parents=True, exist_ok=True)
     sub = []
+    latency = []  # ms per image, file read -> PNG written (the deployed path, incl. decode and encode)
     for i, rel in enumerate(rows):
+        t0 = time.perf_counter()
         img = np.asarray(Image.open(io.BytesIO(source.read(args.path_prefix + rel))).convert("RGB"))
         pa, roi, cls_a, cls_b, covered = roi_predict(img, model_a, size_a, crops, interp,
                                                      select=config["select"], fuse=config["fuse"])
@@ -76,6 +79,7 @@ def main() -> None:
             mask[:] = False
         name = Path(rel).stem + "_pred.png"
         Image.fromarray(mask.astype(np.uint8) * 255).save(out / "predictions" / name, optimize=True)
+        latency.append((time.perf_counter() - t0) * 1000)
         sub.append({"img_path": rel, "prediction_path": f"predictions/{name}"})
         if i % 300 == 0:
             print(i, len(rows), flush=True)
@@ -84,6 +88,9 @@ def main() -> None:
         writer.writeheader()
         writer.writerows(sub)
     print(f"{len(sub)} rows", flush=True)
+    warm = np.array(latency[20:] or latency)
+    print(f"latency ms/img (after 20 warm-up): p50 {np.median(warm):.1f} p95 {np.percentile(warm, 95):.1f} "
+          f"max {warm.max():.1f}", flush=True)
     if args.zip:
         zip_path = Path(str(out) + ".zip")
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:

@@ -63,10 +63,15 @@ def test_submission_keeps_parent_inference_and_changes_only_b():
     submission = json.loads((folder / "submission_policy.json").read_text())
     config = submission["config"].copy()
     new_b = config.pop("b")
+    new_a = config.pop("a")
     parent_config = parent["config"].copy()
     parent_config.pop("b")
+    old_a = parent_config.pop("a")
     assert config == parent_config
     assert new_b == ["/scratch/ws/aaturevich-aic/runs_shift/roi_shift_soup_sel_v1/best.pth"]
+    parent_weights = json.loads((folder / "parent_config.json").read_text())
+    assert old_a == parent_weights["a_checkpoint"]["path"]
+    assert submission["checkpoint_sha256"][new_a] == parent_weights["a_checkpoint"]["sha256"]
     for key, value in submission["roi_gateA_nogate"].items():
         assert value == parent["roi_gateA_nogate"][key]
-    assert set(submission["checkpoint_sha256"]) == {config["a"], *new_b}
+    assert set(submission["checkpoint_sha256"]) == {new_a, *new_b}

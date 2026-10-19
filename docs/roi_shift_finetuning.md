@@ -117,7 +117,7 @@ RESUME=1 RUN=roiB384_shift_v1 sbatch scripts/slurm/finetune_roi_shift.sbatch
 
 Запуск `roi_shift_soup_sel_v1` завершил 4 эпохи; лучшая — четвёртая, ROI AIC **0.9236688** против исходных **0.9151222** на прежней validation. Веса A448 остаются исходными; новый B384 загружается из `best.pth`, используется его EMA. Для теста сохраняется исходный конкурсный инференс с CUDA graphs, без Advanced и без смены порогов.
 
-`configs/roi_shift/submission_policy.json` фиксирует оба checkpoint, их SHA256, тестовый CSV, runtime и параметры. После коммита локальных изменений и `git pull --ff-only` на hse-hpc:
+`configs/roi_shift/submission_policy.json` фиксирует оба checkpoint, их SHA256, тестовый CSV, runtime и параметры. Для независимости от старых каталогов исходная A448 сохранена как `runs_shift/roi_shift_soup_sel_v1/A.pth` с тем же SHA256 `59a95cf2e297…`. После коммита локальных изменений и `git pull --ff-only` на hse-hpc:
 
 ```bash
 cd /scratch/ws/aaturevich-aic/slop-detection-roi-shift-consistency

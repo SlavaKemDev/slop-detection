@@ -86,6 +86,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fit-1024", type=float, default=0.0,
                         help="probability of resampling any train frame to longer side 1024 (as all stage2 test "
                              "frames), jittered shorter side, q100 re-save")
+    parser.add_argument("--scale-aug", type=float, default=0.0,
+                        help="probability of rescaling any train frame by 0.75 or 1.25 (AREA down / LINEAR up), "
+                             "q100 re-save; exclusive with --fit-1024 / --resample-aug")
     parser.add_argument("--synth-prob", type=float, default=0.0,
                         help="probability that a clean train frame becomes a synthetic edit (aic.data.synthesize_edit)")
     parser.add_argument("--drop-path", type=float, default=0.0)
@@ -645,7 +648,8 @@ def main() -> None:
                       soft_mask=args.soft_mask, forensic_size=args.forensic_size,
                       augmentation_size=args.augmentation_size, input_scale=args.input_unshuffle,
                       native_crop=args.native_crop, teacher_size=teacher_size,
-                      resample_aug=args.resample_aug, fit1024=args.fit_1024, synth_prob=args.synth_prob),
+                      resample_aug=args.resample_aug, fit1024=args.fit_1024, scale_aug=args.scale_aug,
+                      synth_prob=args.synth_prob),
     )
     val_dataset = ManipulationDataset(
         val_index, val_image_source, mask_source,

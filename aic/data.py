@@ -190,6 +190,9 @@ class DatasetConfig:
     # train only: probability of resampling any frame to longer side 1024 (as every stage2 test frame)
     # with a jittered shorter side + JPEG re-save; drawn before resample_aug, the two are exclusive
     fit1024: float = 0.0
+    # train only: probability of rescaling any frame by 0.75 or 1.25 (INTER_AREA down / INTER_LINEAR up) + JPEG
+    # re-save; drawn after fit1024 and resample_aug, the three are exclusive
+    scale_aug: float = 0.0
     # train only: probability that a clean frame becomes a synthetic, generator-agnostic edit
     synth_prob: float = 0.0
 
@@ -320,7 +323,13 @@ class ManipulationDataset(Dataset):
             # Выравнивание профиля сжатия; иначе quality станет признаком метки
             img = recompress(img, quality)
         r = np.random.random() if self.cfg.train else 1.0
-        if r < self.cfg.fit1024 + self.cfg.resample_aug:
+        if self.cfg.fit1024 + self.cfg.resample_aug <= r < self.cfg.fit1024 + self.cfg.resample_aug + self.cfg.scale_aug:
+            s = 0.75 if np.random.random() < 0.5 else 1.25
+            h, w = img.shape[:2]
+            img = cv2.resize(img, (max(64, round(w * s)), max(64, round(h * s))),
+                             interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR)
+            img = recompress(img, 100)
+        elif r < self.cfg.fit1024 + self.cfg.resample_aug:
             # stage2 clean originals are all resized to multiples of 16, edits mostly are not, and test
             # frames all have their longer side at 1024 (train: ~75%): resample both classes and re-save,
             # so resize traces stop predicting the label

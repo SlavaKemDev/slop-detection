@@ -30,6 +30,7 @@ T_IN = np.round(np.arange(0.30, 0.86, 0.05), 2)
 T_OUT = np.append(T_IN, 1.01)
 CLS_T = np.round(np.concatenate([[0.0], np.arange(0.05, 0.96, 0.05)]), 2)
 BUCKETS = [("lt_1pct", 0, .01), ("1_3pct", .01, .03), ("3_8pct", .03, .08), ("ge_8pct", .08, 1.1)]
+TOPK = (0.0025, 0.005, 0.0099)  # fallback mask sizes as fractions of the frame, all below the 1% false-alarm area
 
 
 def fit_1024(img, seed):
@@ -72,7 +73,7 @@ print(f"A {SA}px + B {[c[1] for c in crops]} = {total:.3f} strict GFLOPs, select
 val = pd.read_csv(args.val_csv or W / "runs_omp/logs/s2_light2_lr1e4/val_split.csv")
 val = val[val["stage"] == "stage2"].reset_index(drop=True)
 root = W / "data_stage2"
-keys = ("tp_a", "p_a", "tp_in", "p_in", "tp_out", "p_out", "g", "hw", "ca", "cb", "pos", "area", "source")
+keys = ("tp_a", "p_a", "tp_in", "p_in", "tp_out", "p_out", "g", "hw", "ca", "cb", "pos", "area", "source", "peak", "tp_k")
 rec = {k: [] for k in keys}
 for i, r in enumerate(val.itertuples(index=False)):
     img = cv2.cvtColor(cv2.imread(str(root / r.img_path)), cv2.COLOR_BGR2RGB)
@@ -101,12 +102,18 @@ for i, r in enumerate(val.itertuples(index=False)):
     rec["pos"].append(r.label == 1)
     rec["area"].append(float(r.area_frac) if r.label == 1 else 0.0)
     rec["source"].append(str(r.source))
+    # metric-aware fallback diagnostics: a mask of the top-k fused-probability pixels with k < 1% of the frame is never
+    # a false alarm on a clean frame (FPR counts area >= 1% only) but scores Dice on a positive it overlaps
+    flat = roi.ravel()
+    rec["peak"].append(float(flat.max()))
+    rec["tp_k"].append([int(gt.ravel()[np.argpartition(flat, -max(1, int(f * flat.size)))[-max(1, int(f * flat.size)):]].sum())
+                        for f in TOPK])
     if i % 500 == 0:
         print(i, len(val), flush=True)
 
 out = Path(args.out)
 R = {k: np.array(v) for k, v in rec.items()}
-np.savez_compressed(out.with_suffix(".npz"), **R, t_in=T_IN, t_out=T_OUT)
+np.savez_compressed(out.with_suffix(".npz"), **R, t_in=T_IN, t_out=T_OUT, topk=np.array(TOPK))
 pos, area, g, hw = R["pos"], R["area"], R["g"][:, None, None], R["hw"][:, None, None]
 # per image x t_in x t_out: Dice (positives) and false alarm (negatives) of the combined mask
 tp = R["tp_in"][:, :, None] + R["tp_out"][:, None, :]

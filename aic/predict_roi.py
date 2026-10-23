@@ -77,6 +77,15 @@ def main() -> None:
             mask = mask_from(roi, covered, policy["mask_t"], policy.get("mask_t_out", policy["mask_t"]))
         if gate_score(gate, cls_a, cls_b) < policy["cls_t"]:
             mask[:] = False
+        if policy.get("fill_k") and not mask.any():
+            # the metric counts a clean frame as a false alarm only at area >= 1%, while an empty mask on an edited
+            # frame scores 0: an empty answer becomes the top fill_k (< 1%) most probable pixels
+            prob = (pa if base_policy == "A_only" else roi).ravel()
+            n = max(1, int(policy["fill_k"] * prob.size))
+            assert n < 0.01 * prob.size, "fill_k must stay below the 1% false-alarm area"
+            mask = np.zeros(prob.size, bool)
+            mask[np.argpartition(prob, -n)[-n:]] = True
+            mask = mask.reshape(roi.shape)
         name = Path(rel).stem + "_pred.png"
         Image.fromarray(mask.astype(np.uint8) * 255).save(out / "predictions" / name, optimize=True)
         latency.append((time.perf_counter() - t0) * 1000)

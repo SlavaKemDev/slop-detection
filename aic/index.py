@@ -102,7 +102,8 @@ def build_index(
             "label": (~df["is_neg"]).astype(int),
             "group": df["group"],
             "kind": np.where(df["is_neg"], "stage1_neg", stage + "_pos"),
-            "recompress": 0,
+            # explicit rows may carry their own (e.g. mined hard negatives taken from stage1 src, q95 -> 100)
+            "recompress": df["recompress"].fillna(0).astype(int) if "recompress" in df else 0,
             "area_frac": df["area_frac"],
             "source": df["source"],
             **{c: df[c] for c in extra},

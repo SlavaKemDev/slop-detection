@@ -87,7 +87,8 @@ def main() -> None:
             mask[np.argpartition(prob, -n)[-n:]] = True
             mask = mask.reshape(roi.shape)
         name = Path(rel).stem + "_pred.png"
-        Image.fromarray(mask.astype(np.uint8) * 255).save(out / "predictions" / name, optimize=True)
+        # optimize=False: same pixels, 5-10x faster encode (optimize cost 50-90 ms on a 1024x768 mask, the latency budget)
+        Image.fromarray(mask.astype(np.uint8) * 255).save(out / "predictions" / name, optimize=False)
         latency.append((time.perf_counter() - t0) * 1000)
         sub.append({"img_path": rel, "prediction_path": f"predictions/{name}"})
         if i % 300 == 0:

@@ -43,18 +43,23 @@ def best(z, k, mode, tau=None):
     return a, d, f, z["t_in"][ti], z["t_out"][to]
 
 
-for path in sys.argv[1:]:
-    z = np.load(path)
-    print(f"== {path}: {int(z['pos'].sum())} edited, {int((~z['pos']).sum())} clean; topk {list(z['topk'])}")
-    rows = [("base", None, "base", None)]
-    for k in range(len(z["topk"])):
-        rows += [(f"fill_{z['topk'][k]:.4f}", k, "fill", None), (f"floor_{z['topk'][k]:.4f}", k, "floor", None)]
-        rows += [(f"cap_{z['topk'][k]:.4f}@{t}", k, "cap", t) for t in TAUS]
-        rows += [(f"floor+cap_{z['topk'][k]:.4f}@{t}", k, "floor+cap", t) for t in TAUS]
-    res = [(name, *best(z, k, mode, tau)) for name, k, mode, tau in rows]
-    base = res[0][1]
-    for name, a, d, f, t1, t2 in sorted(res, key=lambda r: -r[1])[:12] + [res[0]]:
-        print(f"  {name:22s} AIC {a:.4f} ({a - base:+.4f})  dice {d:.4f}  fpr {f:.4f}  t {t1:.2f}/{t2:.2f}")
-    pos = z["pos"]
-    empty = (z["p_in"][:, 7] + z["p_out"][:, 6] == 0)  # at .65/.60 for a quick look
-    print(f"  edited frames with an empty mask at .65/.60: {empty[pos].mean():.3f}; clean frames empty: {empty[~pos].mean():.3f}")
+def main():
+    for path in sys.argv[1:]:
+        z = np.load(path)
+        print(f"== {path}: {int(z['pos'].sum())} edited, {int((~z['pos']).sum())} clean; topk {list(z['topk'])}")
+        rows = [("base", None, "base", None)]
+        for k in range(len(z["topk"])):
+            rows += [(f"fill_{z['topk'][k]:.4f}", k, "fill", None), (f"floor_{z['topk'][k]:.4f}", k, "floor", None)]
+            rows += [(f"cap_{z['topk'][k]:.4f}@{t}", k, "cap", t) for t in TAUS]
+            rows += [(f"floor+cap_{z['topk'][k]:.4f}@{t}", k, "floor+cap", t) for t in TAUS]
+        res = [(name, *best(z, k, mode, tau)) for name, k, mode, tau in rows]
+        base = res[0][1]
+        for name, a, d, f, t1, t2 in sorted(res, key=lambda r: -r[1])[:12] + [res[0]]:
+            print(f"  {name:22s} AIC {a:.4f} ({a - base:+.4f})  dice {d:.4f}  fpr {f:.4f}  t {t1:.2f}/{t2:.2f}")
+        pos = z["pos"]
+        empty = (z["p_in"][:, 7] + z["p_out"][:, 6] == 0)  # at .65/.60 for a quick look
+        print(f"  edited frames with an empty mask at .65/.60: {empty[pos].mean():.3f}; clean frames empty: {empty[~pos].mean():.3f}")
+
+
+if __name__ == "__main__":
+    main()

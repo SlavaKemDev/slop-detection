@@ -24,7 +24,7 @@ import pandas as pd
 W = Path(os.environ.get("AIC_ROOT", "/scratch/ws/aaturevich-aic"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aic.data import encoder_preprocessing, recompress  # noqa: E402
-from aic.roi import GraphedSegmenter, load_segmenter, roi_predict  # noqa: E402
+from aic.roi import GraphedSegmenter, _window_score, load_segmenter, roi_predict  # noqa: E402
 
 T_IN = np.round(np.arange(0.30, 0.86, 0.05), 2)
 T_OUT = np.append(T_IN, 1.01)
@@ -73,7 +73,8 @@ print(f"A {SA}px + B {[c[1] for c in crops]} = {total:.3f} strict GFLOPs, select
 val = pd.read_csv(args.val_csv or W / "runs_omp/logs/s2_light2_lr1e4/val_split.csv")
 val = val[val["stage"] == "stage2"].reset_index(drop=True)
 root = W / "data_stage2"
-keys = ("tp_a", "p_a", "tp_in", "p_in", "tp_out", "p_out", "g", "hw", "ca", "cb", "pos", "area", "source", "peak", "tp_k")
+keys = ("tp_a", "p_a", "tp_in", "p_in", "tp_out", "p_out", "g", "hw", "ca", "cb", "pos", "area", "source", "peak", "tp_k",
+        "cover", "a_in", "win_ratio")
 rec = {k: [] for k in keys}
 for i, r in enumerate(val.itertuples(index=False)):
     img = cv2.cvtColor(cv2.imread(str(root / r.img_path)), cv2.COLOR_BGR2RGB)
@@ -108,6 +109,16 @@ for i, r in enumerate(val.itertuples(index=False)):
     rec["peak"].append(float(flat.max()))
     rec["tp_k"].append([int(gt.ravel()[np.argpartition(flat, -max(1, int(f * flat.size)))[-max(1, int(f * flat.size)):]].sum())
                         for f in TOPK])
+    # crop-placement diagnostics (oracle gap): GT share inside the B crop, A's max probability inside the GT, and the
+    # window score of the GT-centred window relative to the chosen (best) window
+    rec["cover"].append(float(gt[cov].sum() / max(1, gt.sum())))
+    rec["a_in"].append(float(pa[gt].max()) if gt.any() else 0.0)
+    small = cv2.resize(pa, (pa.shape[1] // 8, pa.shape[0] // 8), interpolation=cv2.INTER_AREA)
+    score = _window_score(small, crops[0][1] // 8, args.select)
+    ys, xs = np.nonzero(gt)
+    gy = min(score.shape[0] - 1, (ys.min() + ys.max()) // 16) if len(ys) else 0
+    gx = min(score.shape[1] - 1, (xs.min() + xs.max()) // 16) if len(xs) else 0
+    rec["win_ratio"].append(float(score[gy, gx] / max(score.max(), 1e-9)) if len(ys) else 0.0)
     if i % 500 == 0:
         print(i, len(val), flush=True)
 

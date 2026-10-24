@@ -76,11 +76,16 @@ def main():
     p.add_argument("--n", type=int, default=6000)
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--exclude-dir", default=None, help="skip originals whose file name exists there (held-out set)")
     args = p.parse_args()
     url = session().head(URL, allow_redirects=True, timeout=60).url  # signed CDN URL, reused for all ranges
     z = zipfile.ZipFile(RangeFile(url, session()))
     src = sorted((i for i in z.infolist() if "/src/" in i.filename and not i.is_dir()), key=lambda i: i.filename)
     print(f"{len(z.infolist())} members, {len(src)} originals", flush=True)
+    if args.exclude_dir:
+        skip = {f.name for f in Path(args.exclude_dir).glob("*")}
+        src = [i for i in src if Path(i.filename).name not in skip]
+        print(f"{len(src)} after excluding {len(skip)} names in {args.exclude_dir}", flush=True)
     pick = random.Random(args.seed).sample(src, min(args.n, len(src)))
     out = Path(args.out) / "nano/src"
     out.mkdir(parents=True, exist_ok=True)

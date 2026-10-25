@@ -77,6 +77,7 @@ def main():
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--exclude-dir", default=None, help="skip originals whose file name exists there (held-out set)")
+    p.add_argument("--names", default=None, help="text file of original file names to fetch (instead of --n/--seed)")
     args = p.parse_args()
     url = session().head(URL, allow_redirects=True, timeout=60).url  # signed CDN URL, reused for all ranges
     z = zipfile.ZipFile(RangeFile(url, session()))
@@ -86,7 +87,13 @@ def main():
         skip = {f.name for f in Path(args.exclude_dir).glob("*")}
         src = [i for i in src if Path(i.filename).name not in skip]
         print(f"{len(src)} after excluding {len(skip)} names in {args.exclude_dir}", flush=True)
-    pick = random.Random(args.seed).sample(src, min(args.n, len(src)))
+    if args.names:  # an exact list, e.g. the nano/src rows of a training index
+        wanted = set(Path(args.names).read_text().split())
+        pick = [i for i in src if Path(i.filename).name in wanted]
+        missing = wanted - {Path(i.filename).name for i in pick}
+        assert not missing, f"{len(missing)} requested names are not in the archive"
+    else:
+        pick = random.Random(args.seed).sample(src, min(args.n, len(src)))
     out = Path(args.out) / "nano/src"
     out.mkdir(parents=True, exist_ok=True)
     local = threading.local()

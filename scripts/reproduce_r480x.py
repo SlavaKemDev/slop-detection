@@ -178,8 +178,11 @@ def main() -> None:
     if not (ws / "data_stage2").exists():
         (ws / "data_stage2").symlink_to(data, target_is_directory=True)
     val = pd.read_csv(inputs / "val_split.csv")
-    if args.smoke:  # a few frames of each kind, enough to exercise the code path
-        val = pd.concat([val[(val.stage == "stage2") & (val.label == 1)].head(16), val[val.stage == "stage2"].tail(8)])
+    if args.smoke:  # 4 edited frames per metric area bucket + 8 clean ones: every reported bucket is non-empty
+        s2 = val[val.stage == "stage2"]
+        pos = s2[s2.label == 1]
+        bucket = pd.cut(pos.area_frac, [0, .01, .03, .08, 1.1], right=False)
+        val = pd.concat([pos.groupby(bucket, observed=True).head(4), s2[s2.label == 0].head(8)])
     val.to_csv(ws / "runs_omp/logs/s2_light2_lr1e4/val_split.csv", index=False)
     policy = out / "policy"
     policy.mkdir(exist_ok=True)

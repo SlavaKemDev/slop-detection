@@ -224,7 +224,8 @@ def installed(name):
 
 
 def pip(*args):
-    subprocess.run([sys.executable, '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', *args],
+    # -qq: errors still shown; pip's lib64 "invalid metadata" notices after a downgrade are not
+    subprocess.run([sys.executable, '-m', 'pip', 'install', '-qq', '--disable-pip-version-check', *args],
                    check=True)
 
 

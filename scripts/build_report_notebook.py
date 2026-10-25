@@ -806,8 +806,9 @@ display(lat.style.format('{:.1f}'))
 
 MD_VERIFY = """## 10. Проверки, воспроизводимость и ограничения
 
-* **Чистая установка.** Новый venv, ноутбук в режиме `inference` со скачиванием весов по SHA256 и установкой стека
-  из ячейки зависимостей. Маски сравниваются с поставленным `submission.zip`; результат — в `VERIFICATION.json`.
+* **Чистая установка.** Новый venv, ноутбук в режиме `inference`: стек ставится из ячейки зависимостей, веса
+  скачиваются по SHA256. Маски сравниваются с поставленным `submission.zip`; результат — в `VERIFICATION.json`
+  (ячейка ниже показывает его, если файл лежит рядом с ноутбуком).
 * **Обучение.** `scripts/reproduce_r480x.py --smoke` проверяет проводку целиком: данные, доноры, обучение, суп,
   пороги, посылку. Полное повторение (14 дообучений, около 2 GPU-часов на V100) при сборке отчёта не запускалось.
   CUDA-ядра не бит-детерминированы, поэтому повторное обучение воспроизводит рецепт, а не байты весов.
@@ -817,8 +818,9 @@ MD_VERIFY = """## 10. Проверки, воспроизводимость и о
   финальных предсказаний.
 """
 
-CODE_VERIFY = r'''verification = PAYLOAD.get('verification')
-display(verification if verification else Markdown('_нет данных проверки_'))
+CODE_VERIFY = r'''# Результаты проверок лежат отдельным файлом: запись результатов не меняет проверенный ноутбук
+verification = ARTIFACT_ROOT / 'VERIFICATION.json'
+display(json.loads(verification.read_text()) if verification.is_file() else Markdown('_VERIFICATION.json не найден_'))
 '''
 
 MD_APPENDIX = "## Приложение. Исходный код основных блоков\n\nТочный снимок, который исполняется в ML-режимах."
@@ -867,9 +869,6 @@ def main() -> None:
     args = ap.parse_args()
     bundle = args.bundle.resolve()
     payload = build_payload(bundle)
-    verification = bundle / "VERIFICATION.json"
-    if verification.exists():
-        payload["verification"] = json.loads(verification.read_text())
     assets = hf_assets(bundle)
     nbformat.write(build_notebook(bundle, payload, assets), bundle / "solution.ipynb")
     shutil.copyfile(args.submission, bundle / "submission.zip")
